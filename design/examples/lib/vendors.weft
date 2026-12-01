@@ -1,0 +1,70 @@
+// lib/vendors.weft — from generic part to physical part.
+//
+//   R  →  R_UniRoyal_0402 (package, tolerance, power)  →  one mpn per value
+//
+// LCSC codes are real (taken from the atopile examples); "C?????" and the
+// Murata RF codes are placeholders.
+
+use std::passives::{R, C, L};
+
+// ---- resistors ----
+
+part R_UniRoyal_0402 = R {
+  package = 0402;
+  tol     = 1%;
+  power   = 62.5mW;
+}
+
+mpn table by "UNI-ROYAL" = R_UniRoyal_0402 (value, mpn, lcsc) {
+  (1k,   "0402WGF1001TCE", "C11702"),
+  (2k,   "0402WGF2001TCE", "C4109"),
+  (4.7k, "0402WGF4701TCE", "C25900"),
+  (5.1k, "0402WGF5101TCE", "C25905"),
+  (10k,  "0402WGF1002TCE", "C25744"),
+  (18k,  "0402WGF1802TCE", "C25762"),
+  (100k, "0402WGF1003TCE", "C25741"),
+  (200k, "0402WGF2003TCE", "C25764"),
+  (1M,   "0402WGF1004TCE", "C26083"),
+}
+
+// ---- capacitors ----
+
+part C_Samsung_CL05_X7R = C { package = 0402; dielectric = X7R; }
+part C_Samsung_CL05_X5R = C { package = 0402; dielectric = X5R; }
+
+mpn table by "Samsung Electro-Mechanics" = C_Samsung_CL05_X7R (value, voltage, mpn, lcsc) {
+  (100nF, 16V, "CL05B104KO5NNNC", "C1525"),
+}
+
+mpn table by "Samsung Electro-Mechanics" = C_Samsung_CL05_X5R (value, voltage, mpn, lcsc) {
+  (1uF,   25V,  "CL05A105KA5NQNC", "C52923"),
+  (2.2uF, 6.3V, "CL05A225MQ5NSNC", "C12530"),
+}
+
+// A single mpn, no table: attached directly to a generic part.
+mpn "GRM155R60J106ME44D" by "Murata Electronics" = C {
+  value      = 10uF;
+  voltage    = 6.3V;
+  package    = 0402;
+  dielectric = X5R;
+  lcsc       = "C76991";
+}
+
+// ---- RF: C0G and thin-film inductors ----
+
+part C_Murata_GJM1555 = C { package = 0402; dielectric = C0G; voltage = 50V; }
+
+mpn table by "Murata Electronics" = C_Murata_GJM1555 (value, mpn, lcsc) {
+  (1.0pF, "GJM1555C1H1R0WB01", "C?????"),
+  (1.2pF, "GJM1555C1H1R2WB01", "C?????"),
+  (1.5pF, "GJM1555C1H1R5WB01", "C?????"),
+  (2.7pF, "GJM1555C1H2R7WB01", "C?????"),
+  (100pF, "GJM1555C1H101JB01", "C?????"),
+}
+
+part L_Murata_LQP15 = L { package = 0402; }
+
+mpn table by "Murata Electronics" = L_Murata_LQP15 (value, srf, q, mpn, lcsc) {
+  (2.7nH, 6GHz, 13, "LQP15MN2N7B02", "C?????"),
+  (3.9nH, 5GHz, 13, "LQP15MN3N9B02", "C?????"),
+}

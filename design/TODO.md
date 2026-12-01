@@ -1,0 +1,59 @@
+# TODO — after v1
+
+Nice things deliberately left out of the first version. v1 is manual: the
+compiler checks, it does not choose. Each item below adds a *solver* or some
+*state*, which is why it waits. Language questions that need a decision first
+are in `open-questions.md`.
+
+## Identity
+
+- [ ] **Lockfile** (`weft.lock`): UUIDs, designators and choices fixed across
+      builds. Matching by name, then by part type + connectivity signature,
+      then by position. Fixes renumbering when an unnamed component is
+      inserted (spec §10).
+
+## Pinmux
+
+- [ ] **Pinmux solver**: with `mcu.USART1 ~ gps.uart` and no `@`, try every map
+      and pick a conflict-free combination. A small constraint problem, but it
+      needs determinism, stability (needs the lockfile) and messages that
+      explain *why* there is no solution.
+- [ ] **Allocation**: `mcu.ADC1.any`, `mcu.gpio`, `mcu.gpio(Stm32Io_FT)`.
+- [ ] **Resource ports**: a submodule asking for "a GPIO" without seeing `mcu`.
+- [ ] v1 conflicts list the alternatives in a *note*; next step: propose the fix.
+
+## Parts
+
+- [ ] **Parametric selection**: `TvsDiode(c_j <= 0.3pF)` picks a part from a
+      catalogue (jlcparts) satisfying the constraints. atopile's approach.
+- [ ] `resolve` with constraints, not only equality and ranges.
+- [ ] Parts from an LCSC code (easyeda2kicad: symbol, footprint, 3D), written
+      into a project-local library.
+- [ ] Full chip importer: remap groups from ST's `STM32_open_pin_data`,
+      electrical limits from datasheets.
+
+## Checks
+
+- [ ] Voltage propagation through passives (dividers), level shifters, LDOs.
+- [ ] Current budget: sum of `i_max` on a `power` net vs. the source.
+- [ ] SRF warning: an inductor used above a fraction of its self-resonance.
+
+## Netclasses and RF
+
+- [ ] Impedance propagated along the main path of chains between `Rf50` ports.
+- [ ] Differential pairs from interface `diffpair` declarations.
+
+## Schematic
+
+- [ ] Real automatic layout (ELK / elkjs) instead of "grid + labels".
+- [ ] SPICE export from the parts' `spice` fields.
+
+## Tooling
+
+- [ ] Parallel `weft lib sync` (today ~2 minutes on one core).
+- [ ] Own lexer that keeps comments (formatter, docs) and gives better errors
+      than `proc_macro2`'s "cannot parse string into token stream".
+- [ ] `weft fmt`, LSP, tree-sitter grammar.
+- [ ] `.kicad_sch` → `.weft` import of whole schematics.
+- [ ] Port the Python KiCad I/O to Rust if the python3 dependency becomes a problem.
+- [ ] Direct `.net` / pcbnew update without going through `.kicad_sch`.

@@ -1,0 +1,399 @@
+//! weft — electrical schematics as code, compiled to KiCad.
+
+mod compile;
+mod elab;
+mod home;
+mod manifest;
+mod parse;
+
+use compile::Options;
+use manifest::Project;
+use parse::Error;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const HELP: &str = "\
+weft — electrical schematics as code, compiled to KiCad
+
+USAGE
+  weft new NAME                    create a project (NAME/Weft.toml, NAME/main.weft)
+  weft build                       build the project: .kicad_sch and .net
+  weft build FILE.weft -o OUT.kicad_sch [-s SYMBOLS]... [--top MODULE] [--root ROOT.kicad_sch]
+  weft check [FILE.weft]           run all checks, write nothing
+  weft ir [FILE.weft]              print the intermediate representation (JSON)
+  weft test                        project tests: netlist equal to a reference schematic
+  weft diff A B [--names] [--strict-pins] [--no-footprint]
+                                   compare two netlists (A, B: .kicad_sch or .net)
+  weft import SCHEMATIC.kicad_sch [-o FILE.weft]
+                                   weft parts from the symbols embedded in a schematic
+  weft import LIB:SYMBOL... [-s LIB.kicad_sym]... [-o FILE.weft]
+  weft lib sync [LIB...]           convert KiCad libraries into the global directory
+  weft lib path                    print the global directory
+
+In source files, `use kicad::Device;` loads a converted KiCad library and
+converts it on first use. Project-local libraries come from [libs] in
+Weft.toml and from the project's sym-lib-table.
+Global directory: $WEFT_HOME, default /tmp/weft. Requires python3 and kicad-cli.
+";
+
+struct Args {
+    v: Vec<String>,
+}
+
+impl Args {
+    fn flag(&mut self, f: &str) -> bool {
+        match self.v.iter().position(|a| a == f) {
+            Some(i) => {
+                self.v.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+    fn opt(&mut self, f: &str) -> Result<Option<String>, Error> {
+        match self.v.iter().position(|a| a == f) {
+            Some(i) if i + 1 < self.v.len() => {
+                self.v.remove(i);
+                Ok(Some(self.v.remove(i)))
+            }
+            Some(_) => Err(Error::bare(format!("{f} needs an argument"))),
+            None => Ok(None),
+        }
+    }
+    fn opts(&mut self, f: &str) -> Result<Vec<String>, Error> {
+        let mut out = Vec::new();
+        while let Some(v) = self.opt(f)? {
+            out.push(v);
+        }
+        Ok(out)
+    }
+    fn pos(&mut self) -> Option<String> {
+        if self.v.is_empty() { None } else { Some(self.v.remove(0)) }
+    }
+    fn done(&self) -> Result<(), Error> {
+        match self.v.first() {
+            Some(a) => Err(Error::bare(format!("unexpected argument `{a}`"))),
+            None => Ok(()),
+        }
+    }
+}
+
+fn mkdir(p: &Path) -> Result<(), Error> {
+    std::fs::create_dir_all(p).map_err(|e| Error::bare(format!("{}: {e}", p.display())))
+}
+
+fn write(p: &Path, s: &str) -> Result<(), Error> {
+    std::fs::write(p, s).map_err(|e| Error::bare(format!("{}: {e}", p.display())))
+}
+
+struct Build<'a> {
+    src: PathBuf,
+    top: Option<String>,
+    opts: Options,
+    symbols: Vec<String>,
+    out: PathBuf,
+    root: Option<PathBuf>,
+    /// Where the IR goes (target/), so that `out` can live next to a KiCad project.
+    work: &'a Path,
+}
+
+/// .weft -> IR -> .kicad_sch -> .net
+fn build(b: &Build) -> Result<(), Error> {
+    let ir = compile::compile(&b.src, b.top.as_deref(), &b.opts)?;
+    mkdir(b.work)?;
+    if let Some(d) = b.out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        mkdir(d)?;
+    }
+    let stem = b.out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ir_path = b.work.join(format!("{stem}.ir.json"));
+    write(&ir_path, &ir)?;
+    let mut a = vec![ir_path.display().to_string(), "-o".into(), b.out.display().to_string()];
+    for s in &b.symbols {
+        a.push("-s".into());
+        a.push(s.clone());
+    }
+    if let Some(r) = &b.root {
+        a.push("--root".into());
+        a.push(r.display().to_string());
+    }
+    if !home::python("ir2sch.py", &a)? {
+        return Err(Error::bare("schematic generation failed"));
+    }
+    home::export_net(&b.out, &b.work.join(format!("{stem}.net")))
+}
+
+/// .kicad_sch -> .net (exported into `dir`); a .net is returned as is.
+fn as_net(p: &Path, dir: &Path) -> Result<PathBuf, Error> {
+    match p.extension().and_then(|e| e.to_str()) {
+        Some("net") => Ok(p.to_path_buf()),
+        Some("kicad_sch") => {
+            mkdir(dir)?;
+            let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+            let out = dir.join(format!("{stem}.ref.net"));
+            home::export_net(p, &out)?;
+            Ok(out)
+        }
+        _ => Err(Error::bare(format!("{}: expected a .kicad_sch or a .net", p.display()))),
+    }
+}
+
+fn netdiff(a: &Path, b: &Path, extra: &[&str]) -> Result<bool, Error> {
+    let mut v = vec![a.display().to_string(), b.display().to_string()];
+    v.extend(extra.iter().map(|s| s.to_string()));
+    home::python("netdiff.py", &v)
+}
+
+fn project_opts(p: &Project) -> Result<Options, Error> {
+    Ok(Options { libs: p.libs()?, ref_base: p.m.package.ref_base })
+}
+
+fn run(mut args: Args) -> Result<bool, Error> {
+    let Some(cmd) = args.pos() else {
+        print!("{HELP}");
+        return Ok(true);
+    };
+    match cmd.as_str() {
+        "help" | "-h" | "--help" => print!("{HELP}"),
+
+        "new" => {
+            let name = args.pos().ok_or_else(|| Error::bare("usage: weft new NAME"))?;
+            args.done()?;
+            let dir = PathBuf::from(&name);
+            if dir.exists() {
+                return Err(Error::bare(format!("{name} already exists")));
+            }
+            mkdir(&dir)?;
+            write(
+                &dir.join("Weft.toml"),
+                &format!(
+                    "[package]\nname = \"{name}\"\nsource = \"main.weft\"\n\n\
+                     # [[test]]\n# name = \"matches-reference\"\n# reference = \"reference.kicad_sch\"\n"
+                ),
+            )?;
+            write(
+                &dir.join("main.weft"),
+                "use kicad::Device::{R, C};\n\n\
+                 part R0402 = R { footprint = \"Resistor_SMD:R_0402_1005Metric\"; }\n\
+                 part C0402 = C { footprint = \"Capacitor_SMD:C_0402_1005Metric\"; }\n\n\
+                 module Main(VCC, GND) {\n  VCC -- C0402(100nF) -- GND;\n  VCC -- R0402(10k) -- mid -- R0402(10k) -- GND;\n}\n",
+            )?;
+            println!("created {name}/ (Weft.toml, main.weft)");
+        }
+
+        "build" => {
+            let out = args.opt("-o")?;
+            let top = args.opt("--top")?;
+            let root = args.opt("--root")?;
+            let syms = args.opts("-s")?;
+            match args.pos() {
+                Some(src) => {
+                    args.done()?;
+                    let out = PathBuf::from(out.ok_or_else(|| Error::bare("weft build FILE.weft: missing -o OUT.kicad_sch"))?);
+                    let work = home::home().join("target").join("standalone");
+                    build(&Build {
+                        src: PathBuf::from(src),
+                        top,
+                        opts: Options::default(),
+                        symbols: syms,
+                        out: out.clone(),
+                        root: root.map(PathBuf::from),
+                        work: &work,
+                    })?;
+                    println!("   wrote {}", out.display());
+                }
+                None => {
+                    args.done()?;
+                    let p = Project::find()?;
+                    let mut symbols = p.symbol_sources()?;
+                    symbols.extend(syms);
+                    let out = out.map(PathBuf::from).unwrap_or_else(|| p.out());
+                    let target = p.target();
+                    build(&Build {
+                        src: p.path(&p.m.package.source),
+                        top: top.or(p.m.package.top.clone()),
+                        opts: project_opts(&p)?,
+                        symbols,
+                        out: out.clone(),
+                        root: root.map(PathBuf::from).or(p.m.package.root.as_ref().map(|r| p.path(r))),
+                        work: &target,
+                    })?;
+                    println!("   wrote {}", out.display());
+                }
+            }
+        }
+
+        "check" | "ir" => {
+            let top = args.opt("--top")?;
+            let (src, top, opts) = match args.pos() {
+                Some(s) => (PathBuf::from(s), top, Options::default()),
+                None => {
+                    let p = Project::find()?;
+                    (p.path(&p.m.package.source), top.or(p.m.package.top.clone()), project_opts(&p)?)
+                }
+            };
+            args.done()?;
+            let ir = compile::compile(&src, top.as_deref(), &opts)?;
+            if cmd == "ir" {
+                print!("{ir}");
+            } else {
+                println!("   ok {}", src.display());
+            }
+        }
+
+        "test" => {
+            args.done()?;
+            let p = Project::find()?;
+            if p.m.test.is_empty() {
+                println!("no [[test]] in Weft.toml");
+                return Ok(true);
+            }
+            let dir = p.target().join("test");
+            let (mut ok, mut ko) = (0, 0);
+            for t in &p.m.test {
+                println!("test {} ...", t.name);
+                let out = dir.join(format!("{}.kicad_sch", t.name));
+                let result = project_opts(&p)
+                    .and_then(|opts| {
+                        build(&Build {
+                            src: p.path(t.source.as_deref().unwrap_or(&p.m.package.source)),
+                            top: t.top.clone().or(p.m.package.top.clone()),
+                            opts,
+                            symbols: p.symbol_sources()?,
+                            out: out.clone(),
+                            root: None,
+                            work: &dir,
+                        })
+                    })
+                    .and_then(|_| {
+                        let reference = as_net(&p.path(&t.reference), &dir)?;
+                        let mut extra = Vec::new();
+                        if t.names {
+                            extra.push("--names");
+                        }
+                        if t.strict_pins {
+                            extra.push("--strict-pins");
+                        }
+                        if !t.footprints {
+                            extra.push("--no-footprint");
+                        }
+                        netdiff(&reference, &dir.join(format!("{}.net", t.name)), &extra)
+                    });
+                match result {
+                    Ok(true) => {
+                        ok += 1;
+                        println!("   ok");
+                    }
+                    Ok(false) => {
+                        ko += 1;
+                        println!("   FAILED");
+                    }
+                    Err(e) => {
+                        ko += 1;
+                        println!("   FAILED: {e}");
+                    }
+                }
+            }
+            println!("{ok} passed, {ko} failed");
+            return Ok(ko == 0);
+        }
+
+        "diff" => {
+            let mut extra = Vec::new();
+            for f in ["--names", "--strict-pins", "--no-footprint"] {
+                if args.flag(f) {
+                    extra.push(f);
+                }
+            }
+            let usage = || Error::bare("usage: weft diff A B");
+            let a = args.pos().ok_or_else(usage)?;
+            let b = args.pos().ok_or_else(usage)?;
+            args.done()?;
+            let tmp = home::home().join("tmp").join(std::process::id().to_string());
+            let r = (|| netdiff(&as_net(Path::new(&a), &tmp.join("a"))?, &as_net(Path::new(&b), &tmp.join("b"))?, &extra))();
+            std::fs::remove_dir_all(&tmp).ok();
+            return r;
+        }
+
+        "import" => {
+            let out = args.opt("-o")?;
+            let sources = args.opts("-s")?;
+            let mut v: Vec<String> = Vec::new();
+            let mut symbols = Vec::new();
+            while let Some(a) = args.pos() {
+                if a.ends_with(".kicad_sch") || a.ends_with(".kicad_sym") {
+                    v.push("-s".into());
+                    v.push(a);
+                } else {
+                    symbols.push(a);
+                }
+            }
+            for s in sources {
+                v.push("-s".into());
+                v.push(s);
+            }
+            if symbols.is_empty() {
+                v.push("--all".into());
+            }
+            v.extend(symbols);
+            if let Some(o) = out {
+                v.push("-o".into());
+                v.push(o);
+            }
+            return home::python("kicad2weft.py", &v);
+        }
+
+        "lib" => match args.pos().as_deref() {
+            Some("path") => println!("{}", home::home().display()),
+            Some("sync") => {
+                let mut libs: Vec<String> = std::iter::from_fn(|| args.pos()).collect();
+                if libs.is_empty() {
+                    libs = system_libs();
+                }
+                let mut failed = 0;
+                for l in &libs {
+                    if let Err(e) = home::kicad_lib(l, true) {
+                        eprintln!("   {e}");
+                        failed += 1;
+                    }
+                }
+                println!("{} of {} libraries converted into {}", libs.len() - failed, libs.len(), home::home().join("kicad").display());
+                return Ok(failed == 0);
+            }
+            _ => return Err(Error::bare("usage: weft lib sync [LIB...] | weft lib path")),
+        },
+
+        other => return Err(Error::bare(format!("unknown command `{other}` (see weft help)"))),
+    }
+    Ok(true)
+}
+
+/// Stock KiCad libraries (the .kicad_sym file names).
+fn system_libs() -> Vec<String> {
+    let mut v = Vec::new();
+    for d in ["/usr/share/kicad/symbols", "/usr/local/share/kicad/symbols"] {
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "kicad_sym") {
+                    if let Some(s) = p.file_stem() {
+                        v.push(s.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+fn main() -> ExitCode {
+    let args = Args { v: std::env::args().skip(1).collect() };
+    match run(args) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

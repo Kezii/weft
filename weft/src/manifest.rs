@@ -1,0 +1,164 @@
+//! Weft.toml
+//!
+//! ```toml
+//! [package]
+//! name     = "usb_c"
+//! source   = "usb_c.weft"            # default: main.weft
+//! top      = "UsbCPort"              # default: Main, else the last module of the source file
+//! symbols  = ["../usb_c.kicad_sch"]  # extra symbol sources (.kicad_sym / .kicad_sch)
+//! out      = "../board/usb_c.kicad_sch"  # default: <target>/<name>.kicad_sch (target is under $WEFT_HOME)
+//! root     = "../board/board.kicad_sch"  # KiCad root schematic that uses `out` as a sheet
+//! ref_base = 300                     # designators start at R301, C301, ...
+//!
+//! [libs]                             # project-local KiCad libraries: `use kicad::easyeda2kicad;`
+//! easyeda2kicad = "lib/easyeda2kicad.kicad_sym"
+//!
+//! [[test]]
+//! name        = "matches-reference"
+//! reference   = "../usb_c.kicad_sch" # .kicad_sch or .net
+//! names       = false                # also compare net names
+//! strict_pins = false                # R.1/R.2 are not interchangeable
+//! footprints  = true
+//! ```
+//!
+//! A KiCad project `sym-lib-table` next to Weft.toml is read too; `[libs]`
+//! entries win over it.
+
+use crate::parse::Error;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub package: Package,
+    #[serde(default)]
+    pub libs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub test: Vec<Test>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub name: String,
+    #[serde(default = "default_source")]
+    pub source: String,
+    pub top: Option<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+    pub out: Option<String>,
+    pub root: Option<String>,
+    #[serde(default)]
+    pub ref_base: usize,
+}
+
+fn default_source() -> String {
+    "main.weft".into()
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Test {
+    pub name: String,
+    pub reference: String,
+    pub source: Option<String>,
+    pub top: Option<String>,
+    #[serde(default)]
+    pub names: bool,
+    #[serde(default)]
+    pub strict_pins: bool,
+    #[serde(default = "yes")]
+    pub footprints: bool,
+}
+
+pub struct Project {
+    pub root: PathBuf,
+    pub m: Manifest,
+}
+
+impl Project {
+    /// Looks for Weft.toml in the current directory and its parents.
+    pub fn find() -> Result<Project, Error> {
+        let mut d = std::env::current_dir().map_err(|e| Error::bare(e.to_string()))?;
+        let path = loop {
+            if d.join("Weft.toml").exists() {
+                break d.join("Weft.toml");
+            }
+            if !d.pop() {
+                return Err(Error::bare("Weft.toml not found (here or in any parent directory)"));
+            }
+        };
+        let text = std::fs::read_to_string(&path).map_err(|e| Error::bare(format!("{}: {e}", path.display())))?;
+        let m: Manifest = toml::from_str(&text).map_err(|e| Error::bare(format!("{}: {e}", path.display())))?;
+        let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        Ok(Project { root, m })
+    }
+
+    pub fn path(&self, p: &str) -> PathBuf {
+        self.root.join(p)
+    }
+
+    /// Build outputs (IR, netlists, test schematics) live outside the project,
+    /// in $WEFT_HOME/target/<name>-<fingerprint of the project path>.
+    pub fn target(&self) -> PathBuf {
+        let abs = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in abs.to_string_lossy().bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+        crate::home::home().join("target").join(format!("{}-{:08x}", self.m.package.name, h as u32))
+    }
+
+    pub fn out(&self) -> PathBuf {
+        match &self.m.package.out {
+            Some(o) => self.path(o),
+            None => self.target().join(format!("{}.kicad_sch", self.m.package.name)),
+        }
+    }
+
+    /// Local libraries: project sym-lib-table, then [libs] (which wins).
+    pub fn libs(&self) -> Result<BTreeMap<String, PathBuf>, Error> {
+        let mut libs = BTreeMap::new();
+        let table = self.root.join("sym-lib-table");
+        if table.exists() {
+            let text = std::fs::read_to_string(&table).map_err(|e| Error::bare(format!("{}: {e}", table.display())))?;
+            for (name, uri) in parse_sym_lib_table(&text) {
+                let uri = uri.replace("${KIPRJMOD}", &self.root.display().to_string());
+                libs.insert(name, PathBuf::from(uri));
+            }
+        }
+        for (k, v) in &self.m.libs {
+            libs.insert(k.clone(), self.path(v));
+        }
+        Ok(libs)
+    }
+
+    /// Symbol sources for schematic generation: [package].symbols plus local libraries.
+    pub fn symbol_sources(&self) -> Result<Vec<String>, Error> {
+        let mut v: Vec<String> = self.m.package.symbols.iter().map(|s| self.path(s).display().to_string()).collect();
+        for (nick, path) in self.libs()? {
+            v.push(format!("{nick}={}", path.display()));
+        }
+        Ok(v)
+    }
+}
+
+/// Minimal reader for KiCad's sym-lib-table: (lib (name "X") ... (uri "Y") ...).
+fn parse_sym_lib_table(text: &str) -> Vec<(String, String)> {
+    fn field(chunk: &str, key: &str) -> Option<String> {
+        let start = chunk.find(&format!("({key} \""))? + key.len() + 3;
+        let end = chunk[start..].find('"')? + start;
+        Some(chunk[start..end].to_string())
+    }
+    text.split("(lib ")
+        .skip(1)
+        .filter(|c| !c.contains("(disabled)"))
+        .filter_map(|c| Some((field(c, "name")?, field(c, "uri")?)))
+        .collect()
+}

@@ -1,0 +1,18 @@
+// flat.weft — the whole board (root + sheet) written in weft, used only as a
+// test: its netlist must equal the one of the KiCad hierarchy in ../board.
+
+use dcdc::Buck;
+use kicad::Connector_Generic::Conn_01x02;
+
+part Header2 = Conn_01x02 { footprint = "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical"; }
+
+module Board() {
+  net VIN, VOUT, GND;
+  j1 = Header2("VIN 12V");
+  j2 = Header2("VOUT 3V3");
+  j1.1 ~ VIN;
+  j1.2 ~ GND;
+  j2.1 ~ VOUT;
+  j2.2 ~ GND;
+  Buck(VIN, VOUT, GND);
+}

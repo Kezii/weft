@@ -1,0 +1,93 @@
+// std/passives.weft — generic parts. They have a value, not an mpn: for the
+// BOM they reach an `mpn` through vendor refinements and `resolve`.
+
+use std::core::*;
+
+enum Dielectric { C0G, X7R, X5R, Y5V }
+enum LedColor { Red, Green, Blue, Yellow, White }
+
+part R = TwoTerminal + Sized + Placeable {
+  prefix "R";
+  symbol "Device:R";
+  pins 1, 2 : Passive;
+  ends  = (1, 2);
+  value : resistance;
+  tol   : ratio = 1%;
+  power : power?;
+  footprint = "Resistor_SMD:R_{package}_{metric(package)}Metric";
+  spice     = "R{ref} {1} {2} {value}";
+}
+
+part R0 = R { value = 0R; }
+
+part C = TwoTerminal + Sized + Placeable {
+  prefix "C";
+  symbol "Device:C";
+  pins 1, 2 : Passive;
+  ends       = (1, 2);
+  value      : capacitance;
+  voltage    : voltage = 16V;
+  dielectric : Dielectric = X7R;
+  v_rating   = voltage;           // the check compares |V(1) - V(2)| with `voltage`
+  footprint  = "Capacitor_SMD:C_{package}_{metric(package)}Metric";
+  spice      = "C{ref} {1} {2} {value}";
+}
+
+part L = TwoTerminal + Sized + Placeable {
+  prefix "L";
+  symbol "Device:L";
+  pins 1, 2 : Passive;
+  ends  = (1, 2);
+  value : inductance;
+  i_sat : current?;
+  srf   : frequency?;             // self-resonant frequency: matters for RF
+  q     : real?;
+  footprint = "Inductor_SMD:L_{package}_{metric(package)}Metric";
+  spice     = "L{ref} {1} {2} {value}";
+}
+
+part FerriteBead = TwoTerminal + Sized + Placeable {
+  prefix "FB";
+  symbol "Device:FerriteBead";
+  pins 1, 2 : Passive;
+  ends     = (1, 2);
+  z_100mhz : resistance;
+  i_max    : current?;
+}
+
+// Footprint only: a pad for tuning on the bench.
+part Dnp = TwoTerminal + Sized + Placeable {
+  prefix "JP";
+  symbol "Device:C";
+  pins 1, 2 : Passive;
+  ends = (1, 2);
+  dnp  = true;
+}
+
+part Led = TwoTerminal + Sized + Placeable {
+  prefix "D";
+  symbol "Device:LED";
+  pins A, K : Passive;
+  ends      = (A, K);
+  polarized = true;
+  color     : LedColor;
+  vf        : voltage?;
+}
+
+part TvsDiode = TwoTerminal + Placeable {
+  prefix "D";
+  symbol "Device:D_TVS";
+  pins 1, 2 : Passive;
+  ends  = (1, 2);
+  v_rwm : voltage;
+  c_j   : capacitance?;           // junction capacitance: matters for RF
+}
+
+part Crystal2 = TwoTerminal + Placeable {
+  prefix "Y";
+  symbol "Device:Crystal";
+  pins 1, 2 : Passive;
+  ends   = (1, 2);
+  freq   : frequency;
+  c_load : capacitance;
+}

@@ -1,0 +1,21 @@
+// std/suppliers.weft — known distributors. A project can add more. A field
+// named after a supplier on an `mpn` is that distributor's code; an
+// undeclared name is an error.
+
+supplier lcsc {
+  sku   = "C[0-9]+";
+  url   = "https://www.lcsc.com/product-detail/{sku}.html";
+  field = "LCSC";                 // KiCad symbol field (read by JLCPCB plugins)
+}
+
+supplier digikey {
+  sku   = "[0-9A-Z-]+-ND";
+  url   = "https://www.digikey.com/en/products/result?keywords={sku}";
+  field = "DigiKey";
+}
+
+supplier mouser {
+  sku   = "[0-9]{2,3}-[0-9A-Z.-]+";
+  url   = "https://www.mouser.com/c/?q={sku}";
+  field = "Mouser";
+}

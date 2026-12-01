@@ -1,0 +1,184 @@
+// lib/st/stm32f103.weft — STM32F103 medium density (x8 / xB).
+//
+//   STM32F103_MD (die)  →  STM32F103C8T6 (package)  →  mpn "STM32F103C8T6"
+//                                                    →  mpn "STM32F103C8T6TR" (tape and reel)
+//
+// Where the data comes from:
+//  - pads, pin names, alternate functions: the KiCad symbol MCU_ST_STM32F1
+//    (checked: it lists the alternates of every pin);
+//  - remap groups, FT, electrical limits: NOT in the KiCad symbol.
+//    Written here by hand from DS5319 / RM0008; to be verified.
+
+use std::core::*;
+use std::protocols::*;
+
+// ---- pin types ----
+
+pin Stm32Io = LogicIo {
+  domain  = VDD;
+  v_abs   = -0.3V .. domain + 0.3V;
+  vih_min = 0.65 * domain;
+  vil_max = 0.35 * domain;
+  voh_min = domain - 0.4V;
+  vol_max = 0.4V;
+  i_max   = 25mA;
+}
+
+pin Stm32Io_FT = Stm32Io {
+  v_abs = -0.3V .. 5.5V;                    // five-volt tolerant (with VDD present)
+}
+
+pin Stm32In = Stm32Io { dir = In; }
+
+// ---- die: a part whose package is declared but not assigned ----
+
+part STM32F103_MD {
+  prefix  "U";
+  package : package;
+  flash   : size;
+  ram     : size = 20kB;
+
+  // supplies
+  pins VDD  : PowerIn { v = 2.0V .. 3.6V; }
+  pins VDDA : PowerIn { v = 2.4V .. 3.6V; }
+  pins VBAT : PowerIn { v = 1.8V .. 3.6V; }
+  pins VSS, VSSA : Ground;
+  require VDDA.v == VDD.v;                  // DS5319: VDDA must follow VDD
+
+  // signals (FT list to verify against DS5319, table 5)
+  pins NRST  : Stm32Io { pull = Up(40k); }
+  pins BOOT0 : Stm32In;
+  pins PA[0..7], PB[0..1], PC[0..5], PC[13..15] : Stm32Io;      // analog-capable, not FT
+  pins PA[8..15], PB[2..15], PC[6..12], PD[0..2] : Stm32Io_FT;
+
+  // peripherals (group remaps, AFIO_MAPR). Without `@`, `default` is used.
+  periph USART1 : Uart {
+    map default { tx = PA9;  rx = PA10; cts = PA11; rts = PA12; }
+    map remap   { tx = PB6;  rx = PB7; }
+  }
+  periph USART2 : Uart {
+    map default { tx = PA2;  rx = PA3;  cts = PA0;  rts = PA1; }
+  }
+  periph USART3 : Uart {
+    map default { tx = PB10; rx = PB11; cts = PB13; rts = PB14; }
+    map partial { tx = PC10; rx = PC11; cts = PB13; rts = PB14; }   // only on >= 64 pins
+  }
+  periph SPI1 : Spi::controller | Spi::peripheral {
+    map default { cs = PA4;  sck = PA5; miso = PA6; mosi = PA7; }
+    map remap   { cs = PA15; sck = PB3; miso = PB4; mosi = PB5; }   // JTAG pins
+  }
+  periph SPI2 : Spi::controller | Spi::peripheral {
+    map default { cs = PB12; sck = PB13; miso = PB14; mosi = PB15; }
+  }
+  periph I2C1 : I2c {
+    map default { scl = PB6; sda = PB7; }
+    map remap   { scl = PB8; sda = PB9; }
+  }
+  periph I2C2 : I2c {
+    map default { scl = PB10; sda = PB11; }
+  }
+  periph USB : Usb2 {
+    map default { dm = PA11; dp = PA12; }
+  }
+  periph CAN : Can {
+    map default { rx = PA11; tx = PA12; }
+    map remap1  { rx = PB8;  tx = PB9; }
+    map remap2  { rx = PD0;  tx = PD1; }    // instead of the HSE
+  }
+  periph SWD  : Swd::target  { map default { swdio = PA13; swclk = PA14; } }
+  periph JTAG : Jtag::target { map default { tms = PA13; tck = PA14; tdi = PA15; tdo = PB3; ntrst = PB4; } }
+  periph HSE  : Crystal { map default { in = PD0;  out = PD1; } }
+  periph LSE  : Crystal { map default { in = PC14; out = PC15; } }
+
+  periph ADC1 : Adc {
+    ch[0..7]   = PA[0..7];
+    ch[8]      = PB0;
+    ch[9]      = PB1;
+    ch[10..15] = PC[0..5];                 // not bonded on LQFP48
+    vref       = VDDA;
+  }
+
+  // constraints: checked, never solved automatically
+  reset_on  SWD, JTAG;                     // `mcu.JTAG off;` frees the pins
+  exclusive USB, CAN;                      // they share the SRAM
+}
+
+// ---- packages: pad table imported from the KiCad symbol ----
+
+package LQFP48 for STM32F103_MD = import kicad "MCU_ST_STM32F1:STM32F103C_8-B_Tx" {
+  footprint "Package_QFP:LQFP-48_7x7mm_P0.5mm";
+  // Not bonded: PC0..PC12, PD2. Using ADC1.ch[10..15] or USART3 @ partial is an error.
+}
+
+package LQFP64 for STM32F103_MD = import kicad "MCU_ST_STM32F1:STM32F103R_8-B_Tx" {
+  footprint "Package_QFP:LQFP-64_10x10mm_P0.5mm";
+  // Every die pin is bonded. VDD has 4 pads.
+}
+
+package VFQFPN36 for STM32F103_MD = import kicad "MCU_ST_STM32F1:STM32F103T_8-B_Ux" {
+  footprint "Package_DFN_QFN:QFN-36-1EP_6x6mm_P0.5mm_EP4.1x4.1mm";
+  // 37 = VSS (exposed pad). Not bonded: VBAT, all of port C, PB8..PB15, PD2.
+}
+
+// ---- parts: die + package + memory ----
+
+part STM32F103C8T6 = STM32F103_MD {
+  package   = LQFP48;
+  symbol    = "MCU_ST_STM32F1:STM32F103C8Tx";
+  flash     = 64kB;
+  datasheet = "https://www.st.com/resource/en/datasheet/stm32f103c8.pdf";
+}
+
+part STM32F103CBT6 = STM32F103C8T6 {
+  symbol = "MCU_ST_STM32F1:STM32F103CBTx";
+  flash  = 128kB;
+}
+
+part STM32F103RBT6 = STM32F103_MD {
+  package = LQFP64;
+  symbol  = "MCU_ST_STM32F1:STM32F103RBTx";
+  flash   = 128kB;
+}
+
+part STM32F103T8U6 = STM32F103_MD {
+  package = VFQFPN36;
+  symbol  = "MCU_ST_STM32F1:STM32F103T8Ux";
+  flash   = 64kB;
+}
+
+// ---- mpn: the physical part, with distributor codes ----
+
+mpn "STM32F103C8T6" by "STMicroelectronics" = STM32F103C8T6 {
+  lcsc = "C8734";
+}
+
+mpn "STM32F103C8T6TR" by "STMicroelectronics" = STM32F103C8T6 {
+  packaging = "tape and reel";             // same part, another mpn
+}
+
+mpn "STM32F103CBT6" by "STMicroelectronics" = STM32F103CBT6 { lcsc = "C?????"; }
+mpn "STM32F103RBT6" by "STMicroelectronics" = STM32F103RBT6 { lcsc = "C?????"; }
+mpn "STM32F103T8U6" by "STMicroelectronics" = STM32F103T8U6 { lcsc = "C?????"; }
+
+// ---- reference module: generic over the package ----
+//
+// Works with C8T6, RBT6, T8U6 unchanged: the number of decoupling
+// capacitors follows the number of VDD pads of the package.
+
+module Stm32f103Core<P: STM32F103_MD>(V3: power, GND: ground, hse: frequency = 8MHz) {
+  pub mcu = P();
+
+  mcu.VSS  ~ GND;
+  mcu.VSSA ~ GND;
+  mcu.VBAT ~? V3;                          // only if bonded: the QFN36 has no VBAT
+
+  for pad in mcu.VDD.pads { V3 -- pad -- C(100nF) -- GND; }
+  mcu.VDD -- C(4.7uF) -- GND;
+
+  V3 -- FerriteBead(600R) -- mcu.VDDA -- [C(1uF) -- GND] -- C(10nF) -- GND;
+
+  mcu.HSE.in -- [C(20pF) -- GND] -- Crystal2(freq = hse, c_load = 10pF) -- [C(20pF) -- GND] -- mcu.HSE.out;
+
+  mcu.NRST  -- C(100nF) -- GND;
+  mcu.BOOT0 -- R(10k) -- GND;
+}

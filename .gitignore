@@ -1,0 +1,10 @@
+# build outputs (weft writes them to $WEFT_HOME/target, cargo to its own dir)
+target/
+*.ir.json
+__pycache__/
+
+# KiCad local state
+*.lck
+*-backups/
+fp-info-cache
+*.kicad_prl

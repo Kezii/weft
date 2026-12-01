@@ -1,0 +1,92 @@
+// usb_c_ideal.weft — the USB-C bench as it *should* read. NOT compilable.
+//
+// Most of this is now real: examples/usb_c/usb_c.weft uses namespaces, part
+// interfaces, bundle ports, tuples and per-signal chains, and matches the KiCad
+// schematic. Still not implemented here, numbered as in design/open-questions.md:
+//   (4) `~` and `--` with different meanings in one chain   (Q4)
+//   (5) fan-out to several targets in one chain              (Q5)
+//   `use kicad::{Device, Connector, ...}` grouping several namespaces
+// The rest is kept as written, as a record of the target.
+
+use kicad::{Device, Connector, Power_Protection};
+use kicad::easyeda2kicad;
+use std::protocols::{DiffPair, I2c};
+
+part R0402   = R { footprint = "Resistor_SMD:R_0402_1005Metric"; }
+part C0402   = C { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+part Tpd4e05 = TPD4E05U06DQA { value = "TPD4E05U06"; }
+
+// (1) Interfaces on parts: group the connector pins once, where the part is
+//     defined, instead of writing j["TX1+"], j["TX1-"] at every use.
+part UsbC = USB_C_Receptacle {
+  footprint = "Connector_USB:USB_C_Receptacle_Molex_105450-0101";
+  iface tx1 : DiffPair = ("TX1+", "TX1-");
+  iface rx1 : DiffPair = ("RX1+", "RX1-");
+  iface tx2 : DiffPair = ("TX2+", "TX2-");
+  iface rx2 : DiffPair = ("RX2+", "RX2-");
+  iface usb2 : DiffPair = ("D+", "D-");
+}
+
+part Hd3ss3220 = HD3SS3220RNHR {
+  iface tx1 : DiffPair = (TX1p, TX1n);
+  iface rx1 : DiffPair = (RX1p, RX1n);
+  iface tx2 : DiffPair = (TX2p, TX2n);
+  iface rx2 : DiffPair = (RX2p, RX2n);
+  iface host_tx : DiffPair = (TXp, TXn);
+  iface host_rx : DiffPair = (RXp, RXn);
+  iface i2c : I2c = (scl = "SCL/OUT2", sda = "SDA/OUT1");
+}
+
+// (2) Chains over interfaces: one statement per pair, applied signal by
+//     signal. `a -- C0402(100nF) -- b` with a, b DiffPair = two capacitors.
+module AcCouple(a: DiffPair, b: DiffPair) {
+  a -- C0402(100nF) -- b;
+}
+
+// (3) Interface ports on a two-channel part: the TPD4E05 protects two pairs.
+module Esd2Pairs(x: DiffPair, y: DiffPair, gnd) {
+  u = Tpd4e05();
+  (u["D1+"], u["D1-"]) ~ x;
+  (u["D2+"], u["D2-"]) ~ y;
+  u.GND ~ gnd;
+}
+
+module Hd3ss3220Config(u: Hd3ss3220, vbus, v3v3, v1v8, gnd) {
+  u.VDD5 ~ vbus;
+  u.VCC33 ~ v3v3 -- C0402(100nF) -- gnd;          // (4) `~` and `--` in one chain
+  gnd ~ u.GND ~ u.EP ~ u.ENn_MUX ~ u.ENn_CC ~ u.PORT;
+  u.ADDR -- R0402(0R) -- gnd;
+  v3v3 -- R0402(200k) -- (u.DIR, u["INT_N/OUT3"]);  // (5) fan-out: one part per target
+  v1v8 -- R0402(4.7k) -- u.i2c;                    // pull-ups on every I2C line
+  nc u.CURRENT_MODE, u.ID, u.VCONN_FAULT_N;
+}
+
+// (6) Interface ports on the sheet: in KiCad they become a group of sheet pins.
+module UsbCPort(V3V3, V1V8, GND, host_tx: DiffPair, host_rx: DiffPair) {
+  net VBUS;                                        // (7) rails declared, never implicit
+  j = UsbC();
+  mux = Hd3ss3220();
+  Hd3ss3220Config(mux, VBUS, V3V3, V1V8, GND);
+
+  j.VBUS ~ VBUS;
+  GND ~ j.GND ~ j.SHIELD;
+  VBUS -- [D_TVS("SMF5.0A") -- GND] -- [C0402(100nF) -- GND] -- R0402(910k) -- mux.VBUS_DET;
+  nc j.SBU1, j.SBU2;
+
+  (j.CC1, j.CC2) ~ (mux.CC1, mux.CC2);
+  Esd2Pairs(j.usb2, (j.CC1, j.CC2), GND);
+  Esd2Pairs(j.tx1, j.rx1, GND);
+  Esd2Pairs(j.tx2, j.rx2, GND);
+
+  AcCouple(mux.tx1, j.tx1);
+  AcCouple(mux.tx2, j.tx2);
+  j.rx1 ~ mux.rx1;
+  j.rx2 ~ mux.rx2;
+
+  mux.host_tx ~ host_tx;
+  mux.host_rx ~ host_rx;
+}
+
+// Compared to the v0 file: 12 single-ended `~` lines become 4 pair-wise ones,
+// the Esd4 port order (l1..l4) that is easy to get wrong disappears, and the
+// sheet exposes 2 pairs instead of 4 loose pins.

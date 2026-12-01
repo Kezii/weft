@@ -1,0 +1,1229 @@
+//! Elaboration: name resolution across files, resolved parts and interfaces,
+//! module flattening, signal bundles, merged nets. Produces the IR.
+
+use crate::parse::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const DIRS: &[&str] = &[
+    "In", "Out", "Io", "Od", "Oe", "Tri", "Passive", "PowerIn", "PowerOut", "Nc", "Free", "Unspecified",
+];
+
+/// Fields an instance can always set, besides the part's own.
+const INSTANCE_FIELDS: &[&str] = &["value", "footprint", "datasheet", "ref"];
+
+// ---------------------------------------------------------------- program
+
+/// What a `use` brought into a file's scope.
+#[derive(Debug, Clone)]
+pub enum Import {
+    /// `use kicad::Device;` -> `Device::R`
+    Namespace { alias: String, file: usize },
+    /// `use kicad::Device::R;`, `use x::{R as Res};`
+    Item { alias: String, file: usize, name: String, loc: Loc },
+    /// `use kicad::Device::*;`
+    Glob { file: usize },
+}
+
+pub struct SourceFile {
+    pub path: String,
+    /// Short name used in messages: `kicad::Device`, `usb_c`.
+    pub label: String,
+    pub items: Vec<Item>,
+    pub imports: Vec<Import>,
+}
+
+/// A definition: (file index, name).
+pub type DefId = (usize, String);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Part,
+    Interface,
+    Module,
+}
+
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Part => "part",
+        Kind::Interface => "interface",
+        Kind::Module => "module",
+    }
+}
+
+// ---------------------------------------------------------------- definitions
+
+#[derive(Clone, Debug)]
+pub struct Pin {
+    pub number: String,
+    pub name: Option<String>,
+    pub dir: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Iface {
+    pub name: String,
+    pub signals: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PartIface {
+    pub name: String,
+    pub iface: DefId,
+    /// One pin name or number per interface signal, in signal order.
+    pub pins: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub name: String,
+    pub lib_id: String,
+    pub fields: Vec<(String, String)>,
+    pub pins: Vec<Pin>,
+    pub ifaces: Vec<PartIface>,
+    /// Composition chain, root first: [Device::R, usb_c::R0402].
+    pub lineage: Vec<DefId>,
+}
+
+impl Part {
+    fn field(&self, k: &str) -> Option<&str> {
+        self.fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.as_str())
+    }
+
+    fn set_field(&mut self, k: &str, v: &str) {
+        match self.fields.iter_mut().find(|(f, _)| f == k) {
+            Some(slot) => slot.1 = v.to_string(),
+            None => self.fields.push((k.to_string(), v.to_string())),
+        }
+    }
+
+    /// Pin numbers matching a pin name or a pin number.
+    fn lookup(&self, s: &str) -> Vec<String> {
+        let by_name: Vec<String> =
+            self.pins.iter().filter(|p| p.name.as_deref() == Some(s)).map(|p| p.number.clone()).collect();
+        if !by_name.is_empty() {
+            return by_name;
+        }
+        self.pins.iter().filter(|p| p.number == s).map(|p| p.number.clone()).collect()
+    }
+
+    fn pin_names(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for p in &self.pins {
+            let n = p.name.as_deref().unwrap_or(&p.number);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        names.join(", ")
+    }
+}
+
+pub struct Defs<'a> {
+    files: &'a [SourceFile],
+    locals: Vec<HashMap<String, Kind>>,
+    parts: HashMap<DefId, Part>,
+    ifaces: HashMap<DefId, Iface>,
+    modules: HashMap<DefId, &'a ModuleDef>,
+}
+
+impl<'a> Defs<'a> {
+    fn label(&self, id: &DefId) -> String {
+        format!("{}::{}", self.files[id.0].label, id.1)
+    }
+
+    /// Resolves a name as seen from `file`.
+    fn resolve(&self, file: usize, path: &[String], loc: &Loc) -> Result<(DefId, Kind)> {
+        let local = |f: usize, name: &str| self.locals[f].get(name).map(|k| ((f, name.to_string()), *k));
+        match path {
+            [name] => {
+                if let Some(r) = local(file, name) {
+                    return Ok(r);
+                }
+                for imp in &self.files[file].imports {
+                    if let Import::Item { alias, file: f, name: n, loc: iloc } = imp {
+                        if alias == name {
+                            return local(*f, n).ok_or_else(|| {
+                                Error::at(iloc, format!("`{}` has no `{n}`", self.files[*f].label))
+                            });
+                        }
+                    }
+                }
+                let mut found: Vec<(DefId, Kind)> = Vec::new();
+                for imp in &self.files[file].imports {
+                    if let Import::Glob { file: f } = imp {
+                        if let Some(r) = local(*f, name) {
+                            if !found.iter().any(|(id, _)| *id == r.0) {
+                                found.push(r);
+                            }
+                        }
+                    }
+                }
+                match found.len() {
+                    1 => Ok(found.pop().unwrap()),
+                    0 => Err(Error::at(loc, format!("`{name}` is not defined"))),
+                    _ => Err(Error::at(
+                        loc,
+                        format!(
+                            "`{name}` is ambiguous: it is in {}; import it explicitly (`use ...::{{{name}}};`) or qualify it",
+                            found.iter().map(|(id, _)| self.files[id.0].label.clone()).collect::<Vec<_>>().join(" and ")
+                        ),
+                    )),
+                }
+            }
+            [ns, name] => {
+                for imp in &self.files[file].imports {
+                    if let Import::Namespace { alias, file: f } = imp {
+                        if alias == ns {
+                            return local(*f, name).ok_or_else(|| {
+                                Error::at(loc, format!("`{}` has no `{name}`", self.files[*f].label))
+                            });
+                        }
+                    }
+                }
+                Err(Error::at(loc, format!("unknown namespace `{ns}` (add `use ...::{ns};`)")))
+            }
+            _ => Err(Error::at(
+                loc,
+                format!("`{}`: only `Name` or `Namespace::Name` (import the namespace with `use`)", show(path)),
+            )),
+        }
+    }
+
+    fn resolve_kind(&self, file: usize, path: &[String], want: Kind, loc: &Loc) -> Result<DefId> {
+        let (id, k) = self.resolve(file, path, loc)?;
+        if k != want {
+            return Err(Error::at(loc, format!("`{}` is a {}, not a {}", show(path), kind_name(k), kind_name(want))));
+        }
+        Ok(id)
+    }
+
+    /// The top module, looked up in the main file (index 0).
+    pub fn top(&self, name: &str) -> Result<DefId> {
+        let loc = Loc { file: self.files[0].path.clone(), line: 1, col: 1 };
+        self.resolve_kind(0, &[name.to_string()], Kind::Module, &loc)
+            .map_err(|_| Error::bare(format!("top module `{name}` not found")))
+    }
+
+    pub fn has_local_module(&self, name: &str) -> bool {
+        self.locals[0].get(name) == Some(&Kind::Module)
+    }
+}
+
+pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
+    let mut locals = vec![HashMap::new(); files.len()];
+    let mut raw_parts: HashMap<DefId, &PartDef> = HashMap::new();
+    let mut raw_ifaces: Vec<(DefId, &InterfaceDef)> = Vec::new();
+    let mut modules = HashMap::new();
+    for (fi, f) in files.iter().enumerate() {
+        for it in &f.items {
+            let (name, kind, loc) = match it {
+                Item::Part(p) => (&p.name, Kind::Part, &p.loc),
+                Item::Interface(i) => (&i.name, Kind::Interface, &i.loc),
+                Item::Module(m) => (&m.name, Kind::Module, &m.loc),
+                Item::Use { .. } => continue,
+            };
+            if locals[fi].insert(name.clone(), kind).is_some() {
+                return Err(Error::at(loc, format!("`{name}` is defined twice in this file")));
+            }
+            let id = (fi, name.clone());
+            match it {
+                Item::Part(p) => {
+                    raw_parts.insert(id, p);
+                }
+                Item::Interface(i) => raw_ifaces.push((id, i)),
+                Item::Module(m) => {
+                    modules.insert(id, m);
+                }
+                Item::Use { .. } => {}
+            }
+        }
+    }
+    let mut defs = Defs { files, locals, parts: HashMap::new(), ifaces: HashMap::new(), modules };
+    for (id, i) in raw_ifaces {
+        let mut sigs: Vec<String> = Vec::new();
+        for (s, _) in &i.signals {
+            if sigs.contains(s) {
+                return Err(Error::at(&i.loc, format!("signal `{s}` declared twice")));
+            }
+            sigs.push(s.clone());
+        }
+        defs.ifaces.insert(id, Iface { name: i.name.clone(), signals: sigs });
+    }
+    let ids: Vec<DefId> = raw_parts.keys().cloned().collect();
+    for id in ids {
+        resolve_part(&id, &raw_parts, &mut defs, &mut Vec::new())?;
+    }
+    Ok(defs)
+}
+
+fn resolve_part(
+    id: &DefId,
+    raw: &HashMap<DefId, &PartDef>,
+    defs: &mut Defs,
+    stack: &mut Vec<DefId>,
+) -> Result<Part> {
+    if let Some(p) = defs.parts.get(id) {
+        return Ok(p.clone());
+    }
+    let def = raw[id];
+    if stack.contains(id) {
+        return Err(Error::at(&def.loc, format!("circular composition involving `{}`", def.name)));
+    }
+    stack.push(id.clone());
+    let mut part = match &def.base {
+        PartBase::Kicad(lib_id) => {
+            if !lib_id.contains(':') {
+                return Err(Error::at(&def.loc, format!("invalid lib_id `{lib_id}`: expected \"Library:Symbol\"")));
+            }
+            Part {
+                name: def.name.clone(),
+                lib_id: lib_id.clone(),
+                fields: Vec::new(),
+                pins: Vec::new(),
+                ifaces: Vec::new(),
+                lineage: Vec::new(),
+            }
+        }
+        PartBase::Part(path) => {
+            let base = defs.resolve_kind(id.0, path, Kind::Part, &def.loc)?;
+            let mut b = resolve_part(&base, raw, defs, stack)?;
+            b.name = def.name.clone();
+            b
+        }
+    };
+    stack.pop();
+    part.lineage.push(id.clone());
+    if !def.pins.is_empty() && matches!(def.base, PartBase::Part(_)) {
+        return Err(Error::at(&def.loc, "a composition cannot add pins: pins come from the KiCad symbol"));
+    }
+    for d in &def.pins {
+        if !DIRS.contains(&d.dir.as_str()) {
+            return Err(Error::at(&def.loc, format!("unknown direction `{}`; valid: {}", d.dir, DIRS.join(", "))));
+        }
+        for n in &d.numbers {
+            if part.pins.iter().any(|p| &p.number == n) {
+                return Err(Error::at(&def.loc, format!("pin number `{n}` declared twice")));
+            }
+            part.pins.push(Pin { number: n.clone(), name: d.name.clone(), dir: d.dir.clone() });
+        }
+    }
+    for (k, v) in &def.fields {
+        part.set_field(k, v);
+    }
+    for decl in &def.ifaces {
+        let iid = defs.resolve_kind(id.0, &decl.ty, Kind::Interface, &decl.loc)?;
+        let iface = defs.ifaces[&iid].clone();
+        let pins: Vec<String> = match &decl.map {
+            IfaceMap::Pos(v) => {
+                if v.len() != iface.signals.len() {
+                    return Err(Error::at(
+                        &decl.loc,
+                        format!("`{}` has {} signals ({}), got {} pin(s)", iface.name, iface.signals.len(), iface.signals.join(", "), v.len()),
+                    ));
+                }
+                v.clone()
+            }
+            IfaceMap::Named(v) => {
+                let mut out = Vec::new();
+                for s in &iface.signals {
+                    match v.iter().find(|(k, _)| k == s) {
+                        Some((_, pin)) => out.push(pin.clone()),
+                        None => return Err(Error::at(&decl.loc, format!("signal `{s}` of `{}` is not mapped", iface.name))),
+                    }
+                }
+                if let Some((k, _)) = v.iter().find(|(k, _)| !iface.signals.contains(k)) {
+                    return Err(Error::at(&decl.loc, format!("`{}` has no signal `{k}`", iface.name)));
+                }
+                out
+            }
+        };
+        for p in &pins {
+            if part.lookup(p).is_empty() {
+                return Err(Error::at(&decl.loc, format!("`{}` has no pin `{p}`; pins: {}", part.name, part.pin_names())));
+            }
+        }
+        if part.ifaces.iter().any(|i| i.name == decl.name) || !part.lookup(&decl.name).is_empty() {
+            return Err(Error::at(&decl.loc, format!("`{}` already has a pin or interface named `{}`", part.name, decl.name)));
+        }
+        part.ifaces.push(PartIface { name: decl.name.clone(), iface: iid, pins });
+    }
+    defs.parts.insert(id.clone(), part.clone());
+    Ok(part)
+}
+
+// ---------------------------------------------------------------- nets
+
+#[derive(Clone)]
+struct NameCand {
+    depth: usize,
+    order: usize,
+    name: String,
+}
+
+struct Nets {
+    parent: Vec<usize>,
+    cand: Vec<Option<NameCand>>,
+    explicit: Vec<bool>,
+    implicit_loc: Vec<Option<(String, Loc)>>,
+}
+
+impl Nets {
+    fn new_net(&mut self) -> usize {
+        self.parent.push(self.parent.len());
+        self.cand.push(None);
+        self.explicit.push(false);
+        self.implicit_loc.push(None);
+        self.parent.len() - 1
+    }
+
+    fn find(&mut self, mut a: usize) -> usize {
+        while self.parent[a] != a {
+            self.parent[a] = self.parent[self.parent[a]];
+            a = self.parent[a];
+        }
+        a
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        self.parent[rb] = ra;
+        let best = match (self.cand[ra].take(), self.cand[rb].take()) {
+            (Some(x), Some(y)) => Some(if (y.depth, y.order) < (x.depth, x.order) { y } else { x }),
+            (x, y) => x.or(y),
+        };
+        self.cand[ra] = best;
+        self.explicit[ra] |= self.explicit[rb];
+        if self.implicit_loc[ra].is_none() {
+            self.implicit_loc[ra] = self.implicit_loc[rb].take();
+        }
+    }
+
+    fn name(&mut self, a: usize, depth: usize, order: usize, name: String) {
+        let r = self.find(a);
+        let c = NameCand { depth, order, name };
+        match &self.cand[r] {
+            Some(old) if (old.depth, old.order) <= (c.depth, c.order) => {}
+            _ => self.cand[r] = Some(c),
+        }
+    }
+
+    fn mark_explicit(&mut self, a: usize) {
+        let r = self.find(a);
+        self.explicit[r] = true;
+    }
+}
+
+// ---------------------------------------------------------------- flattening
+
+struct Comp {
+    path: String,
+    part: Part,
+    ref_: Option<String>,
+    pin_net: BTreeMap<String, usize>,
+    nc: BTreeSet<String>,
+}
+
+#[derive(Clone)]
+enum Bind {
+    Net(usize),
+    /// A bundle of nets, one per signal of an interface.
+    Bundle(DefId, Vec<usize>),
+    Comp(usize),
+    Mod(String, HashMap<String, Bind>),
+}
+
+/// What a node resolves to.
+#[derive(Clone)]
+enum Conn {
+    Net(usize),
+    /// None = a tuple `(a, b)`, compatible with any interface of the same width.
+    Bundle(Option<DefId>, Vec<usize>),
+}
+
+/// A chain with its nodes already resolved.
+enum R<'c> {
+    Conn(Conn, Loc),
+    Call(Option<String>, &'c Call),
+    Branch(Vec<R<'c>>, Loc),
+}
+
+struct Scope {
+    file: usize,
+    prefix: String, // net name prefix: "" at the top, "usb." inside
+    path: String,   // component path prefix: "", "usb/"
+    depth: usize,
+    binds: HashMap<String, Bind>,
+    anon: HashMap<String, usize>,
+}
+
+pub struct Elab<'a> {
+    defs: &'a Defs<'a>,
+    nets: Nets,
+    comps: Vec<Comp>,
+    order: usize,
+    depth_guard: usize,
+    top_ports: Vec<usize>,
+    /// Designators start at ref_base + 1 (R301, C301, ... with 300).
+    pub ref_base: usize,
+}
+
+impl<'a> Elab<'a> {
+    pub fn new(defs: &'a Defs<'a>) -> Self {
+        Elab {
+            defs,
+            nets: Nets { parent: vec![], cand: vec![], explicit: vec![], implicit_loc: vec![] },
+            comps: vec![],
+            order: 0,
+            depth_guard: 0,
+            top_ports: Vec::new(),
+            ref_base: 0,
+        }
+    }
+
+    fn tick(&mut self) -> usize {
+        self.order += 1;
+        self.order
+    }
+
+    /// A port type: a part (component port) or an interface.
+    fn port_type(&self, file: usize, ty: &[String], loc: &Loc) -> Result<(DefId, Kind)> {
+        let (id, k) = self.defs.resolve(file, ty, loc)?;
+        if k == Kind::Module {
+            return Err(Error::at(loc, format!("`{}` is a module: a port type must be a part or an interface", show(ty))));
+        }
+        Ok((id, k))
+    }
+
+    /// New nets for every signal of an interface, named `<base>_<signal>`.
+    fn new_bundle(&mut self, iid: &DefId, depth: usize, base: &str) -> Vec<usize> {
+        let sigs = self.defs.ifaces[iid].signals.clone();
+        sigs.iter()
+            .map(|s| {
+                let n = self.nets.new_net();
+                let o = self.tick();
+                self.nets.name(n, depth, o, format!("{base}_{s}"));
+                self.nets.mark_explicit(n);
+                n
+            })
+            .collect()
+    }
+
+    pub fn top(&mut self, id: &DefId) -> Result<()> {
+        let def = self.defs.modules[id];
+        let mut ports = Vec::new();
+        for (p, ty) in &def.ports {
+            match ty {
+                None => {
+                    let n = self.nets.new_net();
+                    self.nets.mark_explicit(n);
+                    let o = self.tick();
+                    self.nets.name(n, 0, o, p.clone());
+                    self.top_ports.push(n);
+                    ports.push(Bind::Net(n));
+                }
+                Some(ty) => match self.port_type(id.0, ty, &def.loc)? {
+                    (iid, Kind::Interface) => {
+                        let nets = self.new_bundle(&iid, 0, p);
+                        self.top_ports.extend(&nets);
+                        ports.push(Bind::Bundle(iid, nets));
+                    }
+                    _ => {
+                        return Err(Error::at(&def.loc, format!("the top module cannot have component ports (`{p}`)")))
+                    }
+                },
+            }
+        }
+        let mut scope =
+            Scope { file: id.0, prefix: String::new(), path: String::new(), depth: 0, binds: HashMap::new(), anon: HashMap::new() };
+        self.instantiate(def, &mut scope, ports)
+    }
+
+    fn instantiate(&mut self, def: &ModuleDef, scope: &mut Scope, ports: Vec<Bind>) -> Result<()> {
+        self.depth_guard += 1;
+        if self.depth_guard > 64 {
+            return Err(Error::at(&def.loc, "modules nested too deeply (recursion?)"));
+        }
+        for ((p, _), b) in def.ports.iter().zip(ports) {
+            match &b {
+                Bind::Net(n) => {
+                    let o = self.tick();
+                    self.nets.name(*n, scope.depth, o, format!("{}{p}", scope.prefix));
+                    self.nets.mark_explicit(*n);
+                }
+                Bind::Bundle(iid, nets) => {
+                    let sigs = self.defs.ifaces[iid].signals.clone();
+                    for (s, n) in sigs.iter().zip(nets) {
+                        let o = self.tick();
+                        self.nets.name(*n, scope.depth, o, format!("{}{p}_{s}", scope.prefix));
+                        self.nets.mark_explicit(*n);
+                    }
+                }
+                _ => {}
+            }
+            scope.binds.insert(p.clone(), b);
+        }
+        for st in &def.body {
+            self.stmt(st, scope)?;
+        }
+        self.depth_guard -= 1;
+        Ok(())
+    }
+
+    fn stmt(&mut self, st: &Stmt, scope: &mut Scope) -> Result<()> {
+        match st {
+            Stmt::Net(names, ty) => {
+                let iface = match ty {
+                    None => None,
+                    Some(t) => {
+                        let loc = &names[0].1;
+                        Some(self.defs.resolve_kind(scope.file, t, Kind::Interface, loc)?)
+                    }
+                };
+                for (n, loc) in names {
+                    if scope.binds.contains_key(n) {
+                        return Err(Error::at(loc, format!("`{n}` is already defined in this module")));
+                    }
+                    let b = match &iface {
+                        None => {
+                            let id = self.nets.new_net();
+                            self.nets.mark_explicit(id);
+                            let o = self.tick();
+                            self.nets.name(id, scope.depth, o, format!("{}{n}", scope.prefix));
+                            Bind::Net(id)
+                        }
+                        Some(iid) => {
+                            let nets = self.new_bundle(iid, scope.depth, &format!("{}{n}", scope.prefix));
+                            Bind::Bundle(iid.clone(), nets)
+                        }
+                    };
+                    scope.binds.insert(n.clone(), b);
+                }
+            }
+            Stmt::Nc(nodes) => {
+                for node in nodes {
+                    let (ci, nums) = self.comp_pins(node, scope)?;
+                    for n in nums {
+                        self.comps[ci].nc.insert(n);
+                    }
+                }
+            }
+            Stmt::Bind(name, call, loc) => {
+                if scope.binds.contains_key(name) {
+                    return Err(Error::at(loc, format!("`{name}` is already defined in this module")));
+                }
+                let b = self.call(call, Some(name), scope)?;
+                scope.binds.insert(name.clone(), b);
+            }
+            Stmt::Chain(ch) => {
+                if let [Elem::Call(name, call)] = ch.elems.as_slice() {
+                    let b = self.call(call, name.as_deref(), scope)?;
+                    if let Some(n) = name {
+                        scope.binds.insert(n.clone(), b);
+                    }
+                } else {
+                    let tree = self.pre(&ch.elems, scope)?;
+                    let width = self.width(&tree, &ch.loc)?;
+                    for k in 0..width {
+                        self.emit(&tree, None, k, width, scope)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Instantiates a part or a module.
+    fn call(&mut self, call: &Call, name: Option<&str>, scope: &mut Scope) -> Result<Bind> {
+        let (id, kind) = self.defs.resolve(scope.file, &call.callee, &call.loc)?;
+        match kind {
+            Kind::Part => self.call_part(&id, call, name, scope),
+            Kind::Module => self.call_module(&id, call, name, scope),
+            Kind::Interface => Err(Error::at(
+                &call.loc,
+                format!("`{}` is an interface: declare one with `net x : {};`", show(&call.callee), show(&call.callee)),
+            )),
+        }
+    }
+
+    fn call_part(&mut self, id: &DefId, call: &Call, name: Option<&str>, scope: &mut Scope) -> Result<Bind> {
+        let mut part = self.defs.parts[id].clone();
+        let mut ref_ = None;
+        let mut pos = 0;
+        for a in &call.args {
+            let (k, v, loc) = match a {
+                Arg::Pos(v) => {
+                    pos += 1;
+                    if pos > 1 {
+                        return Err(Error::at(&call.loc, "a part takes a single positional argument (its value)"));
+                    }
+                    ("value".to_string(), v, &call.loc)
+                }
+                Arg::Named(k, v, l) => (k.clone(), v, l),
+            };
+            let text = match v {
+                Value::Text(t) => t.clone(),
+                Value::Node(n) if n.subs.is_empty() => n.base.clone(),
+                Value::Node(n) => return Err(Error::at(&n.loc, "expected a value, found a pin reference")),
+                Value::Tuple(_, l) => return Err(Error::at(l, "expected a value, found a tuple")),
+            };
+            if !INSTANCE_FIELDS.contains(&k.as_str()) && part.field(&k).is_none() {
+                return Err(Error::at(loc, format!("part `{}` has no field `{k}`", part.name)));
+            }
+            if k == "ref" {
+                ref_ = Some(text);
+            } else {
+                part.set_field(&k, &text);
+            }
+        }
+        let path = match name {
+            Some(n) => format!("{}{n}", scope.path),
+            None => {
+                let c = scope.anon.entry(part.name.clone()).or_insert(0);
+                *c += 1;
+                format!("{}{}#{}", scope.path, part.name, c)
+            }
+        };
+        self.comps.push(Comp { path, part, ref_, pin_net: BTreeMap::new(), nc: BTreeSet::new() });
+        Ok(Bind::Comp(self.comps.len() - 1))
+    }
+
+    fn call_module(&mut self, id: &DefId, call: &Call, name: Option<&str>, scope: &mut Scope) -> Result<Bind> {
+        let def = self.defs.modules[id];
+        let mut ports: Vec<Option<Bind>> = vec![None; def.ports.len()];
+        let mut pos = 0;
+        for a in &call.args {
+            let (idx, v) = match a {
+                Arg::Pos(v) => {
+                    pos += 1;
+                    if pos > def.ports.len() {
+                        return Err(Error::at(&call.loc, format!("`{}` has {} ports", def.name, def.ports.len())));
+                    }
+                    (pos - 1, v)
+                }
+                Arg::Named(k, v, l) => match def.ports.iter().position(|(p, _)| p == k) {
+                    Some(i) => (i, v),
+                    None => return Err(Error::at(l, format!("`{}` has no port `{k}`", def.name))),
+                },
+            };
+            let (pname, pty) = &def.ports[idx];
+            let bind = self.port_arg(id.0, pname, pty.as_deref(), v, &call.loc, scope)?;
+            if ports[idx].replace(bind).is_some() {
+                return Err(Error::at(&call.loc, format!("port `{pname}` connected twice")));
+            }
+        }
+        let missing: Vec<&str> =
+            def.ports.iter().zip(&ports).filter(|(_, n)| n.is_none()).map(|((p, _), _)| p.as_str()).collect();
+        if !missing.is_empty() {
+            return Err(Error::at(&call.loc, format!("unconnected ports: {}", missing.join(", "))));
+        }
+        let ports: Vec<Bind> = ports.into_iter().map(|p| p.unwrap()).collect();
+        let inst = match name {
+            Some(n) => n.to_string(),
+            None => {
+                let c = scope.anon.entry(def.name.clone()).or_insert(0);
+                *c += 1;
+                format!("{}#{}", def.name, c)
+            }
+        };
+        let mut sub = Scope {
+            file: id.0,
+            prefix: format!("{}{inst}.", scope.prefix),
+            path: format!("{}{inst}/", scope.path),
+            depth: scope.depth + 1,
+            binds: HashMap::new(),
+            anon: HashMap::new(),
+        };
+        self.instantiate(def, &mut sub, ports)?;
+        let port_map = def
+            .ports
+            .iter()
+            .filter_map(|(p, _)| match &sub.binds[p] {
+                b @ (Bind::Net(_) | Bind::Bundle(..)) => Some((p.clone(), b.clone())),
+                _ => None,
+            })
+            .collect();
+        Ok(Bind::Mod(def.name.clone(), port_map))
+    }
+
+    /// The value passed to a module port.
+    fn port_arg(
+        &mut self,
+        mod_file: usize,
+        pname: &str,
+        pty: Option<&[String]>,
+        v: &Value,
+        call_loc: &Loc,
+        scope: &mut Scope,
+    ) -> Result<Bind> {
+        let Some(ty) = pty else {
+            return match v {
+                Value::Node(n) => match self.node(n, scope)? {
+                    Conn::Net(id) => Ok(Bind::Net(id)),
+                    Conn::Bundle(..) => Err(Error::at(&n.loc, format!("port `{pname}` takes a net, `{}` is a bundle", n.show()))),
+                },
+                Value::Tuple(_, l) => Err(Error::at(l, format!("port `{pname}` takes a net, found a tuple"))),
+                Value::Text(t) => Err(Error::at(call_loc, format!("port `{pname}` takes a net, found `{t}`"))),
+            };
+        };
+        match self.port_type(mod_file, ty, call_loc)? {
+            (pid, Kind::Part) => match v {
+                Value::Node(n) if n.subs.is_empty() => match scope.binds.get(&n.base) {
+                    Some(Bind::Comp(ci)) => {
+                        let part = &self.comps[*ci].part;
+                        if !part.lineage.contains(&pid) {
+                            return Err(Error::at(
+                                &n.loc,
+                                format!("port `{pname}` takes a `{}`, `{}` is a `{}`", self.defs.label(&pid), n.base, part.name),
+                            ));
+                        }
+                        Ok(Bind::Comp(*ci))
+                    }
+                    _ => Err(Error::at(&n.loc, format!("port `{pname}` takes a `{}` component", show(ty)))),
+                },
+                _ => Err(Error::at(call_loc, format!("port `{pname}` takes a `{}` component", show(ty)))),
+            },
+            (iid, _) => {
+                let conn = match v {
+                    Value::Node(n) => self.node(n, scope)?,
+                    Value::Tuple(nodes, l) => self.tuple(nodes, l, scope)?,
+                    Value::Text(t) => {
+                        return Err(Error::at(call_loc, format!("port `{pname}` takes a `{}`, found `{t}`", show(ty))))
+                    }
+                };
+                let iface = &self.defs.ifaces[&iid];
+                match conn {
+                    Conn::Bundle(Some(other), nets) if other == iid => Ok(Bind::Bundle(iid, nets)),
+                    Conn::Bundle(None, nets) if nets.len() == iface.signals.len() => Ok(Bind::Bundle(iid, nets)),
+                    Conn::Bundle(None, nets) => Err(Error::at(
+                        call_loc,
+                        format!("port `{pname}` is a `{}` ({} signals), the tuple has {}", iface.name, iface.signals.len(), nets.len()),
+                    )),
+                    Conn::Bundle(Some(other), _) => Err(Error::at(
+                        call_loc,
+                        format!("port `{pname}` is a `{}`, got a `{}`", iface.name, self.defs.ifaces[&other].name),
+                    )),
+                    Conn::Net(_) => Err(Error::at(call_loc, format!("port `{pname}` is a `{}`, got a single net", iface.name))),
+                }
+            }
+        }
+    }
+
+    fn pin_net(&mut self, ci: usize, num: &str) -> usize {
+        if let Some(n) = self.comps[ci].pin_net.get(num) {
+            return *n;
+        }
+        let n = self.nets.new_net();
+        self.comps[ci].pin_net.insert(num.to_string(), n);
+        n
+    }
+
+    /// The net of a pin name or number (several pins with one name are joined).
+    fn pin_conn(&mut self, ci: usize, pin: &str) -> Option<usize> {
+        let nums = self.comps[ci].part.lookup(pin);
+        let first = self.pin_net(ci, nums.first()?);
+        for n in &nums[1..] {
+            let other = self.pin_net(ci, n);
+            self.nets.union(first, other);
+        }
+        Some(first)
+    }
+
+    fn comp_pins(&mut self, node: &Node, scope: &Scope) -> Result<(usize, Vec<String>)> {
+        let Some(Bind::Comp(ci)) = scope.binds.get(&node.base).cloned() else {
+            return Err(Error::at(&node.loc, format!("`{}` is not a component", node.base)));
+        };
+        let [sub] = node.subs.as_slice() else {
+            return Err(Error::at(&node.loc, format!("a single pin is needed: `{}.NAME`", node.base)));
+        };
+        let nums = self.comps[ci].part.lookup(sub);
+        if nums.is_empty() {
+            let p = &self.comps[ci].part;
+            return Err(Error::at(&node.loc, format!("`{}` ({}) has no pin `{sub}`; pins: {}", node.base, p.name, p.pin_names())));
+        }
+        Ok((ci, nums))
+    }
+
+    /// Picks one signal out of a bundle.
+    fn signal(&self, iid: &DefId, nets: &[usize], sig: &str, node: &Node) -> Result<usize> {
+        let iface = &self.defs.ifaces[iid];
+        match iface.signals.iter().position(|s| s == sig) {
+            Some(i) => Ok(nets[i]),
+            None => Err(Error::at(&node.loc, format!("`{}` has no signal `{sig}`; signals: {}", iface.name, iface.signals.join(", ")))),
+        }
+    }
+
+    /// Resolves a node to a net or a bundle.
+    fn node(&mut self, node: &Node, scope: &mut Scope) -> Result<Conn> {
+        let subs = node.subs.as_slice();
+        let too_deep = || Error::at(&node.loc, format!("`{}`: too many `.` levels", node.show()));
+        match scope.binds.get(&node.base).cloned() {
+            Some(Bind::Net(n)) => match subs {
+                [] => Ok(Conn::Net(n)),
+                [s, ..] => Err(Error::at(&node.loc, format!("`{}` is a net, it has no `.{s}`", node.base))),
+            },
+            Some(Bind::Bundle(iid, nets)) => match subs {
+                [] => Ok(Conn::Bundle(Some(iid), nets)),
+                [s] => Ok(Conn::Net(self.signal(&iid, &nets, s, node)?)),
+                _ => Err(too_deep()),
+            },
+            Some(Bind::Comp(ci)) => {
+                let Some(first) = subs.first() else {
+                    return Err(Error::at(&node.loc, format!("`{}` is a component: name the pin, `{}.NAME`", node.base, node.base)));
+                };
+                let part_iface = self.comps[ci].part.ifaces.iter().find(|i| &i.name == first).cloned();
+                if let Some(pi) = part_iface {
+                    let mut nets = Vec::new();
+                    for p in &pi.pins {
+                        nets.push(self.pin_conn(ci, p).expect("interface pins are checked at definition"));
+                    }
+                    return match &subs[1..] {
+                        [] => Ok(Conn::Bundle(Some(pi.iface), nets)),
+                        [s] => Ok(Conn::Net(self.signal(&pi.iface, &nets, s, node)?)),
+                        _ => Err(too_deep()),
+                    };
+                }
+                if subs.len() > 1 {
+                    return Err(too_deep());
+                }
+                match self.pin_conn(ci, first) {
+                    Some(n) => Ok(Conn::Net(n)),
+                    None => {
+                        let p = &self.comps[ci].part;
+                        let ifs: Vec<&str> = p.ifaces.iter().map(|i| i.name.as_str()).collect();
+                        let extra = if ifs.is_empty() { String::new() } else { format!("; interfaces: {}", ifs.join(", ")) };
+                        Err(Error::at(
+                            &node.loc,
+                            format!("`{}` ({}) has no pin `{first}`; pins: {}{extra}", node.base, p.name, p.pin_names()),
+                        ))
+                    }
+                }
+            }
+            Some(Bind::Mod(m, ports)) => {
+                let Some(first) = subs.first() else {
+                    return Err(Error::at(&node.loc, format!("`{}` is a `{m}` module: name the port", node.base)));
+                };
+                match (ports.get(first), &subs[1..]) {
+                    (None, _) => Err(Error::at(&node.loc, format!("module `{m}` has no port `{first}`"))),
+                    (Some(Bind::Net(n)), []) => Ok(Conn::Net(*n)),
+                    (Some(Bind::Bundle(iid, nets)), []) => Ok(Conn::Bundle(Some(iid.clone()), nets.clone())),
+                    (Some(Bind::Bundle(iid, nets)), [s]) => Ok(Conn::Net(self.signal(iid, nets, s, node)?)),
+                    _ => Err(too_deep()),
+                }
+            }
+            None if subs.is_empty() => {
+                // implicit net: a new name used as a node
+                let id = self.nets.new_net();
+                let o = self.tick();
+                self.nets.name(id, scope.depth, o, format!("{}{}", scope.prefix, node.base));
+                self.nets.implicit_loc[id] = Some((node.base.clone(), node.loc.clone()));
+                scope.binds.insert(node.base.clone(), Bind::Net(id));
+                Ok(Conn::Net(id))
+            }
+            None => Err(Error::at(&node.loc, format!("`{}` is not defined", node.base))),
+        }
+    }
+
+    fn tuple(&mut self, nodes: &[Node], _loc: &Loc, scope: &mut Scope) -> Result<Conn> {
+        let mut nets = Vec::new();
+        for n in nodes {
+            match self.node(n, scope)? {
+                Conn::Net(id) => nets.push(id),
+                Conn::Bundle(..) => return Err(Error::at(&n.loc, format!("`{}` is a bundle: a tuple holds single nets", n.show()))),
+            }
+        }
+        Ok(Conn::Bundle(None, nets))
+    }
+
+    /// Resolves every node of a chain once, before any copy is emitted.
+    fn pre<'c>(&mut self, elems: &'c [Elem], scope: &mut Scope) -> Result<Vec<R<'c>>> {
+        let mut out = Vec::new();
+        for e in elems {
+            out.push(match e {
+                Elem::Node(n) => R::Conn(self.node(n, scope)?, n.loc.clone()),
+                Elem::Tuple(nodes, l) => R::Conn(self.tuple(nodes, l, scope)?, l.clone()),
+                Elem::Call(name, call) => {
+                    let (_, kind) = self.defs.resolve(scope.file, &call.callee, &call.loc)?;
+                    if kind != Kind::Part {
+                        return Err(Error::at(&call.loc, format!("a {} cannot be placed in a chain (v0)", kind_name(kind))));
+                    }
+                    R::Call(name.clone(), call)
+                }
+                Elem::Branch(ch) => R::Branch(self.pre(&ch.elems, scope)?, ch.loc.clone()),
+            });
+        }
+        if let Some(R::Call(_, call)) = out.last() {
+            if out.len() > 1 || matches!(elems.first(), Some(Elem::Call(..))) {
+                return Err(Error::at(
+                    &call.loc,
+                    format!("the chain ends on `{}`: its second end is left unconnected", show(&call.callee)),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many copies of the chain: 1, or the width of its bundles.
+    fn width(&self, tree: &[R], loc: &Loc) -> Result<usize> {
+        fn walk(t: &[R], out: &mut Vec<(Option<DefId>, usize, Loc)>) {
+            for r in t {
+                match r {
+                    R::Conn(Conn::Bundle(i, nets), l) => out.push((i.clone(), nets.len(), l.clone())),
+                    R::Branch(b, _) => walk(b, out),
+                    _ => {}
+                }
+            }
+        }
+        // A single net joined directly to a bundle would short all its signals
+        // together. Through a part it is fine: `v -- R(4.7k) -- i2c` is one
+        // pull-up per line, `a -- [C(1pF) -- gnd]` one shunt per signal.
+        fn shorts<'t>(t: &'t [R<'t>], before: Option<&'t R<'t>>) -> Option<Loc> {
+            let mut prev = before;
+            for r in t {
+                if let (Some(R::Conn(a, _)), R::Conn(b, l)) = (prev, r) {
+                    if matches!(a, Conn::Net(_)) != matches!(b, Conn::Net(_)) {
+                        return Some(l.clone());
+                    }
+                }
+                if let R::Branch(sub, _) = r {
+                    if let Some(l) = shorts(sub, prev) {
+                        return Some(l);
+                    }
+                    continue; // the main chain continues from the node before the branch
+                }
+                prev = Some(r);
+            }
+            None
+        }
+        if let Some(l) = shorts(tree, None) {
+            return Err(Error::at(&l, "a single net joined directly to a bundle would short all its signals together"));
+        }
+        let mut bundles = Vec::new();
+        walk(tree, &mut bundles);
+        let Some((first_iface, w, _)) = bundles.first().cloned() else {
+            return Ok(1);
+        };
+        for (i, n, l) in &bundles {
+            if *n != w {
+                return Err(Error::at(l, format!("bundles of different width in one chain ({w} and {n})")));
+            }
+            if let (Some(a), Some(b)) = (&first_iface, i) {
+                if a != b {
+                    return Err(Error::at(
+                        l,
+                        format!("`{}` and `{}` in one chain", self.defs.ifaces[a].name, self.defs.ifaces[b].name),
+                    ));
+                }
+            }
+        }
+        let _ = loc;
+        Ok(w)
+    }
+
+    /// Emits copy `k` of a chain: bundles contribute their k-th signal, single
+    /// nets are shared by every copy, parts are instantiated once per copy.
+    fn emit(&mut self, tree: &[R], start: Option<usize>, k: usize, width: usize, scope: &mut Scope) -> Result<()> {
+        let mut cur = start;
+        for r in tree {
+            match r {
+                R::Conn(c, _) => {
+                    let id = match c {
+                        Conn::Net(n) => *n,
+                        Conn::Bundle(_, nets) => nets[k],
+                    };
+                    if let Some(c) = cur {
+                        self.nets.union(c, id);
+                    }
+                    cur = Some(id);
+                }
+                R::Call(name, call) => {
+                    if name.is_some() && width > 1 {
+                        return Err(Error::at(&call.loc, "a named part in a bundle chain would be created once per signal"));
+                    }
+                    let b = self.call(call, name.as_deref(), scope)?;
+                    let Bind::Comp(ci) = b else { unreachable!() };
+                    if let Some(n) = name {
+                        if scope.binds.insert(n.clone(), Bind::Comp(ci)).is_some() {
+                            return Err(Error::at(&call.loc, format!("`{n}` is already defined in this module")));
+                        }
+                    }
+                    let nums: Vec<String> = self.comps[ci].part.pins.iter().map(|p| p.number.clone()).collect();
+                    if nums.len() != 2 {
+                        return Err(Error::at(
+                            &call.loc,
+                            format!("`{}` has {} pins: a chain needs a two-terminal part", show(&call.callee), nums.len()),
+                        ));
+                    }
+                    let a = self.pin_net(ci, &nums[0]);
+                    let b = self.pin_net(ci, &nums[1]);
+                    if let Some(c) = cur {
+                        self.nets.union(c, a);
+                    }
+                    cur = Some(b);
+                }
+                R::Branch(sub, l) => {
+                    if cur.is_none() {
+                        return Err(Error::at(l, "a branch `[...]` must start from a node"));
+                    }
+                    self.emit(sub, cur, k, width, scope)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ output
+
+    pub fn finish(mut self, top: &str) -> Result<String> {
+        // pins per net
+        let mut members: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+        for ci in 0..self.comps.len() {
+            let pins: Vec<(String, usize)> = self.comps[ci].pin_net.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            for (num, n) in pins {
+                let r = self.nets.find(n);
+                members.entry(r).or_default().push((ci, num));
+            }
+        }
+        // implicit nets with a single connection: almost always a typo
+        let roots: Vec<usize> = (0..self.nets.parent.len()).filter(|&i| self.nets.find(i) == i).collect();
+        for &r in &roots {
+            if let Some((name, loc)) = &self.nets.implicit_loc[r] {
+                let count = members.get(&r).map_or(0, |m| m.len());
+                if !self.nets.explicit[r] && count < 2 {
+                    return Err(Error::at(
+                        loc,
+                        format!("net `{name}` has a single connection: typo? If intended, declare it with `net {name};`"),
+                    ));
+                }
+            }
+        }
+        // names
+        let mut names: HashMap<usize, String> = HashMap::new();
+        let mut used: BTreeSet<String> = BTreeSet::new();
+        let mut anon = 0;
+        for &r in &roots {
+            let count = members.get(&r).map_or(0, |m| m.len());
+            let name = match &self.nets.cand[r] {
+                Some(c) => c.name.clone(),
+                None if count >= 2 => {
+                    anon += 1;
+                    format!("_N{anon}")
+                }
+                None => continue,
+            };
+            let mut unique = name.clone();
+            let mut k = 2;
+            while !used.insert(unique.clone()) {
+                unique = format!("{name}_{k}");
+                k += 1;
+            }
+            names.insert(r, unique);
+        }
+        // designators
+        let mut taken: BTreeSet<String> = self.comps.iter().filter_map(|c| c.ref_.clone()).collect();
+        let mut counters: HashMap<String, usize> = HashMap::new();
+        let mut refs = Vec::new();
+        for c in &self.comps {
+            if let Some(r) = &c.ref_ {
+                refs.push(r.clone());
+                continue;
+            }
+            let prefix = c.part.field("prefix").unwrap_or("U").to_string();
+            let n = counters.entry(prefix.clone()).or_insert(self.ref_base);
+            loop {
+                *n += 1;
+                let r = format!("{prefix}{n}");
+                if taken.insert(r.clone()) {
+                    refs.push(r);
+                    break;
+                }
+            }
+        }
+        // JSON
+        let mut out = String::new();
+        let mut ports = Vec::new();
+        for n in self.top_ports.clone() {
+            let r = self.nets.find(n);
+            if let Some(name) = names.get(&r) {
+                if !ports.contains(name) {
+                    ports.push(name.clone());
+                }
+            }
+        }
+        out.push_str(&format!(
+            "{{\n  \"version\": 0,\n  \"top\": {},\n  \"ports\": [{}],\n  \"components\": [\n",
+            js(top),
+            ports.iter().map(|p| js(p)).collect::<Vec<_>>().join(", ")
+        ));
+        for (i, c) in self.comps.iter().enumerate() {
+            let mut pins = Vec::new();
+            for (num, n) in &c.pin_net {
+                let r = self.nets.find(*n);
+                if let Some(name) = names.get(&r) {
+                    pins.push(format!("{}: {}", js(num), js(name)));
+                }
+            }
+            let fields: Vec<String> = c
+                .part
+                .fields
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "prefix" | "value" | "footprint"))
+                .map(|(k, v)| format!("{}: {}", js(k), js(v)))
+                .collect();
+            let all_pins: Vec<String> = c
+                .part
+                .pins
+                .iter()
+                .map(|p| format!("[{}, {}, {}]", js(&p.number), js(p.name.as_deref().unwrap_or("")), js(&p.dir)))
+                .collect();
+            out.push_str(&format!(
+                "    {{\"ref\": {}, \"path\": {}, \"part\": {}, \"lib_id\": {}, \"value\": {}, \"footprint\": {},\n     \"fields\": {{{}}},\n     \"symbol_pins\": [{}],\n     \"pins\": {{{}}},\n     \"nc\": [{}]}}{}\n",
+                js(&refs[i]),
+                js(&c.path),
+                js(&c.part.name),
+                js(&c.part.lib_id),
+                js(c.part.field("value").unwrap_or("")),
+                js(c.part.field("footprint").unwrap_or("")),
+                fields.join(", "),
+                all_pins.join(", "),
+                pins.join(", "),
+                c.nc.iter().map(|n| js(n)).collect::<Vec<_>>().join(", "),
+                if i + 1 < self.comps.len() { "," } else { "" }
+            ));
+        }
+        out.push_str("  ],\n  \"nets\": [\n");
+        let mut net_list: Vec<(&String, usize)> = names.iter().map(|(r, n)| (n, *r)).collect();
+        net_list.sort();
+        for (i, (name, r)) in net_list.iter().enumerate() {
+            let nodes: Vec<String> = members
+                .get(r)
+                .map(|m| m.iter().map(|(ci, num)| format!("[{}, {}]", js(&refs[*ci]), js(num))).collect())
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    {{\"name\": {}, \"nodes\": [{}]}}{}\n",
+                js(name),
+                nodes.join(", "),
+                if i + 1 < net_list.len() { "," } else { "" }
+            ));
+        }
+        out.push_str("  ]\n}\n");
+        Ok(out)
+    }
+}
+
+fn js(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}

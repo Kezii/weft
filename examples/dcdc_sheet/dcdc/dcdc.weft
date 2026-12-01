@@ -1,0 +1,36 @@
+// dcdc.weft — 12 V -> 3.3 V buck on TPS563200, used as a sheet of a
+// hand-drawn KiCad root schematic (../board/board.kicad_sch).
+//
+// The ports of the top module (VIN, VOUT, GND) become hierarchical labels:
+// in KiCad they show up as the pins of the sheet.
+
+use kicad::Device::{R, C, L};
+use kicad::Regulator_Switching::TPS563200;
+
+part R0402   = R { footprint = "Resistor_SMD:R_0402_1005Metric"; }
+part C0402   = C { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+part C0805   = C { footprint = "Capacitor_SMD:C_0805_2012Metric"; }
+part L4x4    = L { footprint = "Inductor_SMD:L_Changjiang_FNR4030S"; }
+part Tps563200 = TPS563200 {}
+
+// Output divider: Vout = 0.768 V * (1 + top / bottom).
+module Feedback(vout, fb, gnd) {
+  vout -- R0402(33k) -- fb -- R0402(10k) -- gnd;
+}
+
+module Buck(VIN, VOUT, GND) {
+  u = Tps563200();
+  u.VIN ~ VIN;
+  u.GND ~ GND;
+
+  // input
+  VIN -- [C0805(10uF) -- GND] -- [C0805(10uF) -- GND] -- C0402(100nF) -- GND;
+  VIN -- R0402(100k) -- u.EN;
+
+  // power stage
+  u.VBST -- C0402(100nF) -- u.SW;
+  u.SW -- L4x4(4.7uH) -- VOUT;
+  VOUT -- [C0805(22uF) -- GND] -- C0805(22uF) -- GND;
+
+  Feedback(VOUT, u.VFB, GND);
+}

@@ -1,0 +1,16 @@
+[package]
+name     = "dcdc"
+source   = "dcdc.weft"
+top      = "Buck"
+# The generated sheet goes straight into the KiCad project that uses it.
+out      = "../board/dcdc.kicad_sch"
+root     = "../board/board.kicad_sch"
+ref_base = 200
+
+# The KiCad hierarchy (hand-drawn root + generated sheet) must match the same
+# board written entirely in weft.
+[[test]]
+name      = "hierarchy-matches-flat"
+source    = "flat.weft"
+top       = "Board"
+reference = "../board/board.kicad_sch"

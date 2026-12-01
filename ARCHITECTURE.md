@@ -1,0 +1,182 @@
+# ARCHITECTURE
+
+weft: electrical schematics written as code (`.weft`), compiled to KiCad.
+This file explains how the repository is organised and how to work in it.
+Keep it up to date with every structural change.
+
+All repository content (docs, comments, error messages, examples) is in English.
+
+## Idea
+
+The source is the code. The generated KiCad schematic exists only to talk to
+KiCad (ERC, PCB, use as a sheet inside a hand-drawn schematic): it is correct
+but not meant to be read. Symbols on a grid, no wires, one label on every pin.
+
+```
+ .weft ──weft (Rust)──► IR JSON ──ir2sch.py──► .kicad_sch ──kicad-cli──► .net
+   ▲                                                                       │
+   │ use kicad::Lib / weft import (kicad2weft.py)                          ▼
+ KiCad symbols (.kicad_sym, sym-lib-table, .kicad_sch)      netdiff.py (weft diff / weft test)
+```
+
+Two ways to use it:
+
+- **Whole schematic in weft.** `weft build` writes a standalone `.kicad_sch`.
+- **weft sheets inside a KiCad project.** A weft module becomes a sheet of a
+  hand-drawn root schematic: its ports become hierarchical labels (sheet pins
+  in KiCad), and `root` in Weft.toml makes weft write symbol instances for the
+  sheet path(s) found in the root, so designators survive. See
+  `examples/dcdc_sheet/`.
+
+## Layout
+
+| path | what |
+|------|------|
+| `weft/` | Rust crate: the `weft` binary (cargo-like CLI) |
+| `weft/src/main.rs` | CLI: `new`, `build`, `check`, `ir`, `test`, `diff`, `import`, `lib` |
+| `weft/src/parse.rs` | tokens (`proc_macro2` token trees) and parser → AST |
+| `weft/src/elab.rs` | parts, module flattening, net union-find, designators, IR JSON |
+| `weft/src/compile.rs` | file loading, `use` resolution (incl. `use kicad::Lib`), top module choice |
+| `weft/src/manifest.rs` | `Weft.toml`, project sym-lib-table |
+| `weft/src/home.rs` | global directory, embedded Python scripts, library conversion, `kicad-cli` |
+| `weft/py/` | all KiCad I/O, in Python (standard library only), embedded in the binary with `include_str!` |
+| `weft/py/sexpr.py` | KiCad S-expression parser/printer |
+| `weft/py/symlib.py` | symbol resolution (`Lib:Sym`), `extends` flattening, pins |
+| `weft/py/kicad2weft.py` | KiCad symbols → `part` definitions |
+| `weft/py/ir2sch.py` | IR → `.kicad_sch` (labels, hierarchical labels, instances for a root) |
+| `weft/py/netlist.py` | reads a `kicadsexpr` netlist |
+| `weft/py/netdiff.py` | netlist comparison up to designators and net names |
+| `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
+| `tests/run.sh` | integration tests and mutations (see below) |
+| `design/` | full language design (draft: v0 implements a subset), TODO, open questions, notes |
+| `tools/` | dev utilities: `rustlex.sh` (rustc token check), `tokcheck/`, `dump_pins.py` |
+
+## Boundaries
+
+- **Rust** (`weft/src`): everything about the language. It never reads or
+  writes KiCad files.
+- **Python** (`weft/py`): all KiCad I/O. It talks to Rust only through the IR
+  JSON and command-line arguments. No third-party dependencies.
+- **kicad-cli**: the only way we get a netlist from a schematic. We never
+  write netlists ourselves, so tests really go through KiCad.
+
+The binary embeds the Python scripts and writes them to
+`$WEFT_HOME/py/<fingerprint>/` on first use. Changing a script requires
+rebuilding `weft`.
+
+## IR (version 0)
+
+```json
+{
+  "version": 0, "top": "UsbCPort",
+  "ports": ["V3V3", "GND"],
+  "components": [
+    {"ref": "R1", "path": "cfg/R0402#1", "part": "R0402", "lib_id": "Device:R",
+     "value": "4.7k", "footprint": "...", "fields": {"datasheet": "..."},
+     "symbol_pins": [["1", "", "Passive"], ["2", "", "Passive"]],
+     "pins": {"1": "V1V8", "2": "_N4"}, "nc": []}
+  ],
+  "nets": [{"name": "V1V8", "nodes": [["R1", "1"], ["R2", "1"]]}]
+}
+```
+
+- `pins`: connected pins only; `nc`: pins marked `nc`.
+- `ports`: nets that are ports of the top module → hierarchical labels.
+- `path` identifies the instance in the source; KiCad UUIDs are its hash
+  (same source → byte-identical schematic).
+- `symbol_pins`: the pins the weft part declares; `ir2sch` checks them against
+  the KiCad symbol and fails if they differ (stale conversion).
+
+## Global directory
+
+`$WEFT_HOME` (default `/tmp/weft`, provisional):
+
+- `py/<fingerprint>/`: Python scripts extracted from the binary;
+- `kicad/<Lib>.weft`: converted stock KiCad libraries. `use kicad::Device;`
+  converts on first use; `weft lib sync` converts all of them (223 libraries,
+  22 808 symbols, ~2 minutes, all load);
+- `kicad/local/<path fingerprint>/<Lib>.weft`: project-local libraries
+  (`[libs]` in Weft.toml or the project's `sym-lib-table`), re-converted when
+  the `.kicad_sym` changes. This is how easyeda2kicad output works out of the box.
+
+## Weft.toml
+
+See the doc comment in `weft/src/manifest.rs`. Keys: `[package]` name,
+source, top, symbols, out, root, ref_base; `[libs]`; `[[test]]` name,
+reference, source, top, names, strict_pins, footprints.
+
+## Language implemented (v0)
+
+A subset of `design/spec.md`:
+
+- namespaces (spec §0.1): every file is a namespace; `use kicad::Device;`
+  (`Device::R`), `use kicad::Device as dev;`, `use kicad::Device::{R, C as Cap};`,
+  `use kicad::Device::*;`, `use std::iface::DiffPair;`, `use a::b;` for
+  `a/b.weft`; segments that are not identifiers are strings (`kicad::"74xx"`).
+  Glob clashes are errors only when the clashing name is used.
+- `part X = kicad "Lib:Sym" { pin NAME = NUM, ... : Dir; pins NUM, ... : Dir; field = value; }`
+- `part Y = X { field = value; iface tx : DiffPair = ("TX+", "TX-"); }`
+  (composition with a single base; it may add interfaces, not pins)
+- `interface I { sig; sig : Dir; }`: signal bundles (spec §6.0); directions
+  are not checked yet
+- `module M(port, u: Part, a: Iface, ...) { ... }`: typed ports take a
+  component or a bundle; interface ports of the top module become
+  `<port>_<signal>` hierarchical labels
+- statements: `net a, b;`, `net x : Iface;`, `nc x.P, ...;`, `name = Call(...);`, chains
+- chains: `a -- R(1k) -- b ~ c;`, branches `[ ... ]`, `name: Part(...)`,
+  tuples `(a, b)`; a chain with bundles runs once per signal
+- pins: `u.NAME`, `u.3`, `u["D+"]`, `u.tx1` (part interface), `u.tx1.p`;
+  a name with several pins (VBUS) joins them all
+- part arguments: one positional (the value) and fields by name
+- checks: unknown names, pins, signals; ambiguous glob imports; implicit net
+  with one connection; chain ending on a component; component port type;
+  interface/width mismatches; a single net joined directly to a bundle
+
+Not yet: interface directions/roles/topologies, pinmux, `mpn`/`supplier`/`resolve`,
+`+` composition, electrical checks, modules in chains.
+
+The embedded standard library lives in `weft/std/` (`std::iface`), included
+with `include_str!` like the Python scripts.
+
+## The language design is always open
+
+`design/spec.md` and the v0 syntax are not frozen. When a real use case is not
+covered, or is covered badly, the language is put back on the table instead of
+working around it with a hack in the code or in the `.weft` source:
+
+1. describe the concrete case (the circuit, what you wanted to write);
+2. propose the language change with alternatives, and discuss it with the user
+   before implementing it;
+3. update `design/spec.md`, `design/open-questions.md` and this page together
+   with the code.
+
+Features that came about this way: component ports (`module M(u: Part, ...)`)
+from the USB-C bench; `~?` and `.bonded` from STM32 packages without VBAT;
+`kicad::"74xx"` from library names starting with a digit; namespaces from
+real name clashes between stock libraries; signal bundles from the `_P/_N`
+bookkeeping of the USB-C bench.
+
+## Working here
+
+- **Build**: `cd weft && cargo build --release`. The build directory is
+  cargo's (`cargo metadata` → `target_directory`).
+- **Tests**: `tests/run.sh` (add `--libs` after `weft lib sync` to check that
+  every stock library loads). Each project under `examples/`
+  has a `Weft.toml` with `[[test]]` entries comparing its netlist with a real
+  schematic; `tests/run.sh` also applies source mutations that must produce a
+  difference or an error. A passing test without negative mutations proves
+  nothing: always add them.
+- **New example from a real schematic**: put the schematic in
+  `examples/<name>/tests/`, write the `.weft` (stock libraries via
+  `use kicad::...`, project libraries via `[libs]`), add a `Weft.toml` with a
+  `[[test]]` whose `reference` is that schematic, and some mutations in
+  `tests/run.sh`.
+- **Do not edit** reference schematics under `examples/*/tests/`: they are
+  hand-drawn references provided by the user.
+- **Build outputs** go to `$WEFT_HOME/target/<name>-<fingerprint>/`, never into
+  the repository. The only generated file that is committed is a sheet that a
+  KiCad project includes (`out` in Weft.toml, e.g.
+  `examples/dcdc_sheet/board/dcdc.kicad_sch`): the KiCad project needs it.
+- **Syntax**: every `.weft` file must stay tokenizable by `rustc`
+  (`tools/rustlex.sh FILE`), because the same parser will later serve a
+  `weft! { ... }` macro.

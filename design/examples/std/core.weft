@@ -1,0 +1,57 @@
+// std/core.weft — the basics, written in weft like everything else.
+// The compiler recognises by name only: Dir, Pin, TwoTerminal (for chains)
+// and the `supplier` keyword (for distributor codes).
+
+// ---- directions: mapped 1:1 to KiCad pin types ----
+enum Dir {
+  In,         // input
+  Out,        // output
+  Io,         // bidirectional
+  Od,         // open_collector
+  Tri,        // tri_state
+  Passive,    // passive
+  PowerIn,    // power_in
+  PowerOut,   // power_out
+  Nc,         // no_connect
+}
+
+enum Pull { Up(resistance), Down(resistance), None }
+
+// ---- pin ----
+pin Pin {
+  dir    : Dir;
+  domain : pin?;                  // supply pin of the same part
+  v      : range<voltage>?;       // operating voltage (supply pins)
+  v_abs  : range<voltage>?;       // absolute maximum to GND
+  i_max  : current?;
+  pull   : Pull = None;
+}
+
+pin LogicIn  = Pin { vih_min : voltage; vil_max : voltage; }
+pin LogicOut = Pin { voh_min : voltage; vol_max : voltage; }
+pin LogicIo  = LogicIn + LogicOut { dir = Io; }
+
+pin Passive  = Pin { dir = Passive; }
+pin Analog   = Pin { dir = Passive; }       // passive, but v_abs matters
+pin PowerIn  = Pin { dir = PowerIn; }
+pin PowerOut = Pin { dir = PowerOut; }
+pin Ground   = PowerIn { v = 0V .. 0V; }
+pin NoConnect = Pin { dir = Nc; }
+
+// ---- common abstract parts ----
+
+// Two-terminal: usable in chains. `polarized` forbids implicit reversal.
+part TwoTerminal {
+  ends      : (pin, pin);
+  polarized : bool = false;
+  v_rating  : field?;             // which field is the voltage limit between the ends
+}
+
+part Sized {
+  package : size;                 // 0201, 0402, 0603, 0805, ...
+}
+
+// Fitted or not. A part with dnp = true is in the schematic and on the PCB, not in the BOM.
+part Placeable {
+  dnp : bool = false;
+}

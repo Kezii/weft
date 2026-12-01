@@ -1,0 +1,29 @@
+// project.weft — everything that is not circuit: board, resolution of generic
+// parts, outputs. The circuit (main.weft) knows nothing about this file.
+
+use main::Main;
+use lib::vendors::*;
+use lib::st::stm32f103::*;
+use std::suppliers::{lcsc};
+
+// Every instance must reach exactly one `mpn`. If it already does (e.g.
+// R_UniRoyal_0402(10k) → "0402WGF1002TCE") no rule is needed.
+// Otherwise: first matching rule, top to bottom.
+resolve {
+  R                              => R_UniRoyal_0402;
+  C if value <= 1nF              => C_Murata_GJM1555;      // pF for RF: C0G
+  C if value == 100nF            => C_Samsung_CL05_X7R;
+  C if value in 1uF .. 2.2uF     => C_Samsung_CL05_X5R;
+  C if value == 10uF             => "GRM155R60J106ME44D";
+  L                              => L_Murata_LQP15;
+  STM32F103C8T6                  => "STM32F103C8T6";       // ...TR exists too: pick one
+}
+
+board Demo {
+  top    = Main();
+  layers = 4;
+  bom    { columns = [ref, value, footprint, mfr, mpn, lcsc]; }
+  netclass rf50  { impedance = 50Ω; interfaces = [Rf50]; }
+  netclass usb90 { impedance = 90Ω; interfaces = [Usb2]; }
+  out "build/demo";                    // demo.kicad_sch, demo.kicad_pcb, bom.csv
+}

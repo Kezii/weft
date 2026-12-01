@@ -1,0 +1,102 @@
+// usb_c.weft — reproduces tests/usb_c.kicad_sch (RAMUSB: USB-C J1 + HD3SS3220 mux).
+// `weft test` checks that its netlist equals the one of the original KiCad schematic.
+
+use kicad::Device::{R, C, D_TVS};
+use kicad::Connector::USB_C_Receptacle;
+use kicad::Power_Protection::TPD4E05U06DQA;
+use kicad::easyeda2kicad::HD3SS3220RNHR;      // project-local library: [libs] in Weft.toml
+use std::iface::{DiffPair, I2c};
+
+// ---- project parts: stock symbols with footprint, value and pin groups ----
+
+part R0402 = R { footprint = "Resistor_SMD:R_0402_1005Metric"; }
+part C0402 = C { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+part Smf5v0a = D_TVS { value = "SMF5.0A"; footprint = "Diode_SMD:D_SOD-123F"; }
+
+part UsbC = USB_C_Receptacle {
+  footprint = "Connector_USB:USB_C_Receptacle_Molex_105450-0101";
+  iface usb2 : DiffPair = ("D+", "D-");
+  iface tx1  : DiffPair = ("TX1+", "TX1-");
+  iface rx1  : DiffPair = ("RX1+", "RX1-");
+  iface tx2  : DiffPair = ("TX2+", "TX2-");
+  iface rx2  : DiffPair = ("RX2+", "RX2-");
+}
+
+// Two protected pairs per chip (one pin per line, flow-through).
+part Tpd4e05 = TPD4E05U06DQA {
+  value = "TPD4E05U06";
+  iface ch1 : DiffPair = ("D1+", "D1-");
+  iface ch2 : DiffPair = ("D2+", "D2-");
+}
+
+part Hd3ss3220 = HD3SS3220RNHR {
+  iface tx1     : DiffPair = (TX1p, TX1n);
+  iface rx1     : DiffPair = (RX1p, RX1n);
+  iface tx2     : DiffPair = (TX2p, TX2n);
+  iface rx2     : DiffPair = (RX2p, RX2n);
+  iface host_tx : DiffPair = (TXp, TXn);
+  iface host_rx : DiffPair = (RXp, RXn);
+  iface i2c     : I2c      = (scl = "SCL/OUT2", sda = "SDA/OUT1");
+}
+
+// ---- blocks ----
+
+module Esd2Pairs(x: DiffPair, y: DiffPair, gnd) {
+  u = Tpd4e05();
+  u.ch1 ~ x;
+  u.ch2 ~ y;
+  u.GND ~ gnd;
+}
+
+// AC coupling: the chain runs once per signal, so this is two capacitors.
+module AcCouple(a: DiffPair, b: DiffPair) {
+  a -- C0402(100nF) -- b;
+}
+
+// HD3SS3220 configuration: supplies, straps, pull-ups.
+// It takes the chip itself as a port, so it does not need one port per pin.
+module Hd3ss3220Config(u: Hd3ss3220, vbus, v3v3, v1v8, gnd) {
+  u.VDD5 ~ vbus;
+  u.VCC33 ~ v3v3;
+  v3v3 -- C0402(100nF) -- gnd;
+
+  gnd ~ u.GND ~ u.EP ~ u.ENn_MUX ~ u.ENn_CC ~ u.PORT;
+  u.ADDR -- R0402(0R) -- gnd;                  // I2C address
+  v3v3 -- R0402(200k) -- u.DIR;
+  v3v3 -- R0402(200k) -- u["INT_N/OUT3"];
+  v1v8 -- R0402(4.7k) -- u.i2c;                // one pull-up per I2C line, at 1.8 V
+
+  nc u.CURRENT_MODE, u.ID, u.VCONN_FAULT_N;
+}
+
+// ---- the sheet ----
+// Ports are what leaves the sheet: supplies and the host-side SuperSpeed pairs
+// (after the mux). In KiCad they become sheet pins host_tx_p, host_tx_n, ...
+
+module UsbCPort(V3V3, V1V8, GND, host_tx: DiffPair, host_rx: DiffPair) {
+  net VBUS;
+  j = UsbC();
+  mux = Hd3ss3220();
+  Hd3ss3220Config(mux, VBUS, V3V3, V1V8, GND);
+
+  j.VBUS ~ VBUS;
+  GND ~ j.GND ~ j.SHIELD;
+  VBUS -- [Smf5v0a() -- GND] -- [C0402(100nF) -- GND] -- R0402(910k) -- mux.VBUS_DET;
+  nc j.SBU1, j.SBU2;
+
+  // CC and USB 2
+  (j.CC1, j.CC2) ~ (mux.CC1, mux.CC2);
+  Esd2Pairs(j.usb2, (j.CC1, j.CC2), GND);
+
+  // SuperSpeed, connector side: ESD, TX AC-coupled
+  Esd2Pairs(j.tx1, j.rx1, GND);
+  Esd2Pairs(j.tx2, j.rx2, GND);
+  AcCouple(mux.tx1, j.tx1);
+  AcCouple(mux.tx2, j.tx2);
+  j.rx1 ~ mux.rx1;
+  j.rx2 ~ mux.rx2;
+
+  // SuperSpeed, host side
+  mux.host_tx ~ host_tx;
+  mux.host_rx ~ host_rx;
+}

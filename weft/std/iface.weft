@@ -1,0 +1,36 @@
+// std::iface — common interfaces. In v0 an interface is a named group of
+// signals: directions are written for documentation and not checked yet.
+//
+//   use std::iface::{DiffPair, I2c};
+
+interface DiffPair {
+  p;
+  n;
+}
+
+interface I2c {
+  scl : Od;
+  sda : Od;
+}
+
+interface Uart {
+  tx : Out;
+  rx : In;
+}
+
+interface Spi {
+  sck  : Out;
+  mosi : Out;
+  miso : In;
+  cs   : Out;
+}
+
+interface Swd {
+  swdio : Io;
+  swclk : In;
+}
+
+interface Usb2 {
+  dp : Io;
+  dm : Io;
+}

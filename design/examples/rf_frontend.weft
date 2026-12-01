@@ -1,0 +1,86 @@
+// rf_frontend.weft — stress test for chains: many series and shunt two-terminals.
+//
+// Single-ended 2.4 GHz front end: DC block → 5th-order low-pass → pi match
+// (DNP, tuned on the bench) → ESD → connector. Plus a discrete LC balun for a
+// transceiver with a differential output.
+// Values are plausible but not computed: this is a syntax example.
+
+use std::passives::{C, L, R0, Dnp, TvsDiode};
+use std::protocols::Rf50;
+
+// ---------------------------------------------------------------------------
+// 1. Written by hand: the chain reads like the schematic.
+
+module Lpf5(a, b) ends(a, b) {
+  a -- [C(1.5pF) -- GND]
+    -- L(3.9nH)
+    -- [C(2.7pF) -- GND]
+    -- L(3.9nH)
+    -- [C(1.5pF) -- GND]
+    -- b;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Generated: the same topology for any order.
+//    `two` is the type "any two-terminal" (a part or module with ends).
+
+module Ladder(a, b, series: [two], shunt: [two]) ends(a, b) {
+  assert len(shunt) == len(series) + 1;
+  a -- [shunt[0] -- GND]
+    -- for i in 0..len(series) { series[i] -- [shunt[i + 1] -- GND] }
+    -- b;
+}
+
+// Equivalent to Lpf5:
+//   Ladder(series = [L(3.9nH), L(3.9nH)],
+//          shunt  = [C(1.5pF), C(2.7pF), C(1.5pF)])
+//
+// *Computed* values (Chebyshev, Butterworth) are not the language's job:
+// write a generator in Rust and register it (spec §12).
+
+// ---------------------------------------------------------------------------
+// 3. Pi match: pads ready, values decided on the bench.
+//    Default: 0 ohm series, shunts not fitted.
+
+module PiMatch(a, b) ends(a, b) {
+  a -- [Dnp(0402) -- GND] -- R0(package = 0402) -- [Dnp(0402) -- GND] -- b;
+}
+
+// ---------------------------------------------------------------------------
+// 4. The whole front end: a single chain.
+
+module RfFrontEnd(rf_in: Rf50, ant: Rf50) {
+  rf_in
+    -- C(100pF)                                       // DC block
+    -- Ladder(series = [L(3.9nH), L(3.9nH)],
+              shunt  = [C(1.5pF), C(2.7pF), C(1.5pF)])
+    -- PiMatch()
+    -- [TvsDiode(v_rwm = 5V, c_j = 0.25pF) -- GND]    // ESD
+    -- ant;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Lumped LC balun: two chains closing on the same node `se`. The "graph,
+//    not tree" case: no nesting expresses it, a local name does (SMILES's
+//    "ring closure").
+
+module LcBalun(p, n, se) {
+  p -- L(2.7nH) -- se;
+  n -- C(1.5pF) -- se;
+  p -- [C(1.5pF) -- GND];
+  n -- [L(2.7nH) -- GND];
+}
+
+// Use with a differential transceiver:
+//
+//   radio = Cc2500(V3V3, GND);
+//   LcBalun(radio.RF_P, radio.RF_N, rf);
+//   RfFrontEnd(rf, UFl().sig);
+//
+// `rf` is a new local net: it appears twice, so it is not a typo.
+
+// ---------------------------------------------------------------------------
+// Layout hints a schematic generator can take from the above:
+//  - main chain left to right, in source order;
+//  - every branch [ ... -- GND ] is a vertical shunt down to a GND symbol;
+//  - an expanded Ladder draws the classic ladder with no heuristics.

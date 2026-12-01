@@ -1,0 +1,89 @@
+// main.weft — an example board that puts everything together.
+//
+// STM32F103 + GPS on UART + flash and radio on SPI + IMU and barometer on I2C +
+// VBAT measurement on the ADC + LED + RF front end + SWD header.
+//
+// "Manual" version: every pin, map and channel is written by you. The compiler
+// checks that the choices are possible and consistent; it makes none itself.
+
+use std::passives::*;
+use std::protocols::*;
+use lib::st::stm32f103::{STM32F103C8T6, Stm32f103Core};
+use lib::modules::{GpsModule, W25Q32, Bmi270, Bmp390, Cc2500, SwdHeader, UFl};
+use rf_frontend::{RfFrontEnd, LcBalun};
+
+module VbatSense(vbat, adc, gnd) {
+  vbat -- R(100k) -- adc -- [C(100nF) -- gnd] -- R(100k) -- gnd;
+}
+
+module Main {
+  net V3V3 "+3V3" : power(3.3V 3%);
+  net VBAT        : power(3.0V .. 4.2V);
+  net GND         : ground;
+
+  // Changing package = changing this line. If a choice below is no longer
+  // possible (pin not bonded), the build fails and says which one.
+  core = Stm32f103Core<STM32F103C8T6>(V3V3, GND);
+  mcu  = core.mcu;
+
+  gps   = GpsModule(V3V3, GND);
+  flash = W25Q32(V3V3, GND);
+  radio = Cc2500(V3V3, GND);
+  imu   = Bmi270(V3V3, GND);
+  baro  = Bmp390(V3V3, GND);
+
+  // ---- peripherals: default map unless stated ----
+  mcu.USART1 ~ gps.uart;                        // tx/rx crossed by the type
+  mcu.SPI1   ~ flash.spi;                       // the flash's cs = the map's cs (PA4)
+  mcu.SPI1   ~ radio.spi;
+  mcu.PB0    ~ radio.spi.cs;                    // second cs: a GPIO you choose
+  mcu.I2C1   ~ imu.i2c ~ baro.i2c;
+  I2cPullup(mcu.I2C1, V3V3);
+  mcu.SWD    ~ SwdHeader(V3V3, GND).swd;
+  mcu.JTAG off;                                 // frees PA15, PB3, PB4
+
+  // ---- analog and GPIO: explicit pins ----
+  VbatSense(VBAT, mcu.ADC1.ch[1], GND);         // PA1
+  mcu.PB1 -- R(1k) -- Led(color = Red, package = 0402) -- GND;
+
+  // ---- radio ----
+  LcBalun(radio.RF_P, radio.RF_N, rf);
+  RfFrontEnd(rf, UFl().sig);
+}
+
+// ---------------------------------------------------------------------------
+// What the compiler answers (illustrative output).
+//
+//   pinmux U1 (STM32F103C8T6, LQFP48)
+//     USART1 @ default   tx=PA9  rx=PA10
+//     SPI1   @ default   sck=PA5 miso=PA6 mosi=PA7  cs=PA4 (+ PB0 by hand)
+//     I2C1   @ default   scl=PB6 sda=PB7
+//     SWD    @ default   swdio=PA13 swclk=PA14
+//     ADC1.ch[1]         PA1
+//     GPIO               PB0, PB1
+//   ok
+//
+// Errors after small changes:
+//
+//   mcu.USART2 ~ flash.spi;
+//     error: USART2 (Uart) cannot connect to flash.spi (Spi)
+//
+//   mcu.USART1 @ remap ~ gps.uart;
+//     error: PB6 used twice: USART1@remap (main.weft:36) and I2C1@default (main.weft:40)
+//            note: I2C1 also has the `remap` map {PB8, PB9}
+//     → you fix it: `mcu.I2C1 @ remap ~ ...`
+//
+//   core = Stm32f103Core<STM32F103T8U6>(...);   with I2C1 @ remap
+//     error: I2C1@remap needs PB8, PB9: not bonded in VFQFPN36 (STM32F103T8U6)
+//
+//   without `mcu.JTAG off;` and using mcu.PA15
+//     error: PA15 is taken by JTAG (reset_on). Add `mcu.JTAG off;`
+//
+//   without I2cPullup(...)
+//     error: bus I2C {mcu.I2C1, imu.i2c, baro.i2c}: require pullup(scl, sda) not satisfied
+//
+//   mcu.PA0 ~ VBAT;   (4.2V on a non-FT pin)
+//     error: PA0 (Stm32Io) v_abs max = VDD + 0.3V = 3.6V, VBAT reaches 4.2V
+//
+//   VbatSense(VBAT, mcu.ADC1.ch[12], GND);
+//     error: ADC1.ch[12] = PC2: not bonded in LQFP48 (STM32F103C8T6)

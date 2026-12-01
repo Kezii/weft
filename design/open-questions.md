@@ -1,0 +1,80 @@
+# Open questions
+
+Language questions raised by real use cases. Each one needs a decision with
+the user before it is implemented (see "The language design is always open"
+in ARCHITECTURE.md). Newest first. Resolved questions stay here, marked
+**[resolved]**, with the decision taken.
+
+## From the stock library conversion (223 libraries, 22 808 symbols)
+
+**Q1. Symbol names that are not identifiers.** 1 047 KiCad symbols start with
+a digit (`74HC00`, `4011`). Today `kicad2weft` writes them as `_74HC00`, which
+is ugly and surprising. Options:
+- keep `_` (works, zero design cost);
+- allow a string callee: `"74HC00"()`;
+- namespaced access: `kicad::"74xx"::"74HC00"()` — see Q2.
+
+**Q2. Namespaces. [resolved]** All `use`d definitions shared one global
+namespace, so two libraries with the same symbol name (stock examples: `D` in
+Device and Simulation_SPICE, `Fuse` in Device and Auxiliary_Items) could not be
+used together. **Decision:** Rust-like (spec §0.1). Every file is a namespace;
+`use kicad::Device;` gives `Device::R`; aliases, item lists and globs as in
+Rust; glob clashes are errors only when the name is used. Still open: the 31
+symbols renamed with a trailing `_` inside a library (`LM317_TO-220` vs
+`LM317_TO_220`) — part of Q1, since exact string names would remove them.
+
+## From examples/usb_c (USB-C + HD3SS3220)
+
+See `design/examples/usb_c_ideal.weft` for the target syntax; numbers refer to it.
+
+**Q3. Differential pairs and pin groups on parts (1, 2, 3, 6). [resolved]**
+Half of the USB-C sheet was `_P/_N` bookkeeping: 12 single-ended connections,
+an `Esd4` with four positional ports whose order was easy to get wrong.
+**Decision:** interfaces as signal bundles (spec §6.0): `iface` declarations on
+parts, interface-typed module ports, tuples, `~` signal by signal, chains run
+once per signal with single nets shared, a direct net-to-bundle join is an
+error (it would short the pair). Directions, roles and topologies stay in the
+spec for later. `examples/usb_c/usb_c.weft` now uses all of it and still matches
+the KiCad netlist.
+
+**Q4. Mixed `~` and `--` in one chain (4).** `u.VCC33 ~ v3v3 -- C(100nF) -- gnd`
+is natural but v0 treats `~` and `--` the same. Decide whether they should
+differ at all (`~` = same net, `--` = series) or merge into one operator.
+
+**Q5. Fan-out (5).** Two identical pull-ups from the same rail need two chains.
+`v3v3 -- R0402(200k) -- (u.DIR, u.INT)` could mean "one part per target".
+Risk: hides component count. Maybe not worth it.
+
+**Q6. Implicit nets as module arguments (7).** In the v0 file, `VBUS` comes into
+existence because it is first used as an argument of `Hd3ss3220Config(...)`.
+That is legal (implicit net) but reads like a typo. Option: implicit nets only
+inside chains, `net` required elsewhere.
+
+**Q7. Automatic net names.** A net created inside a submodule gets the port
+name of the innermost module (`Esd2Pairs#2.x_p`), while KiCad users expect
+`J1_TX1_P`-style names. Options: prefer the pin name of the "biggest" component
+on the net, or of a connector; let a part declare which of its pins name nets.
+
+## From examples/dcdc_sheet (weft sheet in a KiCad root)
+
+**Q8. Designator ranges per sheet.** `ref_base = 200` gives R201, C201… It works,
+but two weft sheets with overlapping ranges are not detected. weft could read
+the root and the other sheets' designators and refuse overlaps.
+
+**Q9. Reusing one weft sheet several times in KiCad.** If the root uses the
+same file for two sheets, both get the same designators (KiCad stores one
+reference per instance path, and weft writes the same one for all). Needs a
+per-instance designator scheme.
+
+**Q10. Sheet pins from interfaces. [resolved]** An interface port of the top
+module becomes one hierarchical label per signal, named `<port>_<signal>`
+(`host_tx_p`, `host_tx_n`).
+
+## From earlier design rounds (spec 0.1–0.3)
+
+**Q11. Three-terminal parts in chains** (`q: Npn(BC847)[c, e]`): the ugliest
+part of the spec; not implemented.
+
+**Q12. `pins` vs `pin`** keywords for unnamed and named pins are a v0
+convenience from the importer; the spec's `pins NAME : Type;` form for chips
+differs. Unify when chips (die/package) are implemented.

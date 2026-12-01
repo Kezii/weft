@@ -1,0 +1,12 @@
+[package]
+name   = "usb_c"
+source = "usb_c.weft"
+top    = "UsbCPort"
+
+# easyeda2kicad output lives in the project, like in a KiCad project.
+[libs]
+easyeda2kicad = "lib/easyeda2kicad.kicad_sym"
+
+[[test]]
+name      = "matches-kicad-schematic"
+reference = "tests/usb_c.kicad_sch"   # the original hand-drawn KiCad schematic

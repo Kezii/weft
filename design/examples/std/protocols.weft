@@ -1,0 +1,107 @@
+// std/protocols.weft — standard library protocols, written in weft.
+// The language only provides interface / role / topology / require:
+// adding a protocol does not touch the compiler.
+// Signals have a `Dir` direction (std/core.weft).
+
+use std::core::*;
+
+interface Uart {
+  tx   : Out;
+  rx   : In;
+  rts  : Out?;
+  cts  : In?;
+  baud : bitrate?;
+  topology p2p cross(tx, rx) cross(rts, cts);
+}
+
+interface Spi {
+  role controller {
+    sck  : Out;
+    mosi : Out;
+    miso : In;
+    cs   : Out;
+  }
+  role peripheral = flip(controller);
+  freq : frequency?;
+  topology bus {
+    one controller;
+    many peripheral;
+    shared sck, mosi, miso;
+    private cs;
+  }
+}
+
+// `require pullup(x)` holds if x's net has a resistor to a `power` net, or a
+// pin with `pull = Up(...)`. It is a check: if missing, error. The compiler
+// adds nothing.
+interface I2c {
+  scl     : Od;
+  sda     : Od;
+  address : int?;
+  topology bus {
+    shared scl, sda;
+    require pullup(scl, sda);
+    unique address;
+  }
+}
+
+interface Swd {
+  role probe {
+    swdio : Io;
+    swclk : Out;
+    nrst  : Out?;
+  }
+  role target = flip(probe);
+  topology p2p;
+}
+
+interface Jtag {
+  role probe {
+    tms   : Out;
+    tck   : Out;
+    tdi   : Out;
+    tdo   : In;
+    ntrst : Out?;
+  }
+  role target = flip(probe);
+  topology p2p;
+}
+
+// Channel peripheral: used with an explicit index, `adc.ch[3]`.
+interface Adc {
+  ch[]  : Passive;
+  vref  : PowerIn;
+}
+
+interface Usb2 {
+  dp : Io;
+  dm : Io;
+  topology p2p;
+  diffpair(dp, dm) impedance 90Ω;
+}
+
+interface Can {
+  tx : Out;
+  rx : In;
+  topology p2p cross(tx, rx);
+}
+
+interface Crystal {
+  in  : Passive;
+  out : Passive;
+}
+
+// Single-ended RF. A single-signal interface is a node: it goes straight
+// into a chain.
+interface Rf50 {
+  sig : Passive;
+  impedance = 50Ω;
+  topology p2p;
+}
+
+// I2C pull-ups: an ordinary module. It satisfies the require because it puts
+// a resistor between each line and `rail`.
+module I2cPullup(bus: I2c, rail: power, r: resistance = 4.7k) {
+  bus.scl -- R(r) -- rail;
+  bus.sda -- R(r) -- rail;
+}
