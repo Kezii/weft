@@ -168,6 +168,16 @@ impl Project {
         Ok(libs)
     }
 
+    /// Footprint libraries of the project's fp-lib-table: (nickname, .pretty).
+    pub fn fp_libs(&self) -> Vec<(String, PathBuf)> {
+        let table = self.root.join("fp-lib-table");
+        let Ok(text) = std::fs::read_to_string(&table) else { return Vec::new() };
+        parse_sym_lib_table(&text)
+            .into_iter()
+            .map(|(n, uri)| (n, PathBuf::from(uri.replace("${KIPRJMOD}", &self.root.display().to_string()))))
+            .collect()
+    }
+
     /// Symbol sources for schematic generation: [package].symbols plus local libraries.
     pub fn symbol_sources(&self) -> Result<Vec<String>, Error> {
         let mut v: Vec<String> = self.m.package.symbols.iter().map(|s| self.path(s).display().to_string()).collect();
@@ -178,7 +188,7 @@ impl Project {
     }
 }
 
-/// Minimal reader for KiCad's sym-lib-table: (lib (name "X") ... (uri "Y") ...).
+/// Minimal reader for KiCad's sym-lib-table and fp-lib-table: (lib (name "X") ... (uri "Y") ...).
 fn parse_sym_lib_table(text: &str) -> Vec<(String, String)> {
     fn field(chunk: &str, key: &str) -> Option<String> {
         let start = chunk.find(&format!("({key} \""))? + key.len() + 3;

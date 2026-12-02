@@ -61,6 +61,56 @@ pub fn python(script: &str, args: &[String]) -> Result<bool, Error> {
 /// Standard library files embedded in the binary: `use std::<name>::...`.
 const STD: &[(&str, &str)] = &[("iface", include_str!("../std/iface.weft"))];
 
+/// Names of the embedded std files.
+pub fn std_names() -> Vec<&'static str> {
+    STD.iter().map(|(n, _)| *n).collect()
+}
+
+/// Stock KiCad symbol libraries (the .kicad_sym file names).
+pub fn stock_symbol_libs() -> Vec<String> {
+    stock("symbols", "kicad_sym")
+}
+
+/// Stock KiCad footprint libraries: (nickname, .pretty directory).
+pub fn stock_footprint_libs() -> Vec<(String, PathBuf)> {
+    let mut v = Vec::new();
+    for d in KICAD_SHARE {
+        if let Ok(rd) = std::fs::read_dir(Path::new(d).join("footprints")) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "pretty") {
+                    if let Some(s) = p.file_stem() {
+                        v.push((s.to_string_lossy().into_owned(), p.clone()));
+                    }
+                }
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+const KICAD_SHARE: [&str; 2] = ["/usr/share/kicad", "/usr/local/share/kicad"];
+
+fn stock(sub: &str, ext: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    for d in KICAD_SHARE {
+        if let Ok(rd) = std::fs::read_dir(Path::new(d).join(sub)) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == ext) {
+                    if let Some(s) = p.file_stem() {
+                        v.push(s.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// Writes the embedded std file `name` to WEFT_HOME/std/<fingerprint>/ and returns its path.
 pub fn std_file(name: &str) -> Result<PathBuf, Error> {
     let Some((_, text)) = STD.iter().find(|(n, _)| *n == name) else {

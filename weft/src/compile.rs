@@ -123,6 +123,19 @@ pub fn compile(file: &Path, top: Option<&str>, opts: &Options) -> Result<String,
     Ok(d.to_json())
 }
 
+/// Loads `file` and everything it uses, without elaborating: what the
+/// language server needs to resolve names.
+pub fn load(file: &Path, opts: &Options) -> Result<Vec<SourceFile>, Error> {
+    let root = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let mut loader = Loader { root, opts, files: Vec::new(), by_path: HashMap::new(), seen: Vec::new() };
+    let label = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    loader.load(file, label)?;
+    Ok(loader.files)
+}
+
 /// Runs every check without writing anything. Returns the files it loaded
 /// (canonical paths, also when the result is an error) and the result.
 pub fn check(file: &Path, top: Option<&str>, opts: &Options) -> (Vec<PathBuf>, Result<(), Error>) {

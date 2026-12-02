@@ -167,6 +167,18 @@ pub fn apply(d: &mut Design, cfg: &Config) -> Result<(), Error> {
     Ok(())
 }
 
+/// The cells of the row (part, value), for the language server's hover.
+pub fn row(path: &std::path::Path, part: &str, value: &str) -> Option<Vec<(String, String)>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let (header, rows) = read_csv(&text).ok()?;
+    let col = |name: &str| header.iter().position(|h| h == name);
+    let (p, v) = (col("part")?, col("value")?);
+    let cells = rows.into_iter().map(|(_, r)| r).find(|r| {
+        r.get(p).map(|s| s.trim()) == Some(part) && r.get(v).map(|s| s.trim()) == Some(value)
+    })?;
+    Some(header.into_iter().zip(cells).map(|(h, c)| (h, c.trim().to_string())).collect())
+}
+
 /// R2 before R10.
 fn ref_order(r: &str) -> (String, usize) {
     let digits = r.len() - r.trim_end_matches(|c: char| c.is_ascii_digit()).len();

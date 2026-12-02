@@ -4,6 +4,7 @@ mod bom;
 mod compile;
 mod elab;
 mod home;
+mod ide;
 mod lex;
 mod lock;
 mod lsp;
@@ -366,7 +367,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
             Some("sync") => {
                 let mut libs: Vec<String> = std::iter::from_fn(|| args.pos()).collect();
                 if libs.is_empty() {
-                    libs = system_libs();
+                    libs = home::stock_symbol_libs();
                 }
                 let mut failed = 0;
                 for l in &libs {
@@ -384,25 +385,6 @@ fn run(mut args: Args) -> Result<bool, Error> {
         other => return Err(Error::bare(format!("unknown command `{other}` (see weft help)"))),
     }
     Ok(true)
-}
-
-/// Stock KiCad libraries (the .kicad_sym file names).
-fn system_libs() -> Vec<String> {
-    let mut v = Vec::new();
-    for d in ["/usr/share/kicad/symbols", "/usr/local/share/kicad/symbols"] {
-        if let Ok(rd) = std::fs::read_dir(d) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().is_some_and(|x| x == "kicad_sym") {
-                    if let Some(s) = p.file_stem() {
-                        v.push(s.to_string_lossy().into_owned());
-                    }
-                }
-            }
-        }
-    }
-    v.sort();
-    v
 }
 
 fn main() -> ExitCode {

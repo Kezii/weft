@@ -5,9 +5,22 @@
 | `tree-sitter-weft/` | tree-sitter grammar and queries (highlights, brackets, indents, outline), for any tree-sitter editor |
 | `zed/` | Zed extension: the grammar, the language configuration, and `weft lsp` |
 
-The language server is part of the `weft` binary (`weft lsp`, stdio). Today it
-reports errors as you type (unsaved buffers included), with the same checks as
-`weft check`. Completion and hover come next.
+The language server is part of the `weft` binary (`weft lsp`, stdio):
+
+- **errors** as you type (unsaved buffers included), with the same checks as
+  `weft check`, through the whole project;
+- **completion**: `use kicad::` libraries and their symbols, `std::`; after
+  `u.` the pins and interfaces of the part (`["D+"]` for names that are not
+  identifiers), after `u.i2c.` or a bundle port its signals; nets, parts and
+  modules in a module body; fields in `R(10k, ...)` and in part bodies; pin
+  directions; footprints in `footprint = "..."` (stock libraries and the
+  project's fp-lib-table); `kicad "Lib:Symbol"`;
+- **hover**: a part with its symbol, composition, fields, pins, interfaces
+  and datasheet; a part call with its `bom.csv` row; a pin, interface or
+  signal; a module's signature.
+
+While the line being typed does not parse, the server resolves names on the
+buffer without that line, or on the last version of the file that loaded.
 
 ## Zed
 

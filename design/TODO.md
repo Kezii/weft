@@ -58,7 +58,10 @@ are in `open-questions.md`.
 - [ ] Parallel `weft lib sync` (today ~2 minutes on one core).
 - [x] Error-tolerant lexer and parser (`rustc_lexer`, recovery, all errors).
 - [ ] Keep comments in the token stream (formatter, doc comments on parts).
-- [ ] `weft fmt`, LSP, tree-sitter grammar.
+- [x] LSP: diagnostics, completion, hover; tree-sitter grammar; Zed extension.
+- [ ] LSP: go to definition (into converted libraries too), find references,
+      rename, signature help in module calls.
+- [ ] `weft fmt`.
 - [ ] `.kicad_sch` → `.weft` import of whole schematics.
 - [ ] Port the Python KiCad I/O to Rust if the python3 dependency becomes a problem.
 - [ ] Direct `.net` / pcbnew update without going through `.kicad_sch`.

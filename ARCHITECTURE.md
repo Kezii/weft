@@ -49,7 +49,8 @@ Two ways to use it:
 | `weft/py/ir2sch.py` | IR → `.kicad_sch` (labels, hierarchical labels, instances for a root) |
 | `weft/py/netlist.py` | reads a `kicadsexpr` netlist |
 | `weft/py/netdiff.py` | netlist comparison up to designators and net names |
-| `weft/src/lsp.rs` | `weft lsp`: language server (diagnostics on unsaved buffers) |
+| `weft/src/lsp.rs` | `weft lsp`: language server protocol (diagnostics on unsaved buffers, requests) |
+| `weft/src/ide.rs` | completion and hover: context from the text, meaning from `elab`'s name resolution |
 | `editors/` | editor support: tree-sitter grammar, Zed extension (see `editors/README.md`) |
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |

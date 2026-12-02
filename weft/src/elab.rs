@@ -4,7 +4,7 @@
 use crate::parse::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-const DIRS: &[&str] = &[
+pub const DIRS: &[&str] = &[
     "In", "Out", "Io", "Od", "Oe", "Tri", "Passive", "PowerIn", "PowerOut", "Nc", "Free", "Unspecified",
 ];
 
@@ -36,13 +36,13 @@ pub struct SourceFile {
 pub type DefId = (usize, String);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind {
+pub enum Kind {
     Part,
     Interface,
     Module,
 }
 
-fn kind_name(k: Kind) -> &'static str {
+pub fn kind_name(k: Kind) -> &'static str {
     match k {
         Kind::Part => "part",
         Kind::Interface => "interface",
@@ -85,7 +85,7 @@ pub struct Part {
 }
 
 impl Part {
-    fn field(&self, k: &str) -> Option<&str> {
+    pub fn field(&self, k: &str) -> Option<&str> {
         self.fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.as_str())
     }
 
@@ -206,6 +206,81 @@ impl<'a> Defs<'a> {
 
     pub fn has_local_module(&self, name: &str) -> bool {
         self.locals[0].get(name) == Some(&Kind::Module)
+    }
+
+    // ---- queries for the language server
+
+    /// Resolves a name as seen from `file`, without an error.
+    pub fn lookup(&self, file: usize, path: &[String]) -> Option<(DefId, Kind)> {
+        let loc = Loc { file: String::new(), line: 0, col: 0 };
+        self.resolve(file, path, &loc).ok()
+    }
+
+    pub fn part(&self, id: &DefId) -> Option<&Part> {
+        self.parts.get(id)
+    }
+
+    pub fn iface(&self, id: &DefId) -> Option<&Iface> {
+        self.ifaces.get(id)
+    }
+
+    pub fn module(&self, id: &DefId) -> Option<&'a ModuleDef> {
+        self.modules.get(id).copied()
+    }
+
+    pub fn file_label(&self, file: usize) -> &str {
+        &self.files[file].label
+    }
+
+    /// The definitions of a file: (name, kind).
+    pub fn items_of(&self, file: usize) -> Vec<(String, Kind)> {
+        let mut v: Vec<(String, Kind)> = self.locals[file].iter().map(|(n, k)| (n.clone(), *k)).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// Names usable without a namespace in `file`: its own definitions, items
+    /// imported by name, and glob imports (a name in several globs is left out,
+    /// as it would be ambiguous).
+    pub fn visible(&self, file: usize) -> Vec<(String, Kind, DefId)> {
+        let mut v: Vec<(String, Kind, DefId)> =
+            self.locals[file].iter().map(|(n, k)| (n.clone(), *k, (file, n.clone()))).collect();
+        let mut globbed: HashMap<String, Vec<(Kind, DefId)>> = HashMap::new();
+        for imp in &self.files[file].imports {
+            match imp {
+                Import::Item { alias, file: f, name, .. } => {
+                    if let Some(k) = self.locals[*f].get(name) {
+                        v.push((alias.clone(), *k, (*f, name.clone())));
+                    }
+                }
+                Import::Glob { file: f } => {
+                    for (n, k) in &self.locals[*f] {
+                        globbed.entry(n.clone()).or_default().push((*k, (*f, n.clone())));
+                    }
+                }
+                Import::Namespace { .. } => {}
+            }
+        }
+        for (n, mut found) in globbed {
+            if found.len() == 1 && !v.iter().any(|(x, ..)| *x == n) {
+                let (k, id) = found.pop().unwrap();
+                v.push((n, k, id));
+            }
+        }
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// Namespaces imported in `file`: (alias, file index).
+    pub fn namespaces(&self, file: usize) -> Vec<(String, usize)> {
+        self.files[file]
+            .imports
+            .iter()
+            .filter_map(|i| match i {
+                Import::Namespace { alias, file } => Some((alias.clone(), *file)),
+                _ => None,
+            })
+            .collect()
     }
 }
 
