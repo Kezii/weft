@@ -408,6 +408,32 @@ pub fn table(d: &Design, cfg: &Config) -> String {
     out
 }
 
+/// The BOM in JLCPCB's assembly format: `Comment,Designator,Footprint,LCSC Part #`,
+/// one row per (value, footprint, LCSC code) with the designators
+/// comma-separated in one cell. Comment is the value (the part's name when it
+/// has none), Footprint the footprint name without its library, and the code
+/// comes from the `LCSC` field (empty when a component has none).
+pub fn table_jlcpcb(d: &Design) -> String {
+    let mut groups: BTreeMap<[&str; 3], Vec<&str>> = BTreeMap::new();
+    for c in &d.comps {
+        let value = c.field("value").filter(|v| !v.is_empty()).unwrap_or(&c.part);
+        let footprint = c.field("footprint").unwrap_or("");
+        let footprint = footprint.split_once(':').map_or(footprint, |(_, f)| f);
+        let lcsc = c.field("LCSC").unwrap_or("");
+        groups.entry([value, footprint, lcsc]).or_default().push(&c.ref_);
+    }
+    let mut rows: Vec<_> = groups.into_iter().collect();
+    for (_, refs) in &mut rows {
+        refs.sort_by_key(|r| ref_order(r));
+    }
+    rows.sort_by_key(|(_, refs)| ref_order(refs[0]));
+    let mut out = csv_line(["Comment", "Designator", "Footprint", "LCSC Part #"].into_iter());
+    for ([value, footprint, lcsc], refs) in rows {
+        out.push_str(&csv_line([value, &refs.join(","), footprint, lcsc].into_iter()));
+    }
+    out
+}
+
 /// R2 before R10.
 pub(crate) fn ref_order(r: &str) -> (String, usize) {
     let digits = r.len() - r.trim_end_matches(|c: char| c.is_ascii_digit()).len();

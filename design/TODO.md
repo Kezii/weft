@@ -29,7 +29,8 @@ are in `open-questions.md`.
       the BOM entries: today an entry applies when no field contradicts the
       source by equality (spec §5); extend to ranges and inequalities, with
       entry fields as part parameters (`voltage = 25V`).
-- [ ] Vendor BOM / CPL export (JLCPCB format); `weft bom` writes a generic table.
+- [ ] Vendor CPL export (JLCPCB format; needs board positions). The BOM is done:
+      `weft bom --format jlcpcb`.
 - [ ] Parts not assembled (DNP, hand-soldered): exempt from `[bom] required`.
 - [ ] LSP code action: add the `bom.weft` entries of the groups that lack a
       required field.

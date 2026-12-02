@@ -136,7 +136,7 @@ to it (part in its composition chain, same value by magnitude, no field
 contradicting the source; an entry inherits the fields of the entries that
 cover it), most specific first; equally specific ones are an error. A component without a field
 of `[bom] required` is a warning (`Design::bom_missing`), and an error for
-`weft bom`, which writes the table.
+`weft bom`, which writes the table (`--format jlcpcb`: JLCPCB columns).
 
 ## Language implemented (v0)
 

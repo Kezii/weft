@@ -268,14 +268,21 @@ bom {
   `<target>/<name>.bom.csv`, or `[bom] out`): one row per part, value and
   fields, with quantity and designators; columns `footprint`, the required
   fields, then every other field the BOM file set.
+- `weft bom --format jlcpcb` writes JLCPCB's assembly BOM instead (default
+  `<target>/<name>.jlcpcb.csv`): columns `Comment,Designator,Footprint,LCSC
+  Part #`, one row per value, footprint and code, designators comma-separated
+  in one quoted cell; Comment is the value, Footprint the footprint name
+  without its library, the code the `LCSC` field (empty if absent; add `LCSC`
+  to `[bom] required` to make it an error). The CPL (positions) is not
+  exported.
 
 History: the in-language `mpn` / `supplier` / `resolve` design (draft 0.3)
 put this data in the circuit; then a `bom.csv` merged by the compiler kept it
 out, but had no editor support (no go to definition, no rename-safe names, no
 diagnostics where the data is written) and mixed what the user writes with
 what the compiler derives. Still open: electrical requirements in the source
-(`C(22uF, voltage >= 16V)`) checked against what the BOM picks; a vendor
-format (JLCPCB BOM and CPL); parts not assembled (DNP, hand-soldered), which
+(`C(22uF, voltage >= 16V)`) checked against what the BOM picks; the
+JLCPCB CPL (the BOM is done); parts not assembled (DNP, hand-soldered), which
 today must still satisfy `required`.
 
 ## 6. Interfaces and protocols

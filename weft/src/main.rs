@@ -26,8 +26,11 @@ USAGE
   weft build                       build the project: .kicad_sch and .net
   weft build FILE.weft -o OUT.kicad_sch [-s SYMBOLS]... [--top MODULE] [--root ROOT.kicad_sch]
   weft check [FILE.weft]           run all checks
-  weft bom [-o OUT.csv]            export the BOM table; a component without a
-                                   field [bom] required asks for is an error
+  weft bom [-o OUT.csv] [--format generic|jlcpcb]
+                                   export the BOM table; a component without a
+                                   field [bom] required asks for is an error.
+                                   jlcpcb: Comment,Designator,Footprint,LCSC Part #
+                                   (the LCSC field), default <name>.jlcpcb.csv
   weft ir [FILE.weft]              print the intermediate representation (JSON)
   weft test                        project tests: netlist equal to a reference schematic
   weft diff A B [--names] [--strict-pins] [--no-footprint]
@@ -259,7 +262,13 @@ fn run(mut args: Args) -> Result<bool, Error> {
 
         "bom" => {
             let out = args.opt("-o")?;
+            let format = args.opt("--format")?;
             args.done()?;
+            let jlcpcb = match format.as_deref() {
+                None | Some("generic") => false,
+                Some("jlcpcb") => true,
+                Some(f) => return Err(Error::bare(format!("unknown BOM format `{f}` (generic, jlcpcb)"))),
+            };
             let p = Project::find()?;
             let opts = project_opts(&p, false)?;
             let d = compile::compile(&p.path(&p.m.package.source), p.m.package.top.as_deref(), &opts)?;
@@ -267,11 +276,13 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 let n = d.bom_missing.len();
                 return Err(Error::bare(format!("BOM not exported: {n} group(s) without a required field (see the warnings above)")));
             }
-            let out = out.map(PathBuf::from).unwrap_or_else(|| p.bom_out());
+            let out = out
+                .map(PathBuf::from)
+                .unwrap_or_else(|| if jlcpcb { p.target().join(format!("{}.jlcpcb.csv", p.m.package.name)) } else { p.bom_out() });
             if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
                 mkdir(d)?;
             }
-            write(&out, &bom::table(&d, &p.bom()))?;
+            write(&out, &if jlcpcb { bom::table_jlcpcb(&d) } else { bom::table(&d, &p.bom()) })?;
             println!("   wrote {}", out.display());
         }
 

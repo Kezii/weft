@@ -158,6 +158,15 @@ if (cd "$work" && "$weft" bom -o out.csv) > "$tmp/log" 2>&1 &&
 else
   cat "$work/out.csv" >> "$tmp/log"; bad "weft bom: the table" "$tmp/log"
 fi
+# JLCPCB format: Comment,Designator,Footprint,LCSC Part #; designators in one cell
+if (cd "$work" && "$weft" bom --format jlcpcb -o jlc.csv) > "$tmp/log" 2>&1 &&
+   [ "$(head -1 "$work/jlc.csv")" = 'Comment,Designator,Footprint,LCSC Part #' ] &&
+   grep -qx '100nF,"C1,C2,C3,C4,C5,C6",C_0402_1005Metric,C1525' "$work/jlc.csv" &&
+   grep -qx '4.7k,"R4,R5",R_0402_1005Metric,' "$work/jlc.csv"; then
+  ok "weft bom --format jlcpcb"
+else
+  cat "$work/jlc.csv" >> "$tmp/log"; bad "weft bom --format jlcpcb" "$tmp/log"
+fi
 printf '\n[bom]\nrequired = ["footprint", "LCSC"]\n' >> "$work/Weft.toml"
 if (cd "$work" && "$weft" check) > "$tmp/log" 2>&1 && grep -q '`R(910k)` (R6): no `LCSC`' "$tmp/log" &&
    ! (cd "$work" && "$weft" bom -o out2.csv) >> "$tmp/log" 2>&1 && [ ! -f "$work/out2.csv" ]; then
