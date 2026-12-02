@@ -26,8 +26,13 @@ are in `open-questions.md`.
 ## Parts
 
 - [ ] Requirements in the source (`C(22uF, voltage >= 16V)`) checked against
-      the BOM row (needs part parameters: from the MPN, or extra columns).
-- [ ] Vendor BOM / CPL export (JLCPCB format) from `bom.csv`.
+      the BOM entries: today an entry applies when no field contradicts the
+      source by equality (spec §5); extend to ranges and inequalities, with
+      entry fields as part parameters (`voltage = 25V`).
+- [ ] Vendor BOM / CPL export (JLCPCB format); `weft bom` writes a generic table.
+- [ ] Parts not assembled (DNP, hand-soldered): exempt from `[bom] required`.
+- [ ] LSP code action: add the `bom.weft` entries of the groups that lack a
+      required field.
 
 - [ ] **Parametric selection**: `TvsDiode(c_j <= 0.3pF)` picks a part from a
       catalogue (jlcparts) satisfying the constraints. atopile's approach.
@@ -69,7 +74,7 @@ are in `open-questions.md`.
 - [x] LSP: diagnostics, completion, hover; tree-sitter grammar; Zed extension.
 - [x] LSP: go to definition (project, std, converted libraries, pins, signals).
 - [x] LSP: references, highlight, rename (checked by elaboration; weft.lock and
-      bom.csv follow), signature help, document/workspace symbols, inlay hints
+      bom.weft follow), signature help, document/workspace symbols, inlay hints
       (designators, pin directions, interface types).
 - [ ] LSP: code actions (add a missing `use`, declare an implicit net),
       formatting (after `weft fmt`).

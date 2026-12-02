@@ -178,7 +178,7 @@ impl<'a> Defs<'a> {
         }
     }
 
-    fn resolve_kind(&self, file: usize, path: &[String], want: Kind, loc: &Loc) -> Result<DefId> {
+    pub fn resolve_kind(&self, file: usize, path: &[String], want: Kind, loc: &Loc) -> Result<DefId> {
         let (id, k) = self.resolve(file, path, loc)?;
         if k != want {
             return Err(Error::at(loc, format!("`{}` is a {}, not a {}", show(path), kind_name(k), kind_name(want))));
@@ -282,7 +282,7 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
                 Item::Part(p) => (&p.name, Kind::Part, &p.loc),
                 Item::Interface(i) => (&i.name, Kind::Interface, &i.loc),
                 Item::Module(m) => (&m.name, Kind::Module, &m.loc),
-                Item::Use { .. } => continue,
+                Item::Use { .. } | Item::Bom(_) => continue,
             };
             if locals[fi].insert(name.to_string(), kind).is_some() {
                 return Err(Error::at(loc, format!("`{name}` is defined twice in this file")));
@@ -301,7 +301,7 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
                     }
                     modules.insert(id, m);
                 }
-                Item::Use { .. } => {}
+                Item::Use { .. } | Item::Bom(_) => {}
             }
         }
     }
@@ -1519,6 +1519,9 @@ impl<'a> Elab<'a> {
                 ref_: refs[i].clone(),
                 path: keys[i].clone(),
                 part: c.part.name.clone(),
+                part_id: c.part.lineage.last().cloned().unwrap_or_default(),
+                lineage: c.part.lineage.clone(),
+                bom_fields: Vec::new(),
                 lib_id: c.part.lib_id.clone(),
                 fields: c.part.fields.iter().filter(|(k, v)| k != "prefix" && !v.is_empty()).cloned().collect(),
                 symbol_pins: c.part.pins.iter().map(|p| (p.number.clone(), p.name.clone().unwrap_or_default(), p.dir.clone())).collect(),
@@ -1537,7 +1540,17 @@ impl<'a> Elab<'a> {
                 ((*name).clone(), nodes)
             })
             .collect();
-        Ok(Design { top: top.to_string(), ports, comps, nets, lock, lock_notes })
+        Ok(Design {
+            top: top.to_string(),
+            ports,
+            comps,
+            nets,
+            lock,
+            lock_notes,
+            warnings: Vec::new(),
+            bom_missing: Vec::new(),
+            bom_hits: Vec::new(),
+        })
     }
 }
 
@@ -1554,15 +1567,30 @@ pub struct Design {
     pub lock: Vec<(String, String)>,
     /// Designators added or removed with respect to the old lock.
     pub lock_notes: Vec<String>,
+    /// Problems that do not stop the build (BOM).
+    pub warnings: Vec<Error>,
+    /// Components without a field `[bom] required` asks for: warnings, errors
+    /// when the BOM is exported.
+    pub bom_missing: Vec<Error>,
+    /// What each BOM entry matches: (the end of its head, designators).
+    pub bom_hits: Vec<(Loc, Vec<String>)>,
 }
 
 pub struct OutComp {
     pub ref_: String,
     pub path: String,
-    /// The weft part name (`R0402`, `R`): with the value, the BOM group key.
+    /// The weft part name (`R0402`, `R`).
     pub part: String,
+    /// The part's definition.
+    pub part_id: DefId,
+    /// Its composition chain, root first (`Device::C`, `dcdc::C0805`): a BOM
+    /// entry for any of them can apply.
+    pub lineage: Vec<DefId>,
+    /// Fields filled in from the BOM file.
+    pub bom_fields: Vec<String>,
     pub lib_id: String,
-    /// Non-empty fields set in the source, `value` and `footprint` included.
+    /// Non-empty fields set in the source, `value` and `footprint` included;
+    /// then the BOM file's.
     pub fields: Vec<(String, String)>,
     /// (number, name, direction)
     pub symbol_pins: Vec<(String, String, String)>,

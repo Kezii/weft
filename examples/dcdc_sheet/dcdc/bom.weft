@@ -1,0 +1,11 @@
+// Manufacturing data: what the generic parts of dcdc.weft are bought as.
+// C0805 fixes its footprint in the source (a design decision): only its
+// distributor codes would go here, as `C0805(22uF) { LCSC = "..."; }`.
+
+use kicad::Device::{R, C, L};
+
+bom {
+  R        { footprint = "Resistor_SMD:R_0402_1005Metric"; }
+  C        { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+  L(4.7uH) { footprint = "Inductor_SMD:L_Changjiang_FNR4030S"; }
+}

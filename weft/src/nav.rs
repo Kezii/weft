@@ -50,7 +50,7 @@ fn with_project<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile], usize) -> R) 
     }
     for overlay in overlays {
         for start in &starts {
-            let opts = Options { libs: ctx.opts.libs.clone(), overlay: overlay.clone(), ..Default::default() };
+            let opts = Options { libs: ctx.opts.libs.clone(), overlay: overlay.clone(), bom: ctx.opts.bom.clone(), ..Default::default() };
             let Ok(files) = compile::load(start, &opts) else { continue };
             let Some(fi) = files.iter().position(|f| canon(&f.path) == ctx.path) else { continue };
             let Ok(defs) = elab::collect(&files) else { continue };
@@ -118,7 +118,7 @@ fn span(path: &Path, n: &Name) -> Span {
 pub enum FileEdit {
     /// Replace these spans with the new name.
     Spans(Vec<Span>, String),
-    /// Replace the whole file (weft.lock, bom.csv).
+    /// Replace the whole file (weft.lock).
     Whole(String),
 }
 
@@ -148,7 +148,8 @@ fn check_renamable(r: &Refs) -> Result<(), String> {
 /// Renames the name under the cursor everywhere in the project. With a
 /// project, the result is checked by elaborating it (it must still compile,
 /// with the same components and nets: a rename must not merge two nets), and
-/// weft.lock and bom.csv follow, so designators and BOM rows are kept.
+/// weft.lock follows, so designators are kept. The BOM file is a source file:
+/// its part names are references like any other.
 pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> {
     let r = references(ctx, true).ok_or("nothing to rename here")?;
     check_renamable(&r)?;
@@ -173,7 +174,7 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
         edits.push((path, FileEdit::Spans(spans, new.to_string())));
     }
 
-    // check the result, and carry designators and BOM rows over
+    // check the result, and carry designators over
     let Some((main, top)) = &ctx.main else { return Ok(edits) };
     let Ok(before) = compile::design(main, top.as_deref(), ctx.opts) else {
         return Ok(edits); // nothing to compare with: a plain textual rename
@@ -182,8 +183,8 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
         libs: ctx.opts.libs.clone(),
         ref_base: ctx.opts.ref_base,
         lock: ctx.opts.lock.as_ref().map(|l| crate::lock::Config { path: l.path.clone(), write: false }),
+        bom: ctx.opts.bom.clone(),
         overlay,
-        ..Default::default()
     };
     let after = compile::design(main, top.as_deref(), &after_opts)
         .map_err(|e| format!("renaming `{}` to `{new}` would break the design: {}", r.name, e.msg))?;
@@ -192,13 +193,9 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
     }
     // components come out in the same order: pair them
     let mut ids: HashMap<&str, &str> = HashMap::new();
-    let mut parts: BTreeMap<String, String> = BTreeMap::new();
     for (a, b) in before.comps.iter().zip(&after.comps) {
         if a.path != b.path {
             ids.insert(&a.path, &b.path);
-        }
-        if a.part != b.part {
-            parts.insert(a.part.clone(), b.part.clone());
         }
     }
     if let Some(lock) = &ctx.opts.lock {
@@ -217,11 +214,6 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
         if changed {
             edits.push((lock.path.clone(), FileEdit::Whole(out)));
         }
-    }
-    if let Some(bom) = &ctx.opts.bom
-        && let Some(out) = crate::bom::rename_parts(&read(&bom.path), &parts)
-    {
-        edits.push((bom.path.clone(), FileEdit::Whole(out)));
     }
     Ok(edits)
 }
@@ -386,6 +378,19 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
     let items = ide::parse(path, text);
     let mut out = Vec::new();
     for it in &items {
+        if let Item::Bom(b) = it {
+            // one entry per line: `C(100nF)`
+            for e in &b.entries {
+                let Some(n) = e.part.names.last() else { continue };
+                let fields: Vec<String> = e.fields.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+                let mut s = sym(n, SymKind::Part, Some(fields.join(", ")));
+                if let Some(v) = &e.value {
+                    s.name = format!("{}({v})", e.part.join("::"));
+                }
+                out.push(s);
+            }
+            continue;
+        }
         let (name, kind, loc, end, detail) = match it {
             Item::Part(p) => {
                 let base = match &p.base {
@@ -396,7 +401,7 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
             }
             Item::Interface(i) => (&i.name, SymKind::Interface, &i.loc, &i.end, None),
             Item::Module(m) => (&m.name, SymKind::Module, &m.loc, &m.end, Some(ide::module_signature(m))),
-            Item::Use { .. } => continue,
+            Item::Use { .. } | Item::Bom(_) => continue,
         };
         let mut s = sym(name, kind, detail);
         s.first = loc.line - 1;
@@ -441,7 +446,7 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
                     s.children.push(sym(n, kind, Some(ty)));
                 }
             }
-            Item::Use { .. } => {}
+            Item::Use { .. } | Item::Bom(_) => {}
         }
         out.push(s);
     }
@@ -477,7 +482,7 @@ pub fn workspace_symbols(main: &Path, opts: &Options, query: &str) -> Vec<WsSymb
                 Item::Part(p) => (&p.name, SymKind::Part),
                 Item::Interface(x) => (&x.name, SymKind::Interface),
                 Item::Module(m) => (&m.name, SymKind::Module),
-                Item::Use { .. } => continue,
+                Item::Use { .. } | Item::Bom(_) => continue,
             };
             if !name.to_lowercase().contains(&q) {
                 continue;
@@ -519,15 +524,24 @@ pub fn designators(main: &Path, top: Option<&str>, opts: &Options) -> HashMap<Pa
     for c in &d.comps {
         at.entry((canon(&c.end.file), c.end.line - 1, c.end.col)).or_default().push(c.ref_.clone());
     }
-    for ((path, line, col), mut refs) in at {
-        refs.sort_by_key(|r| crate::bom::ref_order(r));
-        const SHOWN: usize = 4;
-        let (label, tooltip) = if refs.len() > SHOWN {
+    const SHOWN: usize = 4;
+    let cut = |refs: &[String]| {
+        if refs.len() > SHOWN {
             (format!("{} +{}", refs[..SHOWN - 1].join(" "), refs.len() - (SHOWN - 1)), Some(refs.join(" ")))
         } else {
             (refs.join(" "), None)
-        };
+        }
+    };
+    for ((path, line, col), mut refs) in at {
+        refs.sort_by_key(|r| crate::bom::ref_order(r));
+        let (label, tooltip) = cut(&refs);
         out.entry(path).or_default().push(Hint { is_type: false, line, col, label, tooltip });
+    }
+    // BOM entries: how many components they match, and which
+    for (end, refs) in &d.bom_hits {
+        let (label, tooltip) = cut(refs);
+        let label = format!("{}× {label}", refs.len());
+        out.entry(canon(&end.file)).or_default().push(Hint { is_type: false, line: end.line - 1, col: end.col, label, tooltip });
     }
     out
 }

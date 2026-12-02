@@ -8,7 +8,7 @@
 
 use crate::elab::{self, Import, SourceFile};
 use crate::home;
-use crate::parse::{self, Error, Item, Loc, UseKind, show};
+use crate::parse::{self, Error, InterfaceDef, Item, Loc, ModuleDef, PartDef, UseKind, show};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ pub struct Options {
     pub libs: BTreeMap<String, PathBuf>,
     /// Designators start at ref_base + 1.
     pub ref_base: usize,
-    /// The project BOM file, merged after elaboration.
+    /// The project's BOM file, applied after elaboration.
     pub bom: Option<crate::bom::Config>,
     /// The project lock file (designators).
     pub lock: Option<crate::lock::Config>,
@@ -111,56 +111,100 @@ impl Loader<'_> {
     }
 }
 
-/// Compiles `file` and returns the IR as JSON.
-pub fn compile(file: &Path, top: Option<&str>, opts: &Options) -> Result<String, Error> {
-    let mut d = elaborate(file, top, opts, &mut Vec::new())?;
+/// Compiles `file`: the design, with weft.lock updated (if writable) and the
+/// warnings printed.
+pub fn compile(file: &Path, top: Option<&str>, opts: &Options) -> Result<elab::Design, Error> {
+    let d = elaborate(file, top, opts, &mut Vec::new())?;
     if let Some(cfg) = &opts.lock {
         crate::lock::write(&d, cfg)?;
     }
-    if let Some(cfg) = &opts.bom {
-        crate::bom::apply(&mut d, cfg)?;
+    for w in d.warnings.iter().chain(&d.bom_missing) {
+        match &w.loc {
+            Some(l) => eprintln!("{l}: warning: {}", w.msg),
+            None => eprintln!("warning: {}", w.msg),
+        }
     }
-    Ok(d.to_json())
+    Ok(d)
 }
 
-/// Loads `file` and everything it uses, without elaborating: what the
-/// language server needs to resolve names.
+/// Loads `file`, the project's BOM file and everything they use, without
+/// elaborating: what the language server needs to resolve names. The BOM
+/// file is left out when it does not load.
 pub fn load(file: &Path, opts: &Options) -> Result<Vec<SourceFile>, Error> {
-    let root = match file.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let mut loader = Loader { root, opts, files: Vec::new(), by_path: HashMap::new(), seen: Vec::new() };
+    let mut loader = Loader::new(file, opts);
     let label = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     loader.load(file, label)?;
+    let files = loader.files.len();
+    if loader.load_bom().is_err() {
+        loader.files.truncate(files);
+    }
     Ok(loader.files)
 }
 
 /// Runs every check without writing anything. Returns the files it loaded
-/// (canonical paths, also when the result is an error) and the result.
-pub fn check(file: &Path, top: Option<&str>, opts: &Options) -> (Vec<PathBuf>, Result<(), Error>) {
+/// (canonical paths, also when the result is an error) and the result: the
+/// warnings, or the errors.
+pub fn check(file: &Path, top: Option<&str>, opts: &Options) -> (Vec<PathBuf>, Result<Vec<Error>, Error>) {
     let mut seen = Vec::new();
-    let r = elaborate(file, top, opts, &mut seen).map(|_| ());
+    let r = elaborate(file, top, opts, &mut seen).map(|d| d.warnings.into_iter().chain(d.bom_missing).collect());
     (seen, r)
 }
 
-/// Elaborates without writing anything (the lock is read, not updated, and
-/// bom.csv is not merged): designators as the next build would assign them.
+/// Elaborates without writing anything (the lock is read, not updated):
+/// designators as the next build would assign them.
 pub fn design(file: &Path, top: Option<&str>, opts: &Options) -> Result<elab::Design, Error> {
     elaborate(file, top, opts, &mut Vec::new())
 }
 
+impl<'a> Loader<'a> {
+    fn new(file: &Path, opts: &'a Options) -> Self {
+        let root = match file.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        Loader { root, opts, files: Vec::new(), by_path: HashMap::new(), seen: Vec::new() }
+    }
+
+    /// Loads the project's BOM file, if there is one: its index.
+    fn load_bom(&mut self) -> Result<Option<usize>, Error> {
+        let Some(cfg) = &self.opts.bom else { return Ok(None) };
+        let canon = cfg.path.canonicalize().ok();
+        if !cfg.path.exists() && !canon.is_some_and(|c| self.opts.overlay.contains_key(&c)) {
+            return Ok(None);
+        }
+        let label = cfg.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let path = cfg.path.clone();
+        self.load(&path, label).map(Some)
+    }
+}
+
 fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<PathBuf>) -> Result<elab::Design, Error> {
-    let root = match file.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let mut loader = Loader { root, opts, files: Vec::new(), by_path: HashMap::new(), seen: Vec::new() };
+    let mut loader = Loader::new(file, opts);
     let label = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let loaded = loader.load(file, label);
+    let loaded = loader.load(file, label).and_then(|_| loader.load_bom());
     *seen = std::mem::take(&mut loader.seen);
-    loaded?;
+    let bom_file = loaded?;
     let files = loader.files;
+    // manufacturing data only in the BOM file, and nothing else there
+    let mut errs = Vec::new();
+    for (fi, f) in files.iter().enumerate() {
+        for it in &f.items {
+            match it {
+                Item::Bom(b) if Some(fi) != bom_file => {
+                    errs.push(Error::at(&b.loc, "`bom` belongs in the project's BOM file (`[bom] file` in Weft.toml, default bom.weft)"))
+                }
+                Item::Part(PartDef { loc, .. }) | Item::Interface(InterfaceDef { loc, .. }) | Item::Module(ModuleDef { loc, .. })
+                    if Some(fi) == bom_file =>
+                {
+                    errs.push(Error::at(loc, "the BOM file holds only `use` and `bom`: define this in a source file"))
+                }
+                _ => {}
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(Error::many(errs));
+    }
     let defs = elab::collect(&files)?;
     let top = match top {
         Some(t) => t.to_string(),
@@ -183,5 +227,9 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
         e.lock = crate::lock::read(cfg)?;
     }
     e.top(&top_id)?;
-    e.finish(&top)
+    let mut d = e.finish(&top)?;
+    if let Some(cfg) = &opts.bom {
+        crate::bom::apply(&mut d, &defs, &files, bom_file, cfg)?;
+    }
+    Ok(d)
 }

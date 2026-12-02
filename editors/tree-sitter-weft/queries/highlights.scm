@@ -2,7 +2,7 @@
 ; their prefix when a theme lacks them). Patterns do not overlap, so the
 ; result does not depend on the editor's precedence rules.
 
-["use" "as" "part" "kicad" "pin" "pins" "iface" "interface" "module" "net" "nc"] @keyword
+["use" "as" "part" "kicad" "pin" "pins" "iface" "interface" "module" "net" "nc" "bom"] @keyword
 
 ["--" "~"] @operator
 (glob) @operator
@@ -28,6 +28,7 @@
 (module_definition name: (identifier) @function)
 (port name: (identifier) @variable.parameter)
 (port type: (path (identifier) @type .))
+(bom_entry part: (path (identifier) @type .))
 
 ; part bodies
 (direction) @constant

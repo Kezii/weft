@@ -88,6 +88,73 @@
     }
   },
   {
+    "type": "bom_definition",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "bom_entry",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "bom_entry",
+    "named": true,
+    "fields": {
+      "part": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "path",
+            "named": true
+          }
+        ]
+      },
+      "value": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "negative_number",
+            "named": true
+          },
+          {
+            "type": "node",
+            "named": true
+          },
+          {
+            "type": "number",
+            "named": true
+          },
+          {
+            "type": "string",
+            "named": true
+          },
+          {
+            "type": "tuple",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": false,
+      "types": [
+        {
+          "type": "field_assignment",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "branch",
     "named": true,
     "fields": {},
@@ -199,6 +266,10 @@
         "types": [
           {
             "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "string",
             "named": true
           }
         ]
@@ -772,6 +843,10 @@
       "required": false,
       "types": [
         {
+          "type": "bom_definition",
+          "named": true
+        },
+        {
           "type": "interface_definition",
           "named": true
         },
@@ -963,6 +1038,10 @@
     "type": "block_comment",
     "named": true,
     "extra": true
+  },
+  {
+    "type": "bom",
+    "named": false
   },
   {
     "type": "escape_sequence",

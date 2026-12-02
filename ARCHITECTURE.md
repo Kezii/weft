@@ -40,7 +40,7 @@ Two ways to use it:
 | `weft/src/compile.rs` | file loading, `use` resolution (incl. `use kicad::Lib`), top module choice |
 | `weft/src/manifest.rs` | `Weft.toml`, project sym-lib-table |
 | `weft/src/lock.rs` | `weft.lock`: designators kept stable across builds |
-| `weft/src/bom.rs` | `bom.csv`: manufacturing data per (part, value), merged at every build |
+| `weft/src/bom.rs` | `bom.weft` (manufacturing data per part or (part, value), applied after elaboration) and the exported BOM table |
 | `weft/src/home.rs` | global directory, embedded Python scripts, library conversion, `kicad-cli` |
 | `weft/py/` | all KiCad I/O, in Python (standard library only), embedded in the binary with `include_str!` |
 | `weft/py/sexpr.py` | KiCad S-expression parser/printer |
@@ -51,7 +51,7 @@ Two ways to use it:
 | `weft/py/netdiff.py` | netlist comparison up to designators and net names |
 | `weft/src/lsp.rs` | `weft lsp`: language server protocol (diagnostics on unsaved buffers, requests) |
 | `weft/src/ide.rs` | completion (context from the text before the cursor); the names of the AST with their role, what each refers to and where it is declared; hover, go to definition. Meaning from `elab`'s name resolution |
-| `weft/src/nav.rs` | project-wide LSP features on `ide`'s names: references, checked rename (with weft.lock and bom.csv), signature help, symbols, inlay hints (designators, pin types) |
+| `weft/src/nav.rs` | project-wide LSP features on `ide`'s names: references, checked rename (with weft.lock), signature help, symbols, inlay hints (designators, pin types, what each BOM entry matches) |
 | `editors/` | editor support: tree-sitter grammar, Zed extension (see `editors/README.md`) |
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |
@@ -114,7 +114,7 @@ rebuilding `weft`.
 ## Weft.toml
 
 See the doc comment in `weft/src/manifest.rs`. Keys: `[package]` name,
-source, top, symbols, out, root, ref_base; `[libs]`; `[bom]` file, columns;
+source, top, symbols, out, root, ref_base; `[libs]`; `[bom]` file, required, out;
 `[[test]]` name, reference, source, top, names, strict_pins, footprints.
 
 ## weft.lock
@@ -125,14 +125,18 @@ it is written. `weft build` and `weft check` append new components and drop
 removed ones, with a warning for each; `weft test` and `weft ir` only read it.
 Commit it; delete it to renumber.
 
-## bom.csv
+## bom.weft
 
-Manufacturing data stays out of the source (spec §5, `weft/src/bom.rs`):
-one row per (weft part, value), extra columns are part fields copied onto the
-components before the IR is written. `weft build` and `weft check` merge the
-file (add rows with holes, sort, keep hand-written cells); `weft test` and
-`weft ir` only read it. Fields set in the source win over the file. It is a
-project source file: commit it (`tests/run.sh` checks it is up to date).
+Manufacturing data stays out of the circuit (spec §5, `weft/src/bom.rs`), in
+a weft file the compiler loads after the main source (`compile.rs`,
+`Loader::load_bom`) and never writes: `use` declarations and `bom { Part(value)
+{ field = ...; } }` entries, resolved like any name, so the language server
+works on it. After elaboration each component takes the entries that apply
+to it (part in its composition chain, same value by magnitude, no field
+contradicting the source; an entry inherits the fields of the entries that
+cover it), most specific first; equally specific ones are an error. A component without a field
+of `[bom] required` is a warning (`Design::bom_missing`), and an error for
+`weft bom`, which writes the table.
 
 ## Language implemented (v0)
 
@@ -157,7 +161,8 @@ A subset of `design/spec.md`:
 - pins: `u.NAME`, `u.3`, `u["D+"]`, `u.tx1` (part interface), `u.tx1.p`;
   a name with several pins (VBUS) joins them all
 - part arguments: one positional (the value) and fields by name
-- `bom.csv` (spec §5): footprints and other fields per (part, value)
+- `bom.weft` (spec §5): footprints and other fields per part or (part, value);
+  `[bom] required` fields, enforced by `weft bom`
 - checks: unknown names, pins, signals; ambiguous glob imports; implicit net
   with one connection; chain ending on a component; component port type;
   interface/width mismatches; a single net joined directly to a bundle;
@@ -186,7 +191,7 @@ Features that came about this way: component ports (`module M(u: Part, ...)`)
 from the USB-C bench; `~?` and `.bonded` from STM32 packages without VBAT;
 `kicad::"74xx"` from library names starting with a digit; namespaces from
 real name clashes between stock libraries; signal bundles from the `_P/_N`
-bookkeeping of the USB-C bench; `bom.csv` from footprint-only parts
+bookkeeping of the USB-C bench; the BOM file from footprint-only parts
 (`R0402`, `C0402`) cluttering the DC-DC source.
 
 ## Working here
@@ -212,8 +217,8 @@ bookkeeping of the USB-C bench; `bom.csv` from footprint-only parts
   the repository. Generated files that are committed: a sheet that a KiCad
   project includes (`out` in Weft.toml, e.g.
   `examples/dcdc_sheet/board/dcdc.kicad_sch`), which the KiCad project needs;
-  `bom.csv` and `weft.lock`, which are project state (`tests/run.sh` checks
-  they are up to date).
+  `weft.lock`, which is project state (`tests/run.sh` checks it is up to
+  date). The BOM table (`weft bom`) is an output like the others.
 - **Grammar changes** touch three places: `parse.rs` (the reference), the
   tree-sitter grammar in `editors/tree-sitter-weft/` (regenerate with
   `tools/tree-sitter.sh generate`, commit, `editors/zed/update-grammar.sh`;

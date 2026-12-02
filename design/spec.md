@@ -9,7 +9,8 @@ real use cases that do not fit reopen the design (`design/open-questions.md`).
   traits, no `chip`, `series`, `pintype`.
 - Pin types are not built into the compiler: they live in `std/core.weft`.
 - Manufacturing data (MPN, distributor codes, footprints that are not a
-  design choice) is out of the language: it lives in `bom.csv` (§5).
+  design choice) is out of the circuit: it lives in the project's BOM file,
+  `bom.weft` (§5).
 
 Principles:
 
@@ -163,7 +164,7 @@ number; for a chip the package maps names to pads (§4.2).
 
 In practice most parts come from KiCad: `use kicad::Device;` provides
 `part R = kicad "Device:R" { ... }` with pins taken from the symbol, and a
-project uses them as they are (footprints in `bom.csv`, §5) or refines them
+project uses them as they are (footprints in `bom.weft`, §5) or refines them
 where the package is a design decision (`part C0805 = C { footprint = "..."; }`).
 
 ### 4.2 Chips: die, package
@@ -201,42 +202,81 @@ every symbol pin exists in the die. Die pins missing from the package are
   `if mcu.VBAT.bonded { ... }`.
 - `for pad in mcu.VDD.pads { ... }` iterates over the physical pads of a pin.
 
-## 5. Manufacturing data: `bom.csv` (implemented)
+## 5. Manufacturing data: `bom.weft` (implemented)
 
 The source describes the circuit: parts, values, connections, and the design
 decisions that make it work. What is needed only to buy and place it
 (footprint when it is not a design choice, MPN, distributor codes) lives in
-the project's `bom.csv`, one row per **group** = (weft part, value):
+the project's BOM file, `bom.weft` (`[bom] file` in Weft.toml): a weft file
+with `use` declarations and `bom` blocks, nothing else.
 
 ```
-part,value,qty,refs,footprint,LCSC
-C,100nF,6,C1 C2 C3 C4 C5 C6,Capacitor_SMD:C_0402_1005Metric,C1525
-C0805,22uF,2,C205 C206,Capacitor_SMD:C_0805_2012Metric,
-R,4.7k,2,R4 R5,,
+use kicad::Device::{R, C};
+use dcdc::C0805;
+
+bom {
+  R            { footprint = "Resistor_SMD:R_0402_1005Metric"; }
+  C            { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+  C(100nF)     { LCSC = "C1525"; }
+  C0805(10uF)  { Manufacturer = "Murata"; MPN = "GRM21BR61E106KA73L"; LCSC = "C15850"; }
+}
 ```
 
-- `part`, `value` are the key; `qty`, `refs` are written by the compiler.
-  Every other column is a part field: its cells go onto every component of
-  the group and from there into the KiCad schematic (`LCSC` for JLCPCB).
-- **The source wins.** A package that is a design decision stays in the
-  source: `part C0805 = C { footprint = "..."; }` (a 22uF 0402 loses most of
-  its capacitance at 12 V), or once on an instance, `C(22uF, footprint = "...")`.
-  When every component of a group gets a field from the source, its cell is a
-  copy that the compiler rewrites; when only some do, the cell applies to the
-  others.
-- **Merging** (`weft build`, `weft check`): new groups get a row with empty
-  cells, the holes to fill, reported as a warning; rows are sorted by key;
-  columns from `[bom] columns` in Weft.toml are added; the header's separator
-  (`,` `;` tab) is accepted. Hand-written cells and columns are never lost: a
-  row whose group is gone stays with `qty` 0 while it holds something.
-  `weft test` and `weft ir` read the file without writing it.
-- A row is per group, not per designator, so renumbering does not touch it.
+- The source states what a component **must be**; an entry describes a
+  part **you can buy**. An entry names a part as the BOM file sees it
+  (resolved like any name: go to definition, rename, completion) and
+  optionally a value. `"LCSC Part #" = "..."` for a field name that is not an
+  identifier.
+- An entry describes its own fields plus those of the **less specific
+  entries that cover it**, except fields its part's definition sets:
+  `C(100nF) { LCSC = "C1525"; }` under `C { footprint = "...0402"; }` is a
+  0402 capacitor; `C0805(10uF) { ... }` does not take that footprint, since
+  `part C0805` sets its own.
+- An entry **applies** to a component when its part is in the component's
+  composition chain (an entry for `C` covers `C0805 = C { ... }`), its value,
+  if it has one, is the component's, and none of its fields contradicts a
+  field the source sets (part definition or instance). Values compare by
+  magnitude: `4k7` = `4.7k` = `4700`, `10u` = `10uF` = `10µF`, `4R7` = `4.7`;
+  values that are not numbers (`TPS563200`) compare as written.
+- Of the entries that apply, the **most specific** goes first: most derived
+  part, then with a value, then the one agreeing with more of the source's
+  fields. It fills the fields the component lacks; less specific ones follow
+  while they still agree (so `R { footprint }` is a default under
+  `R(910k) { LCSC }`). Two entries equally specific that both apply are an
+  **error**: tell them apart with a field, in the source or in the entries.
+  The source is never overridden: an entry that disagrees with it simply
+  does not apply, and the messages say so (`` `C(22uF)` (line 11) does not
+  apply to C205: it sets `footprint` = `...0402` (from `C` at line 9), the
+  source `...0805` ``).
+- The file is **written by hand only**: the compiler never rewrites it. The
+  language server shows what each entry applies to as an inlay hint
+  (`C(100nF) 6× C1 C2 C3 +3`), and on a part call what it got from the file.
+- Limit: an entry that says nothing about a field (no footprint of its own,
+  none from a covering entry) cannot be checked against it. Give part-number
+  entries a footprint, or a covering `Part { footprint = ...; }`.
+- `[bom] required` in Weft.toml (default `["footprint"]`) lists the fields
+  every component must end up with. A component without one is a
+  **warning** in `weft check`, `weft build` and the editor, and an **error**
+  in `weft bom`, which exports the table: the schematic can be worked on
+  before the parts are chosen, an order cannot be placed without them.
+- Also warnings: an entry that applies to nothing (a stale value, a
+  contradiction with the source, a more specific entry always winning).
+  Errors: an unknown name, a name that is not a part, two entries equally
+  specific for one component, `value` as a field, a `bom` block outside the
+  BOM file, a definition inside it.
+- `weft bom [-o OUT.csv]` writes the table (default
+  `<target>/<name>.bom.csv`, or `[bom] out`): one row per part, value and
+  fields, with quantity and designators; columns `footprint`, the required
+  fields, then every other field the BOM file set.
 
-This replaces the earlier in-language `mpn` / `supplier` / `resolve` design
-(draft 0.3): a table is the natural editor for sourcing, and it keeps
-manufacturing churn out of the circuit's diffs. Still open: electrical
-requirements in the source (`C(22uF, voltage >= 16V)`) checked against what
-the BOM picks, and a vendor BOM export (JLCPCB format) generated from it.
+History: the in-language `mpn` / `supplier` / `resolve` design (draft 0.3)
+put this data in the circuit; then a `bom.csv` merged by the compiler kept it
+out, but had no editor support (no go to definition, no rename-safe names, no
+diagnostics where the data is written) and mixed what the user writes with
+what the compiler derives. Still open: electrical requirements in the source
+(`C(22uF, voltage >= 16V)`) checked against what the BOM picks; a vendor
+format (JLCPCB BOM and CPL); parts not assembled (DNP, hand-soldered), which
+today must still satisfy `required`.
 
 ## 6. Interfaces and protocols
 

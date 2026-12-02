@@ -1,9 +1,0 @@
-part,value,qty,refs,footprint
-C,100nF,2,C203 C204,Capacitor_SMD:C_0402_1005Metric
-C0805,10uF,2,C201 C202,Capacitor_SMD:C_0805_2012Metric
-C0805,22uF,2,C205 C206,Capacitor_SMD:C_0805_2012Metric
-L,4.7uH,1,L201,Inductor_SMD:L_Changjiang_FNR4030S
-R,100k,1,R201,Resistor_SMD:R_0402_1005Metric
-R,10k,1,R203,Resistor_SMD:R_0402_1005Metric
-R,33k,1,R202,Resistor_SMD:R_0402_1005Metric
-TPS563200,TPS563200,1,U201,Package_TO_SOT_SMD:SOT-23-6

@@ -13,6 +13,8 @@
 //!          | "part" IDENT "=" ("kicad" STRING | path) "{" pbody* "}"
 //!          | "interface" IDENT "{" (IDENT (":" IDENT)? ";")* "}"
 //!          | "module" IDENT "(" (port ("," port)*)? ")" "{" stmt* "}"
+//!          | "bom" "{" entry* "}"                 // only in the project's BOM file
+//! entry   := path ("(" value ")")? "{" (seg "=" value ";")* "}"
 //! upath   := seg ("::" seg)* ("::" "*" | "::" "{" uname ("," uname)* "}")? ("as" IDENT)?
 //! uname   := seg ("as" IDENT)?
 //! seg     := IDENT | STRING                 // kicad::"74xx"
@@ -194,6 +196,27 @@ pub enum Item {
     Part(PartDef),
     Interface(InterfaceDef),
     Module(ModuleDef),
+    Bom(BomDef),
+}
+
+/// `bom { ... }`: manufacturing data of the project (spec §5).
+#[derive(Debug)]
+pub struct BomDef {
+    pub entries: Vec<BomEntry>,
+    pub loc: Loc,
+}
+
+/// `C(100nF) { LCSC = "C1525"; }`, or `R { ... }` for every value of `R`.
+#[derive(Debug)]
+pub struct BomEntry {
+    pub part: Path,
+    pub value: Option<String>,
+    /// (field, value, where the field is written).
+    pub fields: Vec<(Name, String)>,
+    pub loc: Loc,
+    /// The last character of the head (`)` or the part name): inlay hints go
+    /// after it.
+    pub head_end: Loc,
 }
 
 #[derive(Debug)]
@@ -528,7 +551,7 @@ pub fn parse_file(src: &str, file: &str) -> Result<Vec<Item>> {
     if errs.is_empty() { Ok(items) } else { Err(Error::many(errs)) }
 }
 
-const ITEM_KWS: [&str; 4] = ["use", "part", "interface", "module"];
+const ITEM_KWS: [&str; 5] = ["use", "part", "interface", "module", "bom"];
 
 /// Parses as much as it can: the items that parsed, and every error
 /// (lexical and syntactic). A broken item is left out; a broken statement or
@@ -698,7 +721,83 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
         }
         return Ok(Item::Module(ModuleDef { name, ports, body: stmts, loc, end: b.end }));
     }
-    c.err(format!("expected a definition (`use`, `part`, `interface`, `module`), found {}", c.describe()))
+    if c.is_kw("bom") && c.is_group_at(1, Delim::Brace) {
+        c.next();
+        let (body, end) = c.expect_group(Delim::Brace)?;
+        let mut b = c.sub(body, end);
+        let mut entries = Vec::new();
+        while !b.done() {
+            match parse_bom_entry(&mut b, errs) {
+                Ok(e) => entries.push(e),
+                Err(e) => {
+                    errs.push(e);
+                    // skip to the end of the entry: its `{ ... }`
+                    while !b.done() && !b.is_group_at(0, Delim::Brace) {
+                        b.next();
+                    }
+                    b.next();
+                }
+            }
+        }
+        return Ok(Item::Bom(BomDef { entries, loc }));
+    }
+    c.err(format!("expected a definition (`use`, `part`, `interface`, `module`, `bom`), found {}", c.describe()))
+}
+
+/// `Part(value) { field = value; ... }` or `Part { ... }`.
+fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
+    let loc = b.loc();
+    let part = b.parse_path()?;
+    let mut head_end = part.names.last().map(|n| {
+        let len = n.text.chars().count() + 2 * usize::from(n.quoted);
+        Loc { col: n.loc.col + len - 1, ..n.loc.clone() }
+    });
+    let mut value = None;
+    if b.is_group_at(0, Delim::Paren) {
+        let (ts, end) = b.expect_group(Delim::Paren)?;
+        let mut a = b.sub(ts, end);
+        if a.done() {
+            return a.err(format!("expected a value: `{} {{ ... }}` applies to every value", show(&part)));
+        }
+        value = Some(match parse_value(&mut a)? {
+            Value::Text(t) => t,
+            Value::Node(n) if n.subs.is_empty() => n.base.text,
+            Value::Node(n) => return Err(Error::at(&n.loc, "expected a value, found a pin reference")),
+            Value::Tuple(_, l) => return Err(Error::at(&l, "expected a value, found a tuple")),
+        });
+        if !a.done() {
+            return a.err("a BOM entry takes a single value");
+        }
+        head_end = Some(a.end);
+    }
+    let (body, end) = b.expect_group(Delim::Brace)?;
+    let mut f = b.sub(body, end);
+    let mut fields: Vec<(Name, String)> = Vec::new();
+    while !f.done() {
+        let r = (|| {
+            let key = f.expect_seg()?;
+            f.expect_punct('=')?;
+            let v = match parse_value(&mut f)? {
+                Value::Text(t) => t,
+                Value::Node(n) if n.subs.is_empty() => n.base.text,
+                Value::Node(n) => return Err(Error::at(&n.loc, "expected a value, found a pin reference")),
+                Value::Tuple(_, l) => return Err(Error::at(&l, "a field takes a single value")),
+            };
+            f.expect_punct(';')?;
+            if fields.iter().any(|(k, _)| *k == key) {
+                return Err(Error::at(&key.loc, format!("field `{key}` set twice")));
+            }
+            Ok((key, v))
+        })();
+        match r {
+            Ok(kv) => fields.push(kv),
+            Err(e) => {
+                errs.push(e);
+                f.skip_stmt();
+            }
+        }
+    }
+    Ok(BomEntry { part, value, fields, head_end: head_end.unwrap_or_else(|| loc.clone()), loc })
 }
 
 /// One entry of a part body: `pin`, `pins`, `iface` or a field.

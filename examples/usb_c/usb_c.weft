@@ -8,9 +8,8 @@ use kicad::easyeda2kicad::HD3SS3220RNHR;      // project-local library: [libs] i
 use std::iface::{DiffPair, I2c};
 
 // ---- project parts: stock symbols with pin groups ----
-// Passives are used as they are (R, C): their footprints are in bom.csv, one
-// row per (part, value). A part that is one specific component can fix its
-// footprint here instead, and bom.csv shows it as a copy.
+// Passives are used as they are (R, C): their footprints are in bom.weft. A
+// part that is one specific component can fix its footprint here instead.
 
 part Smf5v0a = D_TVS { value = "SMF5.0A"; footprint = "Diode_SMD:D_SOD-123F"; }
 

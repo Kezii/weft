@@ -23,9 +23,11 @@ weft — electrical schematics as code, compiled to KiCad
 
 USAGE
   weft new NAME                    create a project (NAME/Weft.toml, NAME/main.weft)
-  weft build                       build the project: .kicad_sch and .net, merge bom.csv
+  weft build                       build the project: .kicad_sch and .net
   weft build FILE.weft -o OUT.kicad_sch [-s SYMBOLS]... [--top MODULE] [--root ROOT.kicad_sch]
-  weft check [FILE.weft]           run all checks; in a project, also merge bom.csv
+  weft check [FILE.weft]           run all checks
+  weft bom [-o OUT.csv]            export the BOM table; a component without a
+                                   field [bom] required asks for is an error
   weft ir [FILE.weft]              print the intermediate representation (JSON)
   weft test                        project tests: netlist equal to a reference schematic
   weft diff A B [--names] [--strict-pins] [--no-footprint]
@@ -40,9 +42,8 @@ USAGE
 In source files, `use kicad::Device;` loads a converted KiCad library and
 converts it on first use. Project-local libraries come from [libs] in
 Weft.toml and from the project's sym-lib-table.
-Manufacturing data (footprint, LCSC, MPN, ...) can stay out of the source: the
-project's bom.csv has one row per (part, value); build and check add the
-missing rows with empty cells and keep what you wrote.
+Manufacturing data (footprint, LCSC, MPN, ...) stays out of the source, in the
+project's bom.weft: `bom { C0805(10uF) { LCSC = \"C15850\"; } R { ... } }`.
 Designators are kept in weft.lock, keyed by what each component connects, so
 reordering the source does not renumber anything; delete it to renumber.
 Global directory: $WEFT_HOME, default /tmp/weft. Requires python3 and kicad-cli.
@@ -111,7 +112,7 @@ struct Build<'a> {
 
 /// .weft -> IR -> .kicad_sch -> .net
 fn build(b: &Build) -> Result<(), Error> {
-    let ir = compile::compile(&b.src, b.top.as_deref(), &b.opts)?;
+    let ir = compile::compile(&b.src, b.top.as_deref(), &b.opts)?.to_json();
     mkdir(b.work)?;
     if let Some(d) = b.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         mkdir(d)?;
@@ -155,9 +156,9 @@ fn netdiff(a: &Path, b: &Path, extra: &[&str]) -> Result<bool, Error> {
     home::python("netdiff.py", &v)
 }
 
-/// `write`: merge and rewrite the BOM file (build, check) or only read it.
+/// `write`: update weft.lock (build, check) or only read it.
 fn project_opts(p: &Project, write: bool) -> Result<Options, Error> {
-    let bom = bom::Config { path: p.path(&p.m.bom.file), columns: p.m.bom.columns.clone(), write };
+    let bom = p.bom();
     let lock = lock::Config { path: p.path("weft.lock"), write };
     Ok(Options { libs: p.libs()?, ref_base: p.m.package.ref_base, bom: Some(bom), lock: Some(lock), ..Default::default() })
 }
@@ -182,9 +183,9 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 &dir.join("Weft.toml"),
                 &format!(
                     "[package]\nname = \"{name}\"\nsource = \"main.weft\"\n\n\
-                     # Footprints and other manufacturing fields go in bom.csv (one row per part\n\
-                     # and value), which build and check keep up to date.\n\
-                     # [bom]\n# columns = [\"LCSC\"]\n\n\
+                     # Footprints and other manufacturing fields go in bom.weft; `weft bom`\n\
+                     # exports the table and fails if a component lacks a required field.\n\
+                     # [bom]\n# required = [\"footprint\", \"LCSC\"]\n\n\
                      # [[test]]\n# name = \"matches-reference\"\n# reference = \"reference.kicad_sch\"\n"
                 ),
             )?;
@@ -248,12 +249,30 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 }
             };
             args.done()?;
-            let ir = compile::compile(&src, top.as_deref(), &opts)?;
+            let d = compile::compile(&src, top.as_deref(), &opts)?;
             if cmd == "ir" {
-                print!("{ir}");
+                print!("{}", d.to_json());
             } else {
                 println!("   ok {}", src.display());
             }
+        }
+
+        "bom" => {
+            let out = args.opt("-o")?;
+            args.done()?;
+            let p = Project::find()?;
+            let opts = project_opts(&p, false)?;
+            let d = compile::compile(&p.path(&p.m.package.source), p.m.package.top.as_deref(), &opts)?;
+            if !d.bom_missing.is_empty() {
+                let n = d.bom_missing.len();
+                return Err(Error::bare(format!("BOM not exported: {n} group(s) without a required field (see the warnings above)")));
+            }
+            let out = out.map(PathBuf::from).unwrap_or_else(|| p.bom_out());
+            if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+                mkdir(d)?;
+            }
+            write(&out, &bom::table(&d, &p.bom()))?;
+            println!("   wrote {}", out.display());
         }
 
         "test" => {

@@ -13,9 +13,10 @@
 //! [libs]                             # project-local KiCad libraries: `use kicad::easyeda2kicad;`
 //! easyeda2kicad = "lib/easyeda2kicad.kicad_sym"
 //!
-//! [bom]                              # manufacturing data, one row per (part, value); see bom.rs
-//! file    = "bom.csv"                # default
-//! columns = ["LCSC", "MPN"]          # extra columns, after footprint
+//! [bom]                              # manufacturing data; see bom.rs
+//! file     = "bom.weft"              # default
+//! required = ["footprint", "LCSC"]   # default ["footprint"]; `weft bom` fails without them
+//! out      = "usb_c.bom.csv"         # `weft bom` output; default <target>/<name>.bom.csv
 //!
 //! [[test]]
 //! name        = "matches-reference"
@@ -50,18 +51,23 @@ pub struct Manifest {
 pub struct Bom {
     #[serde(default = "default_bom")]
     pub file: String,
-    #[serde(default)]
-    pub columns: Vec<String>,
+    #[serde(default = "default_required")]
+    pub required: Vec<String>,
+    pub out: Option<String>,
 }
 
 impl Default for Bom {
     fn default() -> Self {
-        Bom { file: default_bom(), columns: Vec::new() }
+        Bom { file: default_bom(), required: default_required(), out: None }
     }
 }
 
 fn default_bom() -> String {
-    "bom.csv".into()
+    "bom.weft".into()
+}
+
+fn default_required() -> Vec<String> {
+    vec!["footprint".into()]
 }
 
 #[derive(Deserialize)]
@@ -148,6 +154,18 @@ impl Project {
         match &self.m.package.out {
             Some(o) => self.path(o),
             None => self.target().join(format!("{}.kicad_sch", self.m.package.name)),
+        }
+    }
+
+    pub fn bom(&self) -> crate::bom::Config {
+        crate::bom::Config { path: self.path(&self.m.bom.file), required: self.m.bom.required.clone() }
+    }
+
+    /// Where `weft bom` writes the table.
+    pub fn bom_out(&self) -> PathBuf {
+        match &self.m.bom.out {
+            Some(o) => self.path(o),
+            None => self.target().join(format!("{}.bom.csv", self.m.package.name)),
         }
     }
 

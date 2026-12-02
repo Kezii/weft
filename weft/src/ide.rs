@@ -33,8 +33,6 @@ pub struct Ctx<'a> {
     pub opts: &'a Options,
     /// The last text of this file that loaded, if any.
     pub last_good: Option<&'a str>,
-    /// The project's bom.csv, if any.
-    pub bom: Option<PathBuf>,
     /// The project's main source and top module, if any.
     pub main: Option<(PathBuf, Option<String>)>,
 }
@@ -117,7 +115,7 @@ fn enclosing(ctx: &Ctx) -> (usize, Option<(String, String)>) {
         let end = if li == ctx.line { ctx.col.min(chars.len()) } else { chars.len() };
         if depth == 0 {
             let t = l.trim_start();
-            for kw in ["module", "part", "interface"] {
+            for kw in ["module", "part", "interface", "bom"] {
                 if let Some(rest) = t.strip_prefix(kw).filter(|r| r.starts_with(char::is_whitespace)) {
                     let name: String = rest.trim_start().chars().take_while(|c| is_word(*c)).collect();
                     item = Some((kw.to_string(), name));
@@ -358,7 +356,7 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
             }
             return done(v);
         }
-        return done(["use", "part", "interface", "module"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect());
+        return done(["use", "part", "interface", "module", "bom"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect());
     }
     let Some((kw, name)) = item else { return done(Vec::new()) };
 
@@ -377,6 +375,18 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
         }
         match kw.as_str() {
             "part" => part_body(defs, files, &name),
+            // BOM file: parts, then their fields
+            "bom" if depth == 1 => callables(defs, &pre, &[Kind::Part]),
+            "bom" => {
+                let required = ctx.opts.bom.as_ref().map(|b| b.required.clone()).unwrap_or_default();
+                let mut fields: Vec<String> = vec!["footprint".into(), "datasheet".into()];
+                for r in required {
+                    if !fields.contains(&r) {
+                        fields.push(r);
+                    }
+                }
+                fields.into_iter().map(|f| CItem::new(f.clone(), CKind::Field).insert(format!("{f} = "))).collect()
+            }
             "module" => {
                 let Some(m) = module_def(files, 0, &name) else { return callables(defs, &pre, &[Kind::Part, Kind::Module]) };
                 let locals = module_locals(defs, 0, m);
@@ -792,6 +802,11 @@ pub(crate) fn names(items: &[Item]) -> Vec<Occ<'_>> {
                 out.push(Occ { name: &m.name, role: Role::Item(Kind::Module) });
                 out.extend(module_names(m));
             }
+            Item::Bom(b) => {
+                for e in &b.entries {
+                    path_names(&mut out, &e.part, None);
+                }
+            }
         }
     }
     out
@@ -968,7 +983,7 @@ pub fn hover(ctx: &Ctx) -> Option<String> {
             if let Role::Path(p, i, Some(call)) = o.role
                 && k == Kind::Part
                 && i + 1 == p.len()
-                && let Some(row) = bom_row(ctx, defs, &id, call)
+                && let Some(row) = bom_fields(ctx, call)
             {
                 text.push_str(&row);
             }
@@ -978,18 +993,19 @@ pub fn hover(ctx: &Ctx) -> Option<String> {
     .flatten()
 }
 
-/// The bom.csv row of a part call `Part(value, ...)`.
-fn bom_row(ctx: &Ctx, defs: &Defs, id: &DefId, call: &Call) -> Option<String> {
-    let p = defs.part(id)?;
-    let value = match call.args.first() {
-        Some(Arg::Pos(Value::Text(t))) if !t.is_empty() => t.clone(),
-        Some(Arg::Pos(Value::Node(n))) => n.show(),
-        _ => p.field("value").unwrap_or("").to_string(),
-    };
-    let cells = crate::bom::row(ctx.bom.as_ref()?, &p.name, &value)?;
-    let shown: Vec<String> =
-        cells.iter().filter(|(h, c)| !c.is_empty() && h != "part" && h != "value").map(|(h, c)| format!("{h} `{c}`")).collect();
-    Some(format!("\n\n**bom.csv** `{} {value}`: {}", p.name, shown.join(" · ")))
+/// The fields a part call `Part(value, ...)` gets from the BOM file.
+fn bom_fields(ctx: &Ctx, call: &Call) -> Option<String> {
+    let (main, top) = ctx.main.as_ref()?;
+    let bom = ctx.opts.bom.as_ref()?;
+    let d = compile::design(main, top.as_deref(), ctx.opts).ok()?;
+    let here = |l: &parse::Loc| PathBuf::from(&l.file).canonicalize().ok().as_deref() == Some(ctx.path);
+    let c = d.comps.iter().find(|c| c.end.line == call.end.line && c.end.col == call.end.col && here(&c.end))?;
+    let name = bom.path.file_name()?.to_string_lossy();
+    if c.bom_fields.is_empty() {
+        return Some(format!("\n\n**{name}**: nothing"));
+    }
+    let shown: Vec<String> = c.bom_fields.iter().map(|k| format!("{k} `{}`", c.field(k).unwrap_or(""))).collect();
+    Some(format!("\n\n**{name}**: {}", shown.join(" · ")))
 }
 
 // ---------------------------------------------------------------- definition

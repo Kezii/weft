@@ -6,8 +6,8 @@
 # 2. Mutations: a copy of a project gets one source change that must be noticed,
 #    either as a netlist difference or as a compile error. Without these, a test
 #    that passes proves nothing.
-# 3. bom.csv and weft.lock: the committed files are up to date, merging keeps
-#    hand-written data, designators survive reordering.
+# 3. weft.lock is up to date and designators survive reordering; `weft bom`
+#    exports the table and enforces [bom] required.
 # 4. The lexer accepts and rejects exactly what rustc does (tests/lex/cases.txt).
 # 5. The language server and the tree-sitter grammar (editors/).
 # 6. With --libs: every converted stock KiCad library must load (weft lib sync first).
@@ -37,6 +37,12 @@ if (cd "$root/weft" && cargo clippy --release -q -- -D warnings) > "$tmp/log" 2>
   ok "clippy: no warnings"
 else
   bad "clippy: warnings" "$tmp/log"
+fi
+
+if (cd "$root/weft" && cargo test --release -q) > "$tmp/log" 2>&1; then
+  ok "cargo test: unit tests"
+else
+  bad "cargo test: unit tests" "$tmp/log"
 fi
 
 # ---- 1. project tests ----
@@ -79,7 +85,7 @@ mutate() {
 usb="$root/examples/usb_c"
 mutate "$usb" usb_c.weft usb_c.swap_rx_pairs  differ        's/j.rx1 ~ mux.rx1;/j.rx1 ~ mux.rx2;/; s/j.rx2 ~ mux.rx2;/j.rx2 ~ mux.rx1;/'
 mutate "$usb" usb_c.weft usb_c.wrong_value    differ        's/R(910k)/R(1M)/'
-mutate "$usb" bom.csv    usb_c.wrong_fp       differ        '/^R,910k/s/R_0402_1005Metric/R_0603_1608Metric/'
+mutate "$usb" bom.weft   usb_c.wrong_fp       differ        's/^}$/  R(910k) { footprint = "Resistor_SMD:R_0603_1608Metric"; }\n}/'
 mutate "$usb" usb_c.weft usb_c.extra_part     differ        's/^  nc j.SBU1, j.SBU2;/  j.SBU1 -- R(0R) -- j.SBU2;/'
 mutate "$usb" usb_c.weft usb_c.extra_pullup   differ        's/v1v8 -- R(4.7k) -- u.i2c;/v1v8 -- R(4.7k) -- u.i2c;\n  v1v8 -- R(4.7k) -- u.i2c.sda;/'
 mutate "$usb" usb_c.weft usb_c.gnd_strap      differ        's/ ~ u.PORT;/;/'
@@ -103,12 +109,17 @@ mutate "$usb" usb_c.weft usb_c.qualified        equal         's/^use kicad::Dev
 mutate "$usb" usb_c.weft usb_c.not_imported     compile_error 's/^use kicad::Device::{R, C, D_TVS};/use kicad::Device::{R, C};/'
 mutate "$usb" usb_c.weft usb_c.cap_flipped_strict differ    's/a -- C(100nF) -- b;/b -- C(100nF) -- a;/' \
        Weft.toml 's/^reference = .*/&\nstrict_pins = true/'
-# bom.csv: manufacturing data out of the source
-mutate "$usb" bom.csv    usb_c.bom_hole       differ        '/^R,910k/s/,Resistor_SMD.*$/,/'
-mutate "$usb" bom.csv    usb_c.bom_row_lost   differ        '/^R,200k/d'
-mutate "$usb" bom.csv    usb_c.bom_source_wins equal        '/^Smf5v0a/s/D_SOD-123F/D_SMA/'
-mutate "$usb" bom.csv    usb_c.bom_semicolons equal         's/,/;/g'
-mutate "$usb" bom.csv    usb_c.bom_dup_row    compile_error '/^R,910k/p'
+# bom.weft: manufacturing data out of the source
+mutate "$usb" bom.weft   usb_c.bom_entry_lost differ        '/^  R {/d'
+mutate "$usb" bom.weft   usb_c.bom_value_first equal        's/^}$/  R(910k) { footprint = "Resistor_SMD:R_0402_1005Metric"; }\n}/; s/^  R { footprint = "Resistor_SMD:R_0402_1005Metric"; }/  R { footprint = "Resistor_SMD:R_0603_1608Metric"; }\n  R(0R) { footprint = "Resistor_SMD:R_0402_1005Metric"; }\n  R(200k) { footprint = "Resistor_SMD:R_0402_1005Metric"; }\n  R(4.7k) { footprint = "Resistor_SMD:R_0402_1005Metric"; }/'
+mutate "$usb" bom.weft   usb_c.bom_source_wins equal        's/^use kicad::Device::{R, C};/&\nuse usb_c::Smf5v0a;/; s/^}$/  Smf5v0a { footprint = "Diode_SMD:D_SMA"; }\n}/'
+mutate "$usb" bom.weft   usb_c.bom_dup_entry  compile_error '/^  R {/p'
+mutate "$usb" bom.weft   usb_c.bom_value_spelling differ    's/^}$/  R(4k7) { footprint = "Resistor_SMD:R_0603_1608Metric"; }\n}/'
+mutate "$usb" bom.weft   usb_c.bom_value_field compile_error 's/^  R {/  R { value = "1k";/'
+mutate "$usb" bom.weft   usb_c.bom_unknown_part compile_error 's/^  R {/  Rx {/'
+mutate "$usb" bom.weft   usb_c.bom_not_a_part compile_error 's/^use kicad::Device::{R, C};/&\nuse usb_c::AcCouple;/; s/^}$/  AcCouple { MPN = "x"; }\n}/'
+mutate "$usb" bom.weft   usb_c.bom_def_inside compile_error '$a part X = R { }'
+mutate "$usb" usb_c.weft usb_c.bom_in_source  compile_error '$a bom { R { MPN = "x"; } }'
 mutate "$usb" usb_c.weft usb_c.bom_one_override differ      's/a -- C(100nF) -- b;/a -- C(100nF, footprint = "Capacitor_SMD:C_0603_1608Metric") -- b;/'
 mutate "$usb" usb_c.weft usb_c.bom_new_group  differ        's/R(910k)/R(1M)/'
 
@@ -119,15 +130,14 @@ mutate "$dcdc" dcdc.weft dcdc.inputs_only     compile_error 's/  VIN -- R(100k) 
 mutate "$dcdc" dcdc.weft dcdc.two_outputs     compile_error 's/  u.SW -- L(4.7uH) -- VOUT;/  u.SW -- L(4.7uH) -- VOUT;\n  u2 = TPS563200();\n  u2.SW ~ u.SW;/'
 mutate "$dcdc" dcdc.weft dcdc.nc_connected    compile_error 's/^use kicad::Regulator_Switching::TPS563200;/&\nuse kicad::Comparator::LM319;/; s/^  u.GND ~ GND;/&\n  cmp = LM319();\n  cmp.NC ~ GND;/'
 
-# ---- 3. bom.csv and weft.lock ----
-# The committed files are up to date; merging keeps hand-written cells and
-# columns, keeps rows of removed groups that hold something, and is stable.
+# ---- 3. weft.lock and the BOM ----
+# The committed lock is up to date.
 for manifest in $(find "$root/examples" -name Weft.toml | sort); do
   dir=$(dirname "$manifest"); name=${dir#"$root"/}
   rm -rf "$tmp/fresh"; cp -r "$(dirname "$dir")" "$tmp/fresh"
   copy="$tmp/fresh/$(basename "$dir")"
   (cd "$copy" && "$weft" check) > "$tmp/log" 2>&1
-  for f in bom.csv weft.lock; do
+  for f in weft.lock; do
     if [ -f "$dir/$f" ] && cmp -s "$dir/$f" "$copy/$f"; then
       ok "$name: $f up to date"
     else
@@ -135,19 +145,64 @@ for manifest in $(find "$root/examples" -name Weft.toml | sort); do
     fi
   done
 done
-work="$tmp/merge"; rm -rf "$work"; cp -r "$root/examples/usb_c" "$work"
-sed -i 's/^part,value,qty,refs,footprint$/part,value,qty,refs,footprint,note/; /^R,910k/s/$/,check divider/; $a R,1M,1,R99,Resistor_SMD:R_0402_1005Metric,old value' "$work/bom.csv"
-sed -i 's/R(4.7k)/R(4.75k)/' "$work/usb_c.weft"
-(cd "$work" && "$weft" check && cp bom.csv bom.1 && "$weft" check) > "$tmp/log" 2>&1
-if grep -q '^R,910k,1,R6,Resistor_SMD:R_0402_1005Metric,check divider$' "$work/bom.csv" &&
-   grep -q '^R,1M,0,,Resistor_SMD:R_0402_1005Metric,old value$' "$work/bom.csv" &&
-   grep -q '^R,4.75k,2,R4 R5,,$' "$work/bom.csv" &&
-   grep -q '^R,4.7k,0,,Resistor_SMD:R_0402_1005Metric,$' "$work/bom.csv" &&
-   cmp -s "$work/bom.1" "$work/bom.csv"; then
-  ok "bom.csv merge keeps hand-written data"
+# `weft bom`: the table, one row per part, value and fields; a component
+# without a required field is a warning for check and an error for the export.
+work="$tmp/bom"; rm -rf "$work"; cp -r "$root/examples/usb_c" "$work"
+sed -i 's/^}$/  C(100nF) { LCSC = "C1525"; }\n  R(1M) { LCSC = "C1"; }\n}/' "$work/bom.weft"
+if (cd "$work" && "$weft" bom -o out.csv) > "$tmp/log" 2>&1 &&
+   grep -q '^part,value,qty,refs,footprint,LCSC$' "$work/out.csv" &&
+   grep -q '^C,100nF,6,C1 C2 C3 C4 C5 C6,Capacitor_SMD:C_0402_1005Metric,C1525$' "$work/out.csv" &&
+   grep -q '^R,4.7k,2,R4 R5,Resistor_SMD:R_0402_1005Metric,$' "$work/out.csv" &&
+   grep -q 'bom.weft:[0-9]*:[0-9]*: warning: no component is a `R` with value `1M`' "$tmp/log"; then
+  ok "weft bom: the table"
 else
-  cat "$work/bom.csv" >> "$tmp/log"; bad "bom.csv merge" "$tmp/log"
+  cat "$work/out.csv" >> "$tmp/log"; bad "weft bom: the table" "$tmp/log"
 fi
+printf '\n[bom]\nrequired = ["footprint", "LCSC"]\n' >> "$work/Weft.toml"
+if (cd "$work" && "$weft" check) > "$tmp/log" 2>&1 && grep -q '`R(910k)` (R6): no `LCSC`' "$tmp/log" &&
+   ! (cd "$work" && "$weft" bom -o out2.csv) >> "$tmp/log" 2>&1 && [ ! -f "$work/out2.csv" ]; then
+  ok "weft bom: a missing required field warns in check, fails the export"
+else
+  bad "weft bom: required fields" "$tmp/log"
+fi
+
+# Which entry applies (dcdc: C0805 = C { footprint = 0805 }; bom.weft has
+# R, C (0402) and L(4.7uH) entries): an entry for C covers C0805, values
+# compare by magnitude, an entry is what it says plus what the entries covering
+# it say, it does not apply where that contradicts the source (and says why),
+# the one agreeing with more of the source wins, two equal ones are an error.
+bom_case() {
+  local name=$1 entries=$2 want=$3
+  local work="$tmp/bomcase/$name"; rm -rf "$work"; mkdir -p "$work"
+  cp -r "$root/examples/dcdc_sheet"/. "$work/"
+  local d="$work/dcdc"
+  python3 -c "import sys; p=sys.argv[1]; s=open(p).read(); open(p,'w').write(s.replace('\n}\n', '\n' + sys.argv[2] + '\n}\n') + 'use dcdc::C0805;\n')" "$d/bom.weft" "$entries"
+  (cd "$d" && "$weft" bom -o out.csv; cat out.csv) > "$tmp/log" 2>&1
+  if grep -qF -- "$want" "$tmp/log"; then ok "bom: $name"; else echo "want: $want" >> "$tmp/log"; bad "bom: $name" "$tmp/log"; fi
+}
+bom_case inherited_and_spelled \
+  '  C(10u) { footprint = "Capacitor_SMD:C_0805_2012Metric"; LCSC = "C15850"; }' \
+  'C0805,10uF,2,C201 C202,Capacitor_SMD:C_0805_2012Metric,C15850'
+bom_case contradiction_explained \
+  '  C(22uF) { footprint = "Capacitor_SMD:C_0402_1005Metric"; LCSC = "C59461"; }' \
+  '`C(22uF)` (line 11) does not apply to C205: it sets `footprint` = `Capacitor_SMD:C_0402_1005Metric`, the source `Capacitor_SMD:C_0805_2012Metric`'
+bom_case covering_entry_counts \
+  '  C(22uF) { LCSC = "C59461"; }' \
+  '`C(22uF)` (line 11) does not apply to C205: it sets `footprint` = `Capacitor_SMD:C_0402_1005Metric` (from `C` at line 9), the source `Capacitor_SMD:C_0805_2012Metric`'
+bom_case covered_value_entry \
+  '  C(100n) { LCSC = "C1525"; }' \
+  'C,100nF,2,C203 C204,Capacitor_SMD:C_0402_1005Metric,C1525'
+bom_case agreeing_wins \
+  '  C0805(10uF) { LCSC = "A"; }
+  C0805(10uF) { footprint = "Capacitor_SMD:C_0805_2012Metric"; LCSC = "B"; }' \
+  'C0805,10uF,2,C201 C202,Capacitor_SMD:C_0805_2012Metric,B'
+bom_case shadowed \
+  '  C0805(10uF) { LCSC = "A"; }
+  C0805(10uF) { footprint = "Capacitor_SMD:C_0805_2012Metric"; LCSC = "B"; }' \
+  'bom.weft:11:3: warning: never applies: C201 C202 take a more specific entry'
+bom_case ambiguous \
+  '  L(4u7) { LCSC = "C1"; }' \
+  'L201 match both `L(4.7uH)` here and `L(4u7)` at line 11'
 
 # weft.lock: designators follow what a component connects, not where it is
 # written. lock_case NAME PROJECT FILE PYTHON_EXPR EXPECTED_LOCK_DIFF

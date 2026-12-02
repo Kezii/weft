@@ -19,7 +19,7 @@ module.exports = grammar({
   rules: {
     source_file: ($) => repeat($._item),
 
-    _item: ($) => choice($.use_declaration, $.part_definition, $.interface_definition, $.module_definition),
+    _item: ($) => choice($.use_declaration, $.part_definition, $.interface_definition, $.module_definition, $.bom_definition),
 
     // ---- use
 
@@ -66,7 +66,7 @@ module.exports = grammar({
         ';',
       ),
     signal_mapping: ($) => seq(field('signal', $.identifier), '=', $._pin),
-    field_assignment: ($) => seq(field('name', $.identifier), '=', field('value', $._value), ';'),
+    field_assignment: ($) => seq(field('name', choice($.identifier, $.string)), '=', field('value', $._value), ';'),
     _pin: ($) => choice(alias($.identifier, $.pin_name), alias($.string, $.pin_name), alias($.number, $.pin_name)),
     direction: ($) => $.identifier,
 
@@ -108,6 +108,12 @@ module.exports = grammar({
 
     _value: ($) => choice($.string, $.number, $.negative_number, $.node, $.tuple),
     negative_number: ($) => seq('-', $.number),
+
+    // ---- bom (the project's BOM file)
+
+    bom_definition: ($) => seq('bom', '{', repeat($.bom_entry), '}'),
+    bom_entry: ($) =>
+      seq(field('part', $.path), optional(seq('(', field('value', $._value), ')')), '{', repeat($.field_assignment), '}'),
 
     // ---- tokens (Rust's rules, simplified)
 

@@ -4,14 +4,14 @@
 //! check` would on disk (unsaved text included). A file reached from its
 //! project's main source is checked through the whole project, so errors that
 //! depend on how it is used show up too; any other file is checked on its own.
-//! Nothing is written (no bom.csv, no weft.lock).
+//! Warnings (BOM) are shown too. Nothing is written (no weft.lock).
 //!
 //! Completion, hover, go to definition, signature help: see `ide.rs` and
 //! `nav.rs`. References, highlights and rename work on the project's own
 //! files (not on the standard library nor on converted KiCad libraries, which
-//! are generated); a rename also updates weft.lock and bom.csv, so that the
-//! designators and the BOM rows stay. Inlay hints show the designators the
-//! next build assigns, after each part call.
+//! are generated); a rename also updates weft.lock, so that the designators
+//! stay. Inlay hints show the designators the next build assigns, after each
+//! part call and after each entry of the BOM file.
 
 use crate::compile::{self, Options};
 use crate::ide;
@@ -174,12 +174,12 @@ impl Server {
         };
         opts.libs = p.libs().unwrap_or_default();
         opts.ref_base = p.m.package.ref_base;
-        let bom = p.path(&p.m.bom.file);
-        opts.bom = Some(crate::bom::Config { path: bom.clone(), columns: p.m.bom.columns.clone(), write: false });
+        let bom = p.bom();
+        opts.bom = Some(bom.clone());
         opts.lock = Some(crate::lock::Config { path: p.path("weft.lock"), write: false });
         let main = p.path(&p.m.package.source);
         let main = main.canonicalize().unwrap_or(main);
-        (opts, Some(bom), Some((main, p.m.package.top.clone())))
+        (opts, Some(bom.path), Some((main, p.m.package.top.clone())))
     }
 
     /// Context for ide.rs at a position: (ctx parts) or None if the file is unknown.
@@ -188,17 +188,9 @@ impl Server {
         let text = self.text(&path);
         let line = pos.line as usize;
         let col = char_col(text.lines().nth(line).unwrap_or(""), pos.character);
-        let (opts, bom, main) = self.project(&path);
-        let ctx = ide::Ctx {
-            path: &path,
-            text: &text,
-            line,
-            col,
-            opts: &opts,
-            last_good: self.last_good.get(&path).map(String::as_str),
-            bom,
-            main,
-        };
+        let (opts, _, main) = self.project(&path);
+        let ctx =
+            ide::Ctx { path: &path, text: &text, line, col, opts: &opts, last_good: self.last_good.get(&path).map(String::as_str), main };
         Some(f(&ctx))
     }
 
@@ -528,26 +520,31 @@ impl Server {
         for f in &seen {
             by_file.entry(f.clone()).or_default();
         }
-        if let Err(e) = r {
-            for e in std::iter::once(&e).chain(e.also.iter()) {
-                let (file, range) = match &e.loc {
-                    Some(l) => {
-                        let f = PathBuf::from(&l.file);
-                        let f = f.canonicalize().unwrap_or(f);
-                        let text = self.text(&f);
-                        (f, range_at(&text, l.line, l.col))
-                    }
-                    // no location: show it at the top of the file being edited
-                    None => (path.to_path_buf(), Range::default()),
-                };
-                by_file.entry(file).or_default().push(Diagnostic {
-                    range,
-                    severity: Some(DiagnosticSeverity::ERROR),
-                    source: Some("weft".into()),
-                    message: e.msg.clone(),
-                    ..Default::default()
-                });
+        let (list, severity) = match r {
+            Ok(warnings) => (warnings, DiagnosticSeverity::WARNING),
+            Err(mut e) => {
+                let also = std::mem::take(&mut e.also);
+                (std::iter::once(e).chain(also).collect(), DiagnosticSeverity::ERROR)
             }
+        };
+        for e in &list {
+            let (file, range) = match &e.loc {
+                Some(l) => {
+                    let f = PathBuf::from(&l.file);
+                    let f = f.canonicalize().unwrap_or(f);
+                    let text = self.text(&f);
+                    (f, range_at(&text, l.line, l.col))
+                }
+                // no location: show it at the top of the file being edited
+                None => (path.to_path_buf(), Range::default()),
+            };
+            by_file.entry(file).or_default().push(Diagnostic {
+                range,
+                severity: Some(severity),
+                source: Some("weft".into()),
+                message: e.msg.clone(),
+                ..Default::default()
+            });
         }
         for (file, diags) in by_file {
             // the edited file always gets a (possibly empty) list; others only

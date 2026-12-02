@@ -5,9 +5,37 @@ the user before it is implemented (see "The language design is always open"
 in ARCHITECTURE.md). Newest first. Resolved questions stay here, marked
 **[resolved]**, with the decision taken.
 
+## From using bom.csv (manufacturing data)
+
+**Q16. Which BOM entry applies to a component. [resolved]** The first
+`bom.weft` matched on (part, value) as written: `C(10uF)` did not cover a
+`C0805(10uF)` nor `10u`, and an entry whose LCSC code was a 0402 landed on a
+component the source made 0805 (the source kept its footprint, the code came
+anyway: a consistent-looking, wrong BOM). A part derived only to change a
+field was needed to get its own BOM group. **Decision:** the source states
+constraints, an entry describes a buyable part (its fields plus those of the
+entries covering it); an entry applies when its part is in the component's
+composition chain, its value is the same magnitude and nothing it describes
+contradicts the source; most specific first, ties are errors; messages say
+why an entry did not apply (spec §5). Derived parts are again just names for
+design decisions. Next step on the same mechanism: ranges and inequalities
+(`C(22uF, voltage >= 16V)`).
+
+**Q15. A BOM table the editor cannot see. [resolved]** `bom.csv` (Q13) had no
+language server: no go to definition from a row to its part, rename only by
+rewriting the file, holes reported on the command line, not where the data
+is written. And it mixed what the user writes (footprints, codes) with what
+the compiler derives (quantities, designators, empty rows to fill), so the
+compiler rewrote a file the user edits. **Decision:** the input becomes
+`bom.weft`, a weft file written only by hand (`use` + `bom { Part(value) {
+field = ...; } }`, an entry without a value covers every value); the table
+becomes an output, `weft bom`. `[bom] required` in Weft.toml lists the fields
+every component needs: a warning while designing, an error for the export
+(spec §5). Tables pasted from spreadsheets are given up for editor support.
+
 ## From examples/dcdc_sheet (manufacturing data)
 
-**Q13. Manufacturing data in the source. [resolved]** The DC-DC source started
+**Q13. Manufacturing data in the source. [resolved, revised by Q15]** The DC-DC source started
 with four parts that only set a footprint (`R0402`, `C0402`, `C0805`, `L4x4`),
 and LCSC codes would have added more. **Decision:** the source is the circuit
 plus its design decisions; the rest goes in `bom.csv`, one row per

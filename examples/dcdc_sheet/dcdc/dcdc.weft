@@ -7,7 +7,7 @@
 use kicad::Device::{R, C, L};
 use kicad::Regulator_Switching::TPS563200;
 
-// Generic passives (R, C, L) get their footprints from bom.csv. The bulk
+// Generic passives (R, C, L) get their footprints from bom.weft. The bulk
 // capacitors are 0805 for a reason (a 10-22uF 0402 loses most of its
 // capacitance at 12 V DC bias): that is a design decision, so it stays here.
 part C0805 = C { footprint = "Capacitor_SMD:C_0805_2012Metric"; }

@@ -158,7 +158,7 @@ has('hover on a part', h, ['TPD4E05U06DQA', 'ch1', 'DiffPair'])
 h = hover('u.VDD5 ~ vbus;', 'VDD5')
 has('hover on a pin', h, ['pin', 'Hd3ss3220'])
 h = hover('-- R(910k) --', 'R(910k)')
-has('hover on a part call shows its bom.csv row', h, ['bom.csv', 'Resistor_SMD:R_0402_1005Metric'])
+has('hover on a part call shows what bom.weft gives it', h, ['bom.weft', 'Resistor_SMD:R_0402_1005Metric'])
 h = hover('mux.host_tx ~ host_tx;', 'host_tx', 4)
 has('hover on a part interface', h, ['TXp', 'TXn'])
 
@@ -293,9 +293,6 @@ check('rename a port: weft.lock follows', len(lock) == 1 and 'C1 Hd3ss3220Config
 m = rename('mux = Hd3ss3220();', 'mux', 'hub')
 lock = edits(m, 'weft.lock')
 check('rename a component: designators kept', lock and 'U1 hub\n' in lock[0]['newText'] and 'R6 R(VBUS,hub.VBUS_DET)' in lock[0]['newText'], m)
-m = rename('u = Tpd4e05();', 'Tpd4e05', 'Tvs4')
-bom = edits(m, 'bom.csv')
-check('rename a part: bom.csv follows', bom and 'Tvs4,TPD4E05U06,3,U2 U3 U4' in bom[0]['newText'], m)
 m = rename('u.VCC33 ~ v3v3;', 'v3v3', 'v1v8')
 check('a rename onto an existing name is refused', 'error' in m, m)
 m = rename('u.VCC33 ~ v3v3;', 'v3v3', 'a b')
@@ -338,6 +335,42 @@ check('designators as inlay hints', shown.get('u = Tpd4e05()') == 'U2 U3 U4' and
 types = {lines[h['position']['line']][:h['position']['character']].strip(): h['label'] for h in hints if h.get('kind') == 1}
 check('pin directions and interface types as type hints', types.get('u.GND') == ': PowerIn'
       and types.get('v1v8 -- R(4.7k) -- u.i2c') == ': I2c' and types.get('v3v3 -- R(200k) -- u["INT_N/OUT3"]', '').startswith(': '), types)
+
+# ---- the BOM file: an unsaved bom.weft that names a project part
+bomf = root / 'examples/usb_c/bom.weft'
+btext = bomf.read_text().replace('use kicad::Device::{R, C};', 'use kicad::Device::{R, C};\nuse usb_c::Tpd4e05;').replace(
+    '\n}\n', '\n  Tpd4e05 { MPN = "TPD4E05U06DQAR"; }\n  R(1M) { MPN = "x"; }\n}\n')
+blines = btext.split('\n')
+send('textDocument/didOpen', {'textDocument': {'uri': bomf.as_uri(), 'languageId': 'weft', 'version': 1, 'text': btext}})
+unused = next(k for k, l in enumerate(blines) if 'R(1M)' in l) + 1
+expect('bom.weft: an entry no component matches is a warning', diagnostics(bomf), [unused])
+tl = next(k for k, l in enumerate(blines) if 'Tpd4e05 {' in l)
+send('textDocument/definition', {'textDocument': {'uri': bomf.as_uri()}, 'position': {'line': tl, 'character': 4}}, request=True)
+d = response()
+check('bom.weft: go to definition of a part', d and d['uri'].endswith('/usb_c.weft')
+      and text.split('\n')[d['range']['start']['line']].startswith('part Tpd4e05'), d)
+send('textDocument/inlayHint', {'textDocument': {'uri': bomf.as_uri()},
+                                'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 999, 'character': 0}}}, request=True)
+bh = {blines[h['position']['line']][:h['position']['character']].strip(): h['label'] for h in response()}
+check('bom.weft: what each entry matches, as inlay hints', bh.get('Tpd4e05') == '3× U2 U3 U4' and bh.get('C') == '6× C1 C2 C3 +3', bh)
+
+
+def bom_complete(typed):
+    ls = list(blines)
+    i = next(k for k, l in enumerate(ls) if l.startswith('bom {')) + 1
+    ls.insert(i, typed)
+    send('textDocument/didChange', {'textDocument': {'uri': bomf.as_uri(), 'version': 2}, 'contentChanges': [{'text': '\n'.join(ls)}]})
+    send('textDocument/completion', {'textDocument': {'uri': bomf.as_uri()}, 'position': {'line': i, 'character': len(typed)}}, request=True)
+    r = response()
+    return {x['label'] for x in (r['items'] if isinstance(r, dict) else (r or []))}
+
+
+has('bom.weft: parts in a bom block', bom_complete('  T'), ['Tpd4e05', 'R', 'C'])
+has('bom.weft: fields in an entry', bom_complete('  R(10k) { '), ['footprint'])
+send('textDocument/didChange', {'textDocument': {'uri': bomf.as_uri(), 'version': 3}, 'contentChanges': [{'text': btext}]})
+m = rename('u = Tpd4e05();', 'Tpd4e05', 'Tvs4')
+check('rename a part: bom.weft follows', len(edits(m, 'bom.weft')) == 2 and len(edits(m, 'usb_c.weft')) == 2, m)
+send('textDocument/didClose', {'textDocument': {'uri': bomf.as_uri()}})
 
 send('shutdown', None, request=True)
 recv()
