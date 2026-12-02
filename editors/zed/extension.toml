@@ -8,7 +8,7 @@ authors = ["weft contributors"]
 # Set by update-grammar.sh: this repository, at the last commit of the grammar.
 [grammars.weft]
 repository = "file:///run/media/kezi/7b8a2d1b-296a-474d-91b0-6d7907ecf517/scratchpad/edsl"
-rev = "e9a73b6115da5c9d08b90c958f49343ae5a5961c"
+rev = "33ca1760e0cef8fa103472d568e25d0652d1c3aa"
 path = "editors/tree-sitter-weft"
 
 [language_servers.weft]
