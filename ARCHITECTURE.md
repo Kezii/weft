@@ -54,7 +54,7 @@ Two ways to use it:
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |
 | `design/` | full language design (draft: v0 implements a subset), TODO, open questions, notes |
-| `tools/` | dev utilities: `rustlex.sh` (rustc token check), `dump_pins.py` |
+| `tools/` | dev utilities: `rustlex.sh` (rustc token check), `tree-sitter.sh` (pinned CLI), `dump_pins.py` |
 
 ## Boundaries
 
@@ -205,8 +205,10 @@ bookkeeping of the USB-C bench; `bom.csv` from footprint-only parts
   `bom.csv` and `weft.lock`, which are project state (`tests/run.sh` checks
   they are up to date).
 - **Grammar changes** touch three places: `parse.rs` (the reference), the
-  tree-sitter grammar in `editors/tree-sitter-weft/` (regenerate, then
-  `editors/zed/update-grammar.sh`), and the spec.
+  tree-sitter grammar in `editors/tree-sitter-weft/` (regenerate with
+  `tools/tree-sitter.sh generate`, commit, `editors/zed/update-grammar.sh`;
+  see `editors/README.md`; `tests/run.sh` catches each missed step), and the
+  spec.
 - **Syntax**: every `.weft` file must stay tokenizable by `rustc`
   (`tools/rustlex.sh FILE`). The lexer uses rustc's own crate plus the
   literal checks rustc makes (`tests/lex/cases.txt` keeps them in agreement),

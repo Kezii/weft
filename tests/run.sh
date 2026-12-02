@@ -184,14 +184,32 @@ if python3 "$root/tests/lsp.py" "$weft" "$root" > "$tmp/log" 2>&1; then
 else
   bad "language server" "$tmp/log"
 fi
-# The tree-sitter grammar parses every source in the repository (only when
-# the tree-sitter CLI is installed; it is a development tool).
-if command -v tree-sitter > /dev/null; then
-  ls "$root"/examples/*/*.weft "$root"/examples/*/*/*.weft "$root"/weft/std/*.weft > "$tmp/ts-files"
-  if (cd "$root/editors/tree-sitter-weft" && tree-sitter parse --quiet --paths "$tmp/ts-files") > "$tmp/log" 2>&1; then
-    ok "tree-sitter grammar parses every source"
+# The tree-sitter grammar (editors/tree-sitter-weft) is a second description
+# of the syntax: it must stay in step with the compiler. tools/tree-sitter.sh
+# installs the CLI on first use.
+ts="$root/tools/tree-sitter.sh"
+gram="$root/editors/tree-sitter-weft"
+rm -rf "$tmp/gram"; mkdir -p "$tmp/gram"; cp -r "$gram/grammar.js" "$tmp/gram/"
+if (cd "$tmp/gram" && "$ts" generate) > "$tmp/log" 2>&1 && cmp -s "$tmp/gram/src/parser.c" "$gram/src/parser.c"; then
+  ok "tree-sitter: generated parser matches grammar.js"
+else
+  echo "run: cd editors/tree-sitter-weft && ../../tools/tree-sitter.sh generate" >> "$tmp/log"
+  bad "tree-sitter: src/ is stale" "$tmp/log"
+fi
+ls "$root"/examples/*/*.weft "$root"/examples/*/*/*.weft "$root"/weft/std/*.weft "$root"/tests/lex/*.weft > "$tmp/ts-files"
+grep -v broken.weft "$tmp/ts-files" > "$tmp/ts-good"
+if (cd "$gram" && "$ts" parse --quiet --paths "$tmp/ts-good") > "$tmp/log" 2>&1; then
+  ok "tree-sitter: grammar parses every source"
+else
+  bad "tree-sitter: grammar fails on a source the compiler accepts" "$tmp/log"
+fi
+# Zed fetches the grammar from git at the commit named in extension.toml.
+if git -C "$root" diff --quiet HEAD -- editors/tree-sitter-weft 2>/dev/null; then
+  last=$(git -C "$root" log -1 --format=%H -- editors/tree-sitter-weft)
+  if grep -q "^rev = \"$last\"" "$root/editors/zed/extension.toml"; then
+    ok "zed: extension points at the latest grammar"
   else
-    bad "tree-sitter grammar" "$tmp/log"
+    bad "zed: extension.toml names an old grammar commit (run editors/zed/update-grammar.sh, commit)"
   fi
 fi
 

@@ -8,3 +8,8 @@ __pycache__/
 *-backups/
 fp-info-cache
 *.kicad_prl
+
+# Zed builds the extension in place
+editors/zed/grammars/
+editors/zed/extension.wasm
+editors/zed/target/

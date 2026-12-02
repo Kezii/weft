@@ -34,17 +34,20 @@ The files under `zed/languages/weft/*.scm` are links to
 
 ## Changing the grammar
 
-The tree-sitter CLI is a development tool, not a dependency of weft
-(`cargo install tree-sitter-cli`):
+The syntax is described twice: by the compiler (`weft/src/parse.rs`, the
+reference) and by this grammar (for editors). A syntax change goes in both:
 
 ```sh
 cd editors/tree-sitter-weft
-tree-sitter generate --abi 14      # regenerates src/ (committed: Zed compiles src/parser.c)
-tree-sitter parse ../../examples/usb_c/usb_c.weft
+$EDITOR grammar.js
+../../tools/tree-sitter.sh generate     # regenerates src/ (committed: Zed compiles src/parser.c)
+git commit ...                          # grammar.js and src/
+../zed/update-grammar.sh                # Zed fetches the grammar from git, at a commit
+git commit editors/zed/extension.toml
 ```
 
-Then commit, run `editors/zed/update-grammar.sh` (Zed fetches grammars from
-git at a fixed commit), commit `extension.toml`, and reinstall the dev
-extension. `tests/run.sh` parses every source with the grammar when the CLI
-is installed. The grammar is lenient on purpose: the compiler stays the
-reference for what is valid.
+`tools/tree-sitter.sh` is the tree-sitter CLI at a pinned version, installed
+under `$WEFT_HOME/tools` on first use. `tests/run.sh` fails when `src/` is
+stale, when the grammar cannot parse a source the compiler accepts, or when
+`extension.toml` names an older grammar commit. The grammar is lenient on
+purpose: the compiler stays the reference for what is valid.
