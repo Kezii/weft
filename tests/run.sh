@@ -540,6 +540,19 @@ else
   echo "want: $want"; echo "got:  $got"; bad "chains: ~ and --" "$tmp/log"
 fi
 
+# ---- 3d. automatic net names ----
+# usb_c: nets without a declared name are named after the outermost pin
+# reference (`j.tx1` -> j.tx1_p, j.tx1_n), also through a component port
+# (`u` in Hd3ss3220Config is `mux`); never after a submodule's port.
+(cd "$root/examples/usb_c" && "$weft" build -o "$tmp/names.kicad_sch") > "$tmp/log" 2>&1
+grep -o '(label "[^"]*"' "$tmp/names.kicad_sch" | sort -u > "$tmp/names"
+if grep -q '"j.tx1_p"' "$tmp/names" && grep -q '"j.CC1"' "$tmp/names" && grep -q '"mux.DIR"' "$tmp/names" \
+   && ! grep -q '#\|"_N' "$tmp/names"; then
+  ok "net names: from the outermost pin reference"
+else
+  cat "$tmp/names" >> "$tmp/log"; bad "net names: from the outermost pin reference" "$tmp/log"
+fi
+
 # ---- 4. lexer: weft and rustc agree ----
 # Every value in tests/lex/cases.txt is accepted or rejected by both (rustc
 # sees the file as the input of a macro, like a future `weft!`).

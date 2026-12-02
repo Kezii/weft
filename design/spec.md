@@ -456,6 +456,14 @@ instead of one per pin.
 The ports of the top module become hierarchical labels in the generated
 schematic, i.e. sheet pins when it is used as a sheet in KiCad.
 
+**Net names.** A net takes the name seen from the outermost scope that
+touches it: a `net` or port name, prefixed by the module instance path
+(`usb.vbus`); failing that, a pin of a named component as written there,
+`j.CC1`, or `j.tx1_p` for a signal of a part interface (through a component
+port, the component's own name: `mux.DIR`, not `u.DIR`). The name of a
+submodule's port is used only when nothing outside names the net. Nets between
+two parts in a chain, which nothing names, are `_N1`, `_N2`, ...
+
 ## 9. Checks
 
 All local, no search:

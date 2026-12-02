@@ -767,7 +767,7 @@
 		)
 		(uuid "b45959a8-9e72-58c5-af8e-78f36c31fd43")
 	)
-	(label "_N3"
+	(label "u.SW"
 		(at 58.42 38.1 0)
 		(fields_autoplaced yes)
 		(effects
@@ -790,7 +790,7 @@
 		)
 		(uuid "c25ee6b1-f0a7-5146-8d26-56da9dee1385")
 	)
-	(label "Feedback#1.fb"
+	(label "u.VFB"
 		(at 58.42 43.18 0)
 		(fields_autoplaced yes)
 		(effects
@@ -801,7 +801,7 @@
 		)
 		(uuid "25aca8ac-7bf7-53f1-af8c-f555a2461a94")
 	)
-	(label "_N1"
+	(label "u.EN"
 		(at 38.1 43.18 180)
 		(fields_autoplaced yes)
 		(effects
@@ -812,7 +812,7 @@
 		)
 		(uuid "bc8f6978-2dd6-53af-84aa-0a6146110dd2")
 	)
-	(label "_N2"
+	(label "u.VBST"
 		(at 58.42 40.64 0)
 		(fields_autoplaced yes)
 		(effects
@@ -1107,7 +1107,7 @@
 		)
 		(uuid "eca599f9-bd19-5f15-be55-2ac7e6b9ec25")
 	)
-	(label "_N1"
+	(label "u.EN"
 		(at 160.02 44.45 270)
 		(fields_autoplaced yes)
 		(effects
@@ -1168,7 +1168,7 @@
 			(uuid "841a4d03-76ca-5183-b85b-671d52c6e122")
 		)
 	)
-	(label "_N2"
+	(label "u.VBST"
 		(at 185.42 36.83 90)
 		(fields_autoplaced yes)
 		(effects
@@ -1179,7 +1179,7 @@
 		)
 		(uuid "c9ce8bb4-de2e-58ac-a1c1-df4b5f2dc63c")
 	)
-	(label "_N3"
+	(label "u.SW"
 		(at 185.42 44.45 270)
 		(fields_autoplaced yes)
 		(effects
@@ -1240,7 +1240,7 @@
 			(uuid "c70e8171-b2d2-5284-88c0-71c9470b4192")
 		)
 	)
-	(label "_N3"
+	(label "u.SW"
 		(at 210.82 36.83 90)
 		(fields_autoplaced yes)
 		(effects
@@ -1473,7 +1473,7 @@
 		)
 		(uuid "cf2ff18e-2ffd-58ff-a68a-8d87d3310947")
 	)
-	(label "Feedback#1.fb"
+	(label "u.VFB"
 		(at 287.02 44.45 270)
 		(fields_autoplaced yes)
 		(effects
@@ -1534,7 +1534,7 @@
 			(uuid "5f3fa193-e86c-5a9b-82b1-780e48c238d4")
 		)
 	)
-	(label "Feedback#1.fb"
+	(label "u.VFB"
 		(at 312.42 36.83 90)
 		(fields_autoplaced yes)
 		(effects

@@ -30,11 +30,6 @@ existence because it is first used as an argument of `Hd3ss3220Config(...)`.
 That is legal (implicit net) but reads like a typo. Option: implicit nets only
 inside chains, `net` required elsewhere.
 
-**Q7. Automatic net names.** A net created inside a submodule gets the port
-name of the innermost module (`Esd2Pairs#2.x_p`), while KiCad users expect
-`J1_TX1_P`-style names. Options: prefer the pin name of the "biggest" component
-on the net, or of a connector; let a part declare which of its pins name nets.
-
 ## From earlier design rounds (spec 0.1–0.3)
 
 **Q11. Three-terminal parts in chains** (`q: Npn(BC847)[c, e]`): the ugliest

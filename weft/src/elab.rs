@@ -422,10 +422,20 @@ fn resolve_part(id: &DefId, raw: &HashMap<DefId, &PartDef>, defs: &mut Defs, sta
 // ---------------------------------------------------------------- nets
 
 #[derive(Clone)]
+/// A candidate name for a net; the smallest `(depth, weak, order)` wins:
+/// the outermost scope, then a real name (net, port) over a pin reference
+/// (`j.tx1`), then the first one met.
 struct NameCand {
     depth: usize,
+    weak: bool,
     order: usize,
     name: String,
+}
+
+impl NameCand {
+    fn key(&self) -> (usize, bool, usize) {
+        (self.depth, self.weak, self.order)
+    }
 }
 
 struct Nets {
@@ -459,7 +469,7 @@ impl Nets {
         }
         self.parent[rb] = ra;
         let best = match (self.cand[ra].take(), self.cand[rb].take()) {
-            (Some(x), Some(y)) => Some(if (y.depth, y.order) < (x.depth, x.order) { y } else { x }),
+            (Some(x), Some(y)) => Some(if y.key() < x.key() { y } else { x }),
             (x, y) => x.or(y),
         };
         self.cand[ra] = best;
@@ -470,10 +480,18 @@ impl Nets {
     }
 
     fn name(&mut self, a: usize, depth: usize, order: usize, name: String) {
+        self.cand(a, NameCand { depth, weak: false, order, name });
+    }
+
+    /// A name taken from a pin reference: used when nothing better names the net.
+    fn name_weak(&mut self, a: usize, depth: usize, order: usize, name: String) {
+        self.cand(a, NameCand { depth, weak: true, order, name });
+    }
+
+    fn cand(&mut self, a: usize, c: NameCand) {
         let r = self.find(a);
-        let c = NameCand { depth, order, name };
         match &self.cand[r] {
-            Some(old) if (old.depth, old.order) <= (c.depth, c.order) => {}
+            Some(old) if old.key() <= c.key() => {}
             _ => self.cand[r] = Some(c),
         }
     }
@@ -491,6 +509,9 @@ struct Comp {
     scope: usize,
     /// Its name in that scope, if it has one.
     name: Option<String>,
+    /// Depth of that scope and its name with the net prefix (`usb.j`): pin
+    /// references name nets after it, also through a component port.
+    home: (usize, String),
     part: Part,
     ref_: Option<String>,
     pin_net: BTreeMap<String, usize>,
@@ -810,6 +831,7 @@ impl<'a> Elab<'a> {
         self.comps.push(Comp {
             scope: scope.id,
             name: name.map(str::to_string),
+            home: (scope.depth, format!("{}{}", scope.prefix, name.unwrap_or(""))),
             part,
             ref_,
             pin_net: BTreeMap::new(),
@@ -1022,6 +1044,12 @@ impl<'a> Elab<'a> {
                     for p in &pi.pins {
                         nets.push(self.pin_conn(ci, p).expect("interface pins are checked at definition"));
                     }
+                    let sigs = self.defs.ifaces[&pi.iface].signals.clone();
+                    let (depth, home) = self.comps[ci].home.clone();
+                    for (s, n) in sigs.iter().zip(&nets) {
+                        let o = self.tick();
+                        self.nets.name_weak(*n, depth, o, format!("{home}.{first}_{s}"));
+                    }
                     return match &subs[1..] {
                         [] => Ok(Conn::Bundle(Some(pi.iface), nets)),
                         [s] => Ok(Conn::Net(self.signal(&pi.iface, &nets, s, node)?)),
@@ -1032,7 +1060,12 @@ impl<'a> Elab<'a> {
                     return Err(too_deep());
                 }
                 match self.pin_conn(ci, first) {
-                    Some(n) => Ok(Conn::Net(n)),
+                    Some(n) => {
+                        let (depth, home) = self.comps[ci].home.clone();
+                        let o = self.tick();
+                        self.nets.name_weak(n, depth, o, format!("{home}.{first}"));
+                        Ok(Conn::Net(n))
+                    }
                     None => {
                         let p = &self.comps[ci].part;
                         let ifs: Vec<&str> = p.ifaces.iter().map(|i| i.name.as_str()).collect();
