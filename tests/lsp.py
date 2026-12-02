@@ -201,6 +201,139 @@ lands('a library in `use`', goto('use kicad::Device::{', 'Device'), 'Device.weft
 lands('an item in `use`', goto('use kicad::Device::{', 'D_TVS'), 'Device.weft', 'D_TVS = kicad')
 lands('a module', goto('Esd2Pairs(j.tx1, j.rx1, GND);', 'Esd2Pairs'), 'usb_c.weft', 'Esd2Pairs(x')
 
+# ---- references, highlights, rename, signature help, symbols, designators
+
+
+def at(anchor, needle, offset=0, src=None):
+    """Opens `src` (default: usb_c.weft as on disk) and returns the position
+    of `needle` on the line containing `anchor`."""
+    src = src or text
+    lines = src.split('\n')
+    i = next(k for k, l in enumerate(lines) if anchor in l)
+    send('textDocument/didChange', {'textDocument': {'uri': usb.as_uri(), 'version': 30}, 'contentChanges': [{'text': src}]})
+    return {'line': i, 'character': lines[i].index(needle) + offset}
+
+
+def ask(method, pos, **extra):
+    send(method, {'textDocument': {'uri': usb.as_uri()}, 'position': pos, **extra}, request=True)
+    m = None
+    while True:
+        m = recv()
+        if 'id' in m and m.get('id') == seq:
+            return m
+
+
+def check(name, ok, got):
+    if not ok:
+        print(f'FAIL  lsp: {name}: got {got}')
+        sys.exit(1)
+    print(f'ok    lsp: {name}')
+
+
+def refs(anchor, needle, offset=0, src=None, decl=True):
+    src = src or text
+    r = ask('textDocument/references', at(anchor, needle, offset, src), context={'includeDeclaration': decl})['result'] or []
+    lines = src.split('\n')
+    out = []
+    for x in r:
+        path = pathlib.Path(x['uri'][len('file://'):])
+        if path == usb:
+            out.append(lines[x['range']['start']['line']].strip())
+        else:
+            out.append(path.name)
+    return out
+
+
+r = refs('u.VCC33 ~ v3v3;', 'v3v3')
+check('references of a port: header and body', len(r) == 5 and r[0].startswith('module Hd3ss3220Config'), r)
+r = refs('u.VCC33 ~ v3v3;', 'v3v3', decl=False)
+check('references without the declaration', len(r) == 4 and not any(x.startswith('module') for x in r), r)
+r = refs('u = Tpd4e05();', 'Tpd4e05')
+check('references of a part', sorted(r) == ['part Tpd4e05 = TPD4E05U06DQA {', 'u = Tpd4e05();'], r)
+r = refs('u.ch1 ~ x;', 'ch1')
+check('references of a part interface', sorted(r) == ['iface ch1 : DiffPair = ("D1+", "D1-");', 'u.ch1 ~ x;'], r)
+named = text.replace('Esd2Pairs(j.tx1, j.rx1, GND);', 'Esd2Pairs(x = j.tx1, y = j.rx1, gnd = GND);')
+r = refs('Esd2Pairs(x = j.tx1', 'x =', 0, named)
+check('references of a port include named arguments', len(r) == 3, r)
+r = refs('v3v3 -- R(200k) -- u.DIR;', 'DIR')
+check('references of a pin: uses and the library declaration', sorted(r) == ['easyeda2kicad.weft', 'v3v3 -- R(200k) -- u.DIR;'], r)
+r = refs('mux = Hd3ss3220();', 'mux')
+check('references of a component', len(r) == 11, r)
+
+hl = ask('textDocument/documentHighlight', at('u.VCC33 ~ v3v3;', 'v3v3'))['result']
+check('document highlight', len(hl) == 5, hl)
+
+m = ask('textDocument/prepareRename', at('use kicad::Device::{', 'D_TVS'))
+check('a library symbol cannot be renamed', 'error' in m and 'generated' in m['error']['message'], m)
+m = ask('textDocument/prepareRename', at('u = Tpd4e05();', 'Tpd4e05', 2))
+check('prepare rename gives the word', m['result']['start']['character'] == text.split('\n')[at('u = Tpd4e05();', 'T')['line']].index('Tpd4e05'), m)
+
+
+def rename(anchor, needle, new, src=None):
+    return ask('textDocument/rename', at(anchor, needle, 0, src), newName=new)
+
+
+def edits(m, name):
+    for uri, es in (m['result'] or {}).get('changes', {}).items():
+        if uri.endswith('/' + name):
+            return es
+    return []
+
+
+m = rename('u.VCC33 ~ v3v3;', 'v3v3', 'v33')
+lock = edits(m, 'weft.lock')
+check('rename a port: every use', len(edits(m, 'usb_c.weft')) == 5, m)
+check('rename a port: weft.lock follows', len(lock) == 1 and 'C1 Hd3ss3220Config/C(gnd,v33)' in lock[0]['newText']
+      and 'R2 Hd3ss3220Config/R(u.DIR,v33)' in lock[0]['newText'], lock)
+m = rename('mux = Hd3ss3220();', 'mux', 'hub')
+lock = edits(m, 'weft.lock')
+check('rename a component: designators kept', lock and 'U1 hub\n' in lock[0]['newText'] and 'R6 R(VBUS,hub.VBUS_DET)' in lock[0]['newText'], m)
+m = rename('u = Tpd4e05();', 'Tpd4e05', 'Tvs4')
+bom = edits(m, 'bom.csv')
+check('rename a part: bom.csv follows', bom and 'Tvs4,TPD4E05U06,3,U2 U3 U4' in bom[0]['newText'], m)
+m = rename('u.VCC33 ~ v3v3;', 'v3v3', 'v1v8')
+check('a rename onto an existing name is refused', 'error' in m, m)
+m = rename('u.VCC33 ~ v3v3;', 'v3v3', 'a b')
+check('a rename to an invalid name is refused', 'error' in m, m)
+
+
+def sig(anchor, typed):
+    _, pos = edit_at(anchor, typed)
+    send('textDocument/signatureHelp', {'textDocument': {'uri': usb.as_uri()}, 'position': pos}, request=True)
+    return response()
+
+
+s = sig('Esd2Pairs(j.tx1, j.rx1, GND);', '  Esd2Pairs(j.tx2, ')
+check('signature of a module call, second port', s and s['signatures'][0]['label'] == 'Esd2Pairs(x: DiffPair, y: DiffPair, gnd)'
+      and s['activeParameter'] == 1, s)
+s = sig('Esd2Pairs(j.tx1, j.rx1, GND);', '  Esd2Pairs(gnd = ')
+check('signature: a named argument selects its port', s and s['activeParameter'] == 2, s)
+s = sig('u.VDD5 ~ vbus;', '  v3v3 -- R(')
+check('signature of a part call', s and s['signatures'][0]['label'].startswith('R(value, footprint') and s['activeParameter'] == 0, s)
+
+send('textDocument/didChange', {'textDocument': {'uri': usb.as_uri(), 'version': 40}, 'contentChanges': [{'text': text}]})
+send('textDocument/documentSymbol', {'textDocument': {'uri': usb.as_uri()}}, request=True)
+syms = response()
+names = [x['name'] for x in syms]
+port = next(x for x in syms if x['name'] == 'UsbCPort')
+check('document symbols', names[:3] == ['Smf5v0a', 'UsbC', 'Tpd4e05'] and 'Esd2Pairs' in names
+      and {'VBUS', 'j', 'mux', 'host_tx'} <= {c['name'] for c in port['children']}, names)
+
+send('workspace/symbol', {'query': 'tpd4'}, request=True)
+ws = [x['name'] for x in response()]
+check('workspace symbols: project and libraries', ws[:1] == ['Tpd4e05'] and 'TPD4E05U06DQA' in ws, ws)
+
+send('textDocument/inlayHint', {'textDocument': {'uri': usb.as_uri()},
+                                'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 999, 'character': 0}}}, request=True)
+hints = response()
+lines = text.split('\n')
+shown = {lines[h['position']['line']][:h['position']['character']].strip(): h['label'] for h in hints}
+check('designators as inlay hints', shown.get('u = Tpd4e05()') == 'U2 U3 U4' and shown.get('a -- C(100nF)') == 'C3 C4 C5 C6'
+      and shown.get('j = UsbC()') == 'J1', shown)
+types = {lines[h['position']['line']][:h['position']['character']].strip(): h['label'] for h in hints if h.get('kind') == 1}
+check('pin directions and interface types as type hints', types.get('u.GND') == ': PowerIn'
+      and types.get('v1v8 -- R(4.7k) -- u.i2c') == ': I2c' and types.get('v3v3 -- R(200k) -- u["INT_N/OUT3"]', '').startswith(': '), types)
+
 send('shutdown', None, request=True)
 recv()
 send('exit', None)

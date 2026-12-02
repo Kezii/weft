@@ -6,23 +6,38 @@
 //! depend on how it is used show up too; any other file is checked on its own.
 //! Nothing is written (no bom.csv, no weft.lock).
 //!
-//! Completion and hover: see `ide.rs`.
+//! Completion, hover, go to definition, signature help: see `ide.rs` and
+//! `nav.rs`. References, highlights and rename work on the project's own
+//! files (not on the standard library nor on converted KiCad libraries, which
+//! are generated); a rename also updates weft.lock and bom.csv, so that the
+//! designators and the BOM rows stay. Inlay hints show the designators the
+//! next build assigns, after each part call.
 
 use crate::compile::{self, Options};
 use crate::manifest::Project;
 use crate::parse::Error;
 use crate::ide;
+use crate::nav;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _,
     PublishDiagnostics,
 };
-use lsp_types::request::{Completion, GotoDefinition, HoverRequest, Request as _};
+use lsp_types::request::{
+    Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest,
+    PrepareRenameRequest, References, Rename, Request as _, SignatureHelpRequest, WorkspaceSymbolRequest,
+};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionList, CompletionOptions, CompletionParams, CompletionResponse,
-    CompletionTextEdit, Diagnostic, GotoDefinitionParams, GotoDefinitionResponse, Location, OneOf, DiagnosticSeverity, Hover, HoverContents, HoverParams, HoverProviderCapability,
-    InitializeParams, MarkupContent, MarkupKind, Position, PublishDiagnosticsParams, Range, ServerCapabilities,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
+    CompletionTextEdit, Diagnostic, DiagnosticSeverity, DocumentHighlight, DocumentHighlightKind,
+    DocumentHighlightParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, Documentation,
+    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability,
+    InitializeParams, InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, InlayHintTooltip, Location, MarkupContent,
+    MarkupKind, OneOf, ParameterInformation, ParameterLabel, Position, PrepareRenameResponse,
+    PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities,
+    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind,
+    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit,
+    WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -38,7 +53,19 @@ struct Server {
     last_good: HashMap<PathBuf, String>,
     /// "Lib:Name" of every footprint, built on first use.
     footprints: Option<Vec<String>>,
+    /// The workspace folder, for workspace symbols.
+    root: Option<PathBuf>,
+    /// Bumped on every change of a buffer: the designators below are valid
+    /// for one generation.
+    generation: u64,
+    hints: Option<(u64, PathBuf, HashMap<PathBuf, Vec<nav::Hint>>)>,
 }
+
+/// A project's main source and top module.
+type Main = (PathBuf, Option<String>);
+
+/// A request that fails with a message for the user (rename refused, ...).
+struct Failed(String);
 
 pub fn run() -> Result<(), Error> {
     let err = |e: &dyn std::fmt::Display| Error::bare(format!("lsp: {e}"));
@@ -51,11 +78,37 @@ pub fn run() -> Result<(), Error> {
         }),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        document_highlight_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions { prepare_provider: Some(true), work_done_progress_options: Default::default() })),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".into(), ",".into()]),
+            retrigger_characters: None,
+            work_done_progress_options: Default::default(),
+        }),
+        document_symbol_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
         ..Default::default()
     };
     let params = conn.initialize(serde_json::to_value(caps).unwrap()).map_err(|e| err(&e))?;
-    let _: InitializeParams = serde_json::from_value(params).map_err(|e| err(&e))?;
-    let mut s = Server { conn, docs: HashMap::new(), flagged: BTreeSet::new(), last_good: HashMap::new(), footprints: None };
+    let init: InitializeParams = serde_json::from_value(params).map_err(|e| err(&e))?;
+    #[allow(deprecated)]
+    let root = init
+        .workspace_folders
+        .and_then(|f| f.into_iter().next().map(|f| f.uri))
+        .or(init.root_uri)
+        .and_then(|u| path_of(&u));
+    let mut s = Server {
+        conn,
+        docs: HashMap::new(),
+        flagged: BTreeSet::new(),
+        last_good: HashMap::new(),
+        footprints: None,
+        root,
+        generation: 0,
+        hints: None,
+    };
     s.main_loop().map_err(|e| err(&e))?;
     drop(s); // closes the connection, so that the I/O threads can end
     io.join().map_err(|e| err(&e))?;
@@ -87,22 +140,53 @@ impl Server {
 
     fn request(&mut self, req: Request) -> Response {
         let id = req.id.clone();
+        fn call<P: serde::de::DeserializeOwned, R: serde::Serialize>(
+            params: serde_json::Value,
+            f: impl FnOnce(P) -> Result<R, Failed>,
+        ) -> Result<Result<serde_json::Value, Failed>, serde_json::Error> {
+            let p: P = serde_json::from_value(params)?;
+            Ok(f(p).map(|r| serde_json::to_value(r).unwrap()))
+        }
+        let params = req.params;
         let result = match req.method.as_str() {
-            Completion::METHOD => serde_json::from_value::<CompletionParams>(req.params)
-                .map(|p| serde_json::to_value(self.completion(p)).unwrap()),
-            GotoDefinition::METHOD => serde_json::from_value::<GotoDefinitionParams>(req.params)
-                .map(|p| serde_json::to_value(self.definition(p)).unwrap()),
-            HoverRequest::METHOD => {
-                serde_json::from_value::<HoverParams>(req.params).map(|p| serde_json::to_value(self.hover(p)).unwrap())
-            }
+            Completion::METHOD => call(params, |p| Ok(self.completion(p))),
+            GotoDefinition::METHOD => call(params, |p| Ok(self.definition(p))),
+            HoverRequest::METHOD => call(params, |p| Ok(self.hover(p))),
+            References::METHOD => call(params, |p| Ok(self.references(p))),
+            DocumentHighlightRequest::METHOD => call(params, |p| Ok(self.highlight(p))),
+            PrepareRenameRequest::METHOD => call(params, |p| self.prepare_rename(p)),
+            Rename::METHOD => call(params, |p| self.rename(p)),
+            SignatureHelpRequest::METHOD => call(params, |p| Ok(self.signature(p))),
+            DocumentSymbolRequest::METHOD => call(params, |p| Ok(self.document_symbols(p))),
+            WorkspaceSymbolRequest::METHOD => call(params, |p| Ok(self.workspace_symbols(p))),
+            InlayHintRequest::METHOD => call(params, |p| Ok(self.inlay_hints(p))),
             m => {
                 return Response::new_err(id, lsp_server::ErrorCode::MethodNotFound as i32, format!("not supported: {m}"));
             }
         };
         match result {
-            Ok(v) => Response::new_ok(id, v),
+            Ok(Ok(v)) => Response::new_ok(id, v),
+            Ok(Err(Failed(m))) => Response::new_err(id, lsp_server::ErrorCode::RequestFailed as i32, m),
             Err(e) => Response::new_err(id, lsp_server::ErrorCode::InvalidParams as i32, e.to_string()),
         }
+    }
+
+    /// Options for compiling `path` as the language server does (unsaved
+    /// buffers; lock and BOM read, never written), and its project's main
+    /// source and top module.
+    fn project(&self, path: &Path) -> (Options, Option<PathBuf>, Option<Main>) {
+        let mut opts = Options { overlay: self.docs.clone(), ..Default::default() };
+        let Some(p) = path.parent().and_then(|d| Project::find_from(d.to_path_buf()).ok()) else {
+            return (opts, None, None);
+        };
+        opts.libs = p.libs().unwrap_or_default();
+        opts.ref_base = p.m.package.ref_base;
+        let bom = p.path(&p.m.bom.file);
+        opts.bom = Some(crate::bom::Config { path: bom.clone(), columns: p.m.bom.columns.clone(), write: false });
+        opts.lock = Some(crate::lock::Config { path: p.path("weft.lock"), write: false });
+        let main = p.path(&p.m.package.source);
+        let main = main.canonicalize().unwrap_or(main);
+        (opts, Some(bom), Some((main, p.m.package.top.clone())))
     }
 
     /// Context for ide.rs at a position: (ctx parts) or None if the file is unknown.
@@ -111,13 +195,7 @@ impl Server {
         let text = self.text(&path);
         let line = pos.line as usize;
         let col = char_col(text.lines().nth(line).unwrap_or(""), pos.character);
-        let project = path.parent().and_then(|d| Project::find_from(d.to_path_buf()).ok());
-        let mut opts = Options { overlay: self.docs.clone(), ..Default::default() };
-        let mut bom = None;
-        if let Some(p) = &project {
-            opts.libs = p.libs().unwrap_or_default();
-            bom = Some(p.path(&p.m.bom.file));
-        }
+        let (opts, bom, main) = self.project(&path);
         let ctx = ide::Ctx {
             path: &path,
             text: &text,
@@ -126,6 +204,7 @@ impl Server {
             opts: &opts,
             last_good: self.last_good.get(&path).map(String::as_str),
             bom,
+            main,
         };
         Some(f(&ctx))
     }
@@ -192,6 +271,194 @@ impl Server {
         Some(Hover { contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value: md }), range: None })
     }
 
+    fn location(&self, s: &nav::Span) -> Option<Location> {
+        let text = self.text(&s.path);
+        let line = text.lines().nth(s.line).unwrap_or("");
+        let range = Range {
+            start: Position::new(s.line as u32, utf16_col(line, s.s)),
+            end: Position::new(s.line as u32, utf16_col(line, s.e)),
+        };
+        Some(Location { uri: Url::from_file_path(&s.path).ok()?, range })
+    }
+
+    fn references(&mut self, p: ReferenceParams) -> Option<Vec<Location>> {
+        let pos = p.text_document_position.position;
+        let uri = p.text_document_position.text_document.uri;
+        let include = p.context.include_declaration;
+        let r = self.ide_ctx(&uri, pos, |ctx| nav::references(ctx, include))??;
+        Some(r.spans.iter().filter_map(|s| self.location(s)).collect())
+    }
+
+    fn highlight(&mut self, p: DocumentHighlightParams) -> Option<Vec<DocumentHighlight>> {
+        let pos = p.text_document_position_params.position;
+        let uri = p.text_document_position_params.text_document.uri;
+        let path = path_of(&uri)?;
+        let r = self.ide_ctx(&uri, pos, |ctx| nav::references(ctx, true))??;
+        let v = r
+            .spans
+            .iter()
+            .filter(|s| s.path == path)
+            .filter_map(|s| self.location(s))
+            .map(|l| DocumentHighlight { range: l.range, kind: Some(DocumentHighlightKind::TEXT) })
+            .collect();
+        Some(v)
+    }
+
+    fn prepare_rename(&mut self, p: TextDocumentPositionParams) -> Result<Option<PrepareRenameResponse>, Failed> {
+        let r = self.ide_ctx(&p.text_document.uri, p.position, nav::prepare_rename);
+        match r {
+            None => Ok(None),
+            Some(Err(m)) => Err(Failed(m)),
+            Some(Ok(s)) => Ok(self.location(&s).map(|l| PrepareRenameResponse::Range(l.range))),
+        }
+    }
+
+    fn rename(&mut self, p: RenameParams) -> Result<Option<WorkspaceEdit>, Failed> {
+        let pos = p.text_document_position.position;
+        let uri = p.text_document_position.text_document.uri;
+        let edits = match self.ide_ctx(&uri, pos, |ctx| nav::rename(ctx, &p.new_name)) {
+            None => return Ok(None),
+            Some(Err(m)) => return Err(Failed(m)),
+            Some(Ok(e)) => e,
+        };
+        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+        for (path, e) in edits {
+            let Ok(uri) = Url::from_file_path(&path) else { continue };
+            let v = match e {
+                nav::FileEdit::Spans(spans, new) => spans
+                    .iter()
+                    .filter_map(|s| self.location(s))
+                    .map(|l| TextEdit { range: l.range, new_text: new.clone() })
+                    .collect(),
+                nav::FileEdit::Whole(text) => {
+                    let old = self.text(&path);
+                    let last = old.split('\n').count().saturating_sub(1);
+                    let end = Position::new(last as u32, utf16_col(old.split('\n').next_back().unwrap_or(""), usize::MAX));
+                    vec![TextEdit { range: Range { start: Position::new(0, 0), end }, new_text: text }]
+                }
+            };
+            changes.insert(uri, v);
+        }
+        Ok(Some(WorkspaceEdit { changes: Some(changes), ..Default::default() }))
+    }
+
+    fn signature(&mut self, p: SignatureHelpParams) -> Option<SignatureHelp> {
+        let pos = p.text_document_position_params.position;
+        let uri = p.text_document_position_params.text_document.uri;
+        let s = self.ide_ctx(&uri, pos, nav::signature)??;
+        let params = s
+            .params
+            .iter()
+            .map(|&(a, b)| ParameterInformation {
+                label: ParameterLabel::LabelOffsets([utf16_col(&s.label, a), utf16_col(&s.label, b)]),
+                documentation: None,
+            })
+            .collect();
+        let info = SignatureInformation {
+            label: s.label,
+            documentation: s.doc.map(|d| Documentation::MarkupContent(MarkupContent { kind: MarkupKind::Markdown, value: d })),
+            parameters: Some(params),
+            active_parameter: Some(s.active as u32),
+        };
+        Some(SignatureHelp { signatures: vec![info], active_signature: Some(0), active_parameter: Some(s.active as u32) })
+    }
+
+    fn document_symbols(&mut self, p: DocumentSymbolParams) -> Option<DocumentSymbolResponse> {
+        let path = path_of(&p.text_document.uri)?;
+        let text = self.text(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        #[allow(deprecated)]
+        fn convert(s: nav::Symbol, lines: &[&str]) -> DocumentSymbol {
+            let line = |l: usize| lines.get(l).copied().unwrap_or("");
+            let sel = Range {
+                start: Position::new(s.line as u32, utf16_col(line(s.line), s.s)),
+                end: Position::new(s.line as u32, utf16_col(line(s.line), s.e)),
+            };
+            let range = Range {
+                start: Position::new(s.first as u32, 0),
+                end: Position::new(s.last as u32, utf16_col(line(s.last), usize::MAX)),
+            };
+            DocumentSymbol {
+                name: s.name,
+                detail: s.detail,
+                kind: symbol_kind(s.kind),
+                tags: None,
+                deprecated: None,
+                range: Range { start: range.start.min(sel.start), end: range.end.max(sel.end) },
+                selection_range: sel,
+                children: Some(s.children.into_iter().map(|c| convert(c, lines)).collect()),
+            }
+        }
+        let v = nav::document_symbols(&path, &text).into_iter().map(|s| convert(s, &lines)).collect();
+        Some(DocumentSymbolResponse::Nested(v))
+    }
+
+    fn workspace_symbols(&mut self, p: WorkspaceSymbolParams) -> Option<WorkspaceSymbolResponse> {
+        // the project of the workspace folder, else of any open file
+        let start = self.root.iter().map(|r| r.join("Weft.toml")).chain(self.docs.keys().cloned()).find_map(|f| {
+            let (opts, _, main) = self.project(&f);
+            main.map(|(m, _)| (opts, m))
+        });
+        let (opts, main) = start?;
+        let v = nav::workspace_symbols(&main, &opts, &p.query)
+            .into_iter()
+            .filter_map(|s| {
+                let text = self.text(&s.place.path);
+                let at = Position::new(s.place.line as u32, utf16_col(text.lines().nth(s.place.line).unwrap_or(""), s.place.col));
+                let end = Position::new(at.line, at.character + s.name.encode_utf16().count() as u32);
+                #[allow(deprecated)]
+                Some(SymbolInformation {
+                    name: s.name,
+                    kind: symbol_kind(s.kind),
+                    tags: None,
+                    deprecated: None,
+                    location: Location { uri: Url::from_file_path(&s.place.path).ok()?, range: Range { start: at, end } },
+                    container_name: Some(s.container),
+                })
+            })
+            .collect();
+        Some(WorkspaceSymbolResponse::Flat(v))
+    }
+
+    fn inlay_hints(&mut self, p: InlayHintParams) -> Option<Vec<InlayHint>> {
+        let path = path_of(&p.text_document.uri)?;
+        let (opts, _, main) = self.project(&path);
+        let (main, top) = main.filter(|(m, _)| self.reaches(m, &path, &opts)).unwrap_or((path.clone(), None));
+        let fresh = matches!(&self.hints, Some((g, m, _)) if *g == self.generation && *m == main);
+        if !fresh {
+            let h = nav::designators(&main, top.as_deref(), &opts);
+            self.hints = Some((self.generation, main, h));
+        }
+        let text = self.text(&path);
+        let types = self.ide_ctx(&p.text_document.uri, Position::new(u32::MAX, 0), nav::member_types).unwrap_or_default();
+        let none = Vec::new();
+        let refs = self.hints.as_ref().and_then(|h| h.2.get(&path)).unwrap_or(&none);
+        let v = refs
+            .iter()
+            .chain(&types)
+            .filter(|h| h.line as u32 >= p.range.start.line && h.line as u32 <= p.range.end.line)
+            .map(|h| InlayHint {
+                position: Position::new(h.line as u32, utf16_col(text.lines().nth(h.line).unwrap_or(""), h.col)),
+                label: InlayHintLabel::String(h.label.clone()),
+                kind: h.is_type.then_some(InlayHintKind::TYPE),
+                text_edits: None,
+                tooltip: h.tooltip.clone().map(InlayHintTooltip::String),
+                padding_left: Some(!h.is_type),
+                padding_right: Some(false),
+                data: None,
+            })
+            .collect();
+        Some(v)
+    }
+
+    /// Whether `main` loads `path` (so the file is checked through it).
+    fn reaches(&self, main: &Path, path: &Path, opts: &Options) -> bool {
+        main == path || compile::load(main, opts).is_ok_and(|files| files.iter().any(|f| {
+            let p = PathBuf::from(&f.path);
+            p.canonicalize().unwrap_or(p) == path
+        }))
+    }
+
     fn notification(&mut self, n: Notification) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
         let changed = match n.method.as_str() {
             DidOpenTextDocument::METHOD => {
@@ -224,6 +491,7 @@ impl Server {
             }
             _ => None,
         };
+        self.generation += 1;
         if let Some(path) = changed {
             self.diagnose(&path)?;
         }
@@ -233,14 +501,10 @@ impl Server {
     /// Checks `path` (through its project when it is part of it) and publishes
     /// the diagnostics of every file involved.
     fn diagnose(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
-        let mut opts = Options { overlay: self.docs.clone(), ..Default::default() };
-        let project = path.parent().and_then(|d| Project::find_from(d.to_path_buf()).ok());
+        let (opts, _, main) = self.project(path);
         let mut result = None;
-        if let Some(p) = &project {
-            opts.libs = p.libs().unwrap_or_default();
-            opts.ref_base = p.m.package.ref_base;
-            let main = p.path(&p.m.package.source);
-            let (seen, r) = compile::check(&main, p.m.package.top.as_deref(), &opts);
+        if let Some((main, top)) = &main {
+            let (seen, r) = compile::check(main, top.as_deref(), &opts);
             if seen.iter().any(|s| s == path) {
                 result = Some((seen, r));
             }
@@ -359,4 +623,18 @@ fn range_at(text: &str, line: usize, col: usize) -> Range {
     }
     let u16 = |n: usize| chars[..n].iter().map(|c| c.len_utf16()).sum::<usize>() as u32;
     Range { start: Position::new(l as u32, u16(start)), end: Position::new(l as u32, u16(end)) }
+}
+
+fn symbol_kind(k: nav::SymKind) -> SymbolKind {
+    match k {
+        nav::SymKind::Part => SymbolKind::CLASS,
+        nav::SymKind::Interface => SymbolKind::INTERFACE,
+        nav::SymKind::Module => SymbolKind::FUNCTION,
+        nav::SymKind::Port => SymbolKind::FIELD,
+        nav::SymKind::Net => SymbolKind::VARIABLE,
+        nav::SymKind::Component => SymbolKind::OBJECT,
+        nav::SymKind::Instance => SymbolKind::MODULE,
+        nav::SymKind::Signal => SymbolKind::FIELD,
+        nav::SymKind::Iface => SymbolKind::INTERFACE,
+    }
 }

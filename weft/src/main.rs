@@ -9,6 +9,7 @@ mod lex;
 mod lock;
 mod lsp;
 mod manifest;
+mod nav;
 mod parse;
 
 use compile::Options;

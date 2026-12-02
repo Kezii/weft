@@ -24,6 +24,30 @@ The language server is part of the `weft` binary (`weft lsp`, stdio):
   the `iface` that declares it, `u.i2c.scl` or `a.p` to the signal in the
   interface; ports, nets and components to their declaration; `use` paths to
   the file or item. Library and std files are read-only: they are generated.
+- **find references** and **highlight**: every use of a part, module,
+  interface, port, net, component, pin, part interface or signal, in the
+  project's files (named arguments `Module(port = x)` included). Two names
+  are the same symbol when go-to-definition takes them to the same place.
+- **rename**, checked: the server elaborates the renamed project and refuses
+  the rename if it no longer compiles or if the circuit changes (a net renamed
+  onto an existing one would merge them). `weft.lock` and `bom.csv` are
+  updated in the same edit, so designators and BOM rows stay. Names defined in
+  the standard library or in a converted KiCad library cannot be renamed.
+  Save the edited `weft.lock` and `bom.csv` buffers too.
+- **signature help** in `Module(...)` (ports) and `Part(...)` (value, fields).
+- **document symbols** (outline: items, ports, nets, components) and
+  **workspace symbols** (parts, modules and interfaces of the project and of
+  the libraries it uses).
+- **inlay hints**: the designators the next build assigns, after each part
+  call (`R(10k) R3`; a call in a module used three times shows three), and,
+  as type hints, the direction of a pin and the type of a part interface
+  (`u.VIN: PowerIn`, `u.i2c: I2c`). Zed shows inlay hints only when enabled,
+  globally or per language (the language is `Weft`):
+  `"languages": { "Weft": { "inlay_hints": { "enabled": true } } }`;
+  Zed's settings editor flags `Weft` as "not allowed" (its schema does not
+  list languages of dev extensions), but the setting works;
+  `show_type_hints` and `show_other_hints` turn the two kinds on and off
+  separately.
 
 While the line being typed does not parse, the server resolves names on the
 buffer without that line, or on the last version of the file that loaded.

@@ -60,7 +60,11 @@ are in `open-questions.md`.
 - [ ] Keep comments in the token stream (formatter, doc comments on parts).
 - [x] LSP: diagnostics, completion, hover; tree-sitter grammar; Zed extension.
 - [x] LSP: go to definition (project, std, converted libraries, pins, signals).
-- [ ] LSP: find references, rename, signature help in module calls.
+- [x] LSP: references, highlight, rename (checked by elaboration; weft.lock and
+      bom.csv follow), signature help, document/workspace symbols, inlay hints
+      (designators, pin directions, interface types).
+- [ ] LSP: code actions (add a missing `use`, declare an implicit net),
+      formatting (after `weft fmt`).
 - [ ] `weft fmt`.
 - [ ] `.kicad_sch` → `.weft` import of whole schematics.
 - [ ] Port the Python KiCad I/O to Rust if the python3 dependency becomes a problem.

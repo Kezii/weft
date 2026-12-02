@@ -144,6 +144,12 @@ pub fn check(file: &Path, top: Option<&str>, opts: &Options) -> (Vec<PathBuf>, R
     (seen, r)
 }
 
+/// Elaborates without writing anything (the lock is read, not updated, and
+/// bom.csv is not merged): designators as the next build would assign them.
+pub fn design(file: &Path, top: Option<&str>, opts: &Options) -> Result<elab::Design, Error> {
+    elaborate(file, top, opts, &mut Vec::new())
+}
+
 fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<PathBuf>) -> Result<elab::Design, Error> {
     let root = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),

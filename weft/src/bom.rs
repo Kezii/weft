@@ -179,8 +179,27 @@ pub fn row(path: &std::path::Path, part: &str, value: &str) -> Option<Vec<(Strin
     Some(header.into_iter().zip(cells).map(|(h, c)| (h, c.trim().to_string())).collect())
 }
 
+/// The file with parts renamed (old name -> new name) in the `part` column,
+/// for the language server's rename. None if nothing changes or the file does
+/// not read.
+pub fn rename_parts(text: &str, map: &BTreeMap<String, String>) -> Option<String> {
+    let (header, rows) = read_csv(text).ok()?;
+    let p = header.iter().position(|h| h == "part")?;
+    let mut out = csv_line(header.iter().map(String::as_str));
+    let mut changed = false;
+    for (_, mut r) in rows {
+        if let Some(new) = r.get(p).and_then(|c| map.get(c.trim())) {
+            r[p] = new.clone();
+            changed = true;
+        }
+        r.resize(header.len(), String::new());
+        out.push_str(&csv_line(r.iter().map(|c| c.trim())));
+    }
+    changed.then_some(out)
+}
+
 /// R2 before R10.
-fn ref_order(r: &str) -> (String, usize) {
+pub(crate) fn ref_order(r: &str) -> (String, usize) {
     let digits = r.len() - r.trim_end_matches(|c: char| c.is_ascii_digit()).len();
     let (p, n) = r.split_at(r.len() - digits);
     (p.to_string(), n.parse().unwrap_or(0))

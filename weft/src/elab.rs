@@ -9,7 +9,7 @@ pub const DIRS: &[&str] = &[
 ];
 
 /// Fields an instance can always set, besides the part's own.
-const INSTANCE_FIELDS: &[&str] = &["value", "footprint", "datasheet", "ref"];
+pub const INSTANCE_FIELDS: &[&str] = &["value", "footprint", "datasheet", "ref"];
 
 // ---------------------------------------------------------------- program
 
@@ -307,6 +307,11 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
                 }
                 Item::Interface(i) => raw_ifaces.push((id, i)),
                 Item::Module(m) => {
+                    for (i, (p, _)) in m.ports.iter().enumerate() {
+                        if m.ports[..i].iter().any(|(q, _)| q == p) {
+                            return Err(Error::at(&m.loc, format!("module `{}`: port `{p}` declared twice", m.name)));
+                        }
+                    }
                     modules.insert(id, m);
                 }
                 Item::Use { .. } => {}
@@ -502,6 +507,8 @@ struct Comp {
     ref_: Option<String>,
     pin_net: BTreeMap<String, usize>,
     nc: BTreeSet<String>,
+    /// The call that created it.
+    loc: Loc,
 }
 
 #[derive(Clone)]
@@ -823,6 +830,7 @@ impl<'a> Elab<'a> {
             ref_,
             pin_net: BTreeMap::new(),
             nc: BTreeSet::new(),
+            loc: call.loc.clone(),
         });
         Ok(Bind::Comp(self.comps.len() - 1))
     }
@@ -1471,6 +1479,7 @@ impl<'a> Elab<'a> {
                 symbol_pins: c.part.pins.iter().map(|p| (p.number.clone(), p.name.clone().unwrap_or_default(), p.dir.clone())).collect(),
                 pins,
                 nc: c.nc.iter().cloned().collect(),
+                loc: c.loc.clone(),
             });
         }
         let mut net_list: Vec<(&String, usize)> = names.iter().map(|(r, n)| (n, *r)).collect();
@@ -1514,6 +1523,8 @@ pub struct OutComp {
     /// (pin number, net name), connected pins only.
     pub pins: Vec<(String, String)>,
     pub nc: Vec<String>,
+    /// The call that created it (not in the IR): for the language server.
+    pub loc: Loc,
 }
 
 impl OutComp {

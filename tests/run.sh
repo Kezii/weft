@@ -79,6 +79,7 @@ mutate "$usb" usb_c.weft usb_c.wrong_type     compile_error 's/Hd3ss3220Config(m
 mutate "$usb" usb_c.weft usb_c.swap_pair_order  differ        's/AcCouple(mux.tx1, j.tx1);/AcCouple(mux.tx1, (j["TX1-"], j["TX1+"]));/'
 mutate "$usb" usb_c.weft usb_c.swap_tuple       differ        's/(j.CC1, j.CC2) ~ (mux.CC1, mux.CC2);/(j.CC1, j.CC2) ~ (mux.CC2, mux.CC1);/'
 mutate "$usb" usb_c.weft usb_c.wrong_iface      compile_error 's/AcCouple(mux.tx1, j.tx1);/AcCouple(mux.i2c, j.tx1);/'
+mutate "$usb" usb_c.weft usb_c.duplicate_port   compile_error 's/(u: Hd3ss3220, vbus, v3v3, v1v8, gnd)/(u: Hd3ss3220, vbus, v1v8, v1v8, gnd)/'
 mutate "$usb" usb_c.weft usb_c.tuple_width      compile_error 's/Esd2Pairs(j.usb2, (j.CC1, j.CC2), GND);/Esd2Pairs(j.usb2, (j.CC1, j.CC2, j.SBU1), GND);/'
 mutate "$usb" usb_c.weft usb_c.tvs_reversed     differ        's/VBUS -- \[Smf5v0a() -- GND\] -- /tvs = Smf5v0a();\n  tvs.A2 ~ VBUS;\n  tvs.A1 ~ GND;\n  VBUS -- /'
 mutate "$usb" usb_c.weft usb_c.pair_to_net      compile_error 's/j.rx1 ~ mux.rx1;/j.rx1 ~ mux.CC1;/'
