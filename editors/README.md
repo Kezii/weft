@@ -41,13 +41,13 @@ The language server is part of the `weft` binary (`weft lsp`, stdio):
 - **inlay hints**: the designators the next build assigns, after each part
   call (`R(10k) R3`; a call in a module used three times shows three), and,
   as type hints, the direction of a pin and the type of a part interface
-  (`u.VIN: PowerIn`, `u.i2c: I2c`). Zed shows inlay hints only when enabled,
-  globally or per language (the language is `Weft`):
-  `"languages": { "Weft": { "inlay_hints": { "enabled": true } } }`;
-  Zed's settings editor flags `Weft` as "not allowed" (its schema does not
-  list languages of dev extensions), but the setting works;
-  `show_type_hints` and `show_other_hints` turn the two kinds on and off
-  separately.
+  (`u.VIN: PowerIn`, `u.i2c: I2c`). Zed shows inlay hints only when enabled.
+  Enable them globally, `"inlay_hints": { "enabled": true }` at the top level
+  of the settings (turn them off for other languages with
+  `"languages": { "<Language>": { "inlay_hints": { "enabled": false } } }`):
+  a `"languages": { "Weft": ... }` entry is rejected by Zed's settings schema
+  for a dev extension and does not take effect. `show_type_hints` and
+  `show_other_hints` turn the two kinds on and off separately.
 
 While the line being typed does not parse, the server resolves names on the
 buffer without that line, or on the last version of the file that loaded.
