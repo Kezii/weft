@@ -711,23 +711,44 @@ fn members(defs: &Defs, locals: &BTreeMap<String, Local>, segs: &[String], dot: 
 
 // ---------------------------------------------------------------- hover
 
-pub fn hover(ctx: &Ctx) -> Option<String> {
-    let line = line_of(ctx.text, ctx.line);
-    let chars: Vec<char> = line.chars().collect();
+/// What is under the cursor.
+struct Under {
+    chars: Vec<char>,
+    /// The word: chars[s..e].
+    s: usize,
+    e: usize,
+    word: String,
+    /// With any `Ns::` before it.
+    path: Vec<String>,
+    /// Inside `["..."]` (a pin name that is not an identifier).
+    in_brackets: bool,
+}
+
+fn under_cursor(ctx: &Ctx) -> Option<Under> {
+    let chars: Vec<char> = line_of(ctx.text, ctx.line).chars().collect();
     if ctx.col > chars.len() {
         return None;
     }
-    // the word under the cursor, with any `Ns::` before it
     let mut s = ctx.col;
+    let mut e = ctx.col;
+    // inside a string: `u["D+"]`
+    let quotes = chars[..s].iter().filter(|&&c| c == '"').count();
+    if quotes % 2 == 1 {
+        let open = chars[..s].iter().rposition(|&c| c == '"')?;
+        if open == 0 || chars[open - 1] != '[' {
+            return None;
+        }
+        let close = open + 1 + chars[open + 1..].iter().position(|&c| c == '"')?;
+        let word: String = chars[open + 1..close].iter().collect();
+        return Some(Under { chars, s: open + 1, e: close, path: vec![word.clone()], word, in_brackets: true });
+    }
     while s > 0 && is_word(chars[s - 1]) {
         s -= 1;
     }
-    let mut e = ctx.col;
     while e < chars.len() && is_word(chars[e]) {
         e += 1;
     }
-    let in_brackets = s > 0 && chars[s - 1] == '"' && s >= 2 && chars[s - 2] == '[';
-    if s == e && !in_brackets {
+    if s == e {
         return None;
     }
     let word: String = chars[s..e].iter().collect();
@@ -742,73 +763,294 @@ pub fn hover(ctx: &Ctx) -> Option<String> {
         }
         ps = j;
     }
-    let path: Vec<String> = chars[ps..e].iter().collect::<String>().split("::").map(|x| x.trim_matches('"').to_string()).collect();
-    let before: String = chars[..s].iter().collect();
-    let (depth, item) = enclosing(ctx);
-    let trimmed = line.trim_start();
+    let path = chars[ps..e].iter().collect::<String>().split("::").map(|x| x.trim_matches('"').to_string()).collect();
+    Some(Under { chars, s, e, word, path, in_brackets: false })
+}
 
-    with_defs(ctx, |defs, files| {
-        // `use` lines: the item or namespace named
-        if trimmed.starts_with("use ") {
-            return defs.lookup(0, &[word.clone()]).map(|(id, k)| describe(defs, &id, k)).or_else(|| {
-                defs.namespaces(0).into_iter().find(|(a, _)| *a == word).map(|(_, f)| {
-                    let items = defs.items_of(f);
-                    format!("namespace `{}`: {} definitions", defs.file_label(f), items.len())
-                })
-            });
-        }
-        let module = match (&item, depth) {
-            (Some((kw, name)), d) if kw == "module" && d > 0 => module_def(files, name),
-            _ => None,
+/// What a name under the cursor refers to.
+enum Target<'d> {
+    Def(DefId, Kind),
+    /// A whole file: `use kicad::Device;`.
+    File(usize),
+    /// A name local to a module: port, net, component, module instance.
+    Local(String, &'d ModuleDef, Local),
+    /// `base.seg...name`: a member of a local.
+    Member(Local, Vec<String>, String, String),
+}
+
+fn target<'d>(ctx: &Ctx, u: &Under, defs: &Defs, files: &'d [SourceFile]) -> Option<Target<'d>> {
+    let line: String = u.chars.iter().collect();
+    // `use` lines: the path up to the word names a file or an item
+    if let Some(rest) = line.trim_start().strip_prefix("use ") {
+        let offset = line.len() - rest.len();
+        let upto: String = u.chars[..u.e].iter().collect::<String>()[offset..].to_string();
+        let (base, last) = match upto.rfind('{') {
+            Some(b) => (upto[..b].trim_end_matches(':').to_string(), u.word.clone()),
+            None => match upto.rsplit_once("::") {
+                Some((a, _)) => (a.to_string(), u.word.clone()),
+                None => (String::new(), u.word.clone()),
+            },
         };
-        if let Some(m) = module {
-            let locals = module_locals(defs, m);
-            // a member: `u.PIN`, `u.tx1`, `u.tx1.p`, `u["D+"]`
-            let member = if in_brackets {
-                let name: String = chars[s..].iter().take_while(|c| **c != '"').collect();
-                let base: String = before[..before.len() - 2].to_string() + ".";
-                member_chain(&base).map(|(segs, _, _)| (segs, name))
-            } else {
-                member_chain(&format!("{before}{word}")).map(|(segs, partial, _)| (segs, partial))
-            };
-            if let Some((segs, name)) = member {
-                return describe_member(defs, &locals, &segs, &name);
+        let seg = |p: &str| -> Vec<String> { p.split("::").map(|x| x.trim().trim_matches('"').to_string()).filter(|x| !x.is_empty()).collect() };
+        let mut full = seg(&base);
+        full.push(last.clone());
+        if let Some(i) = files.iter().position(|f| f.label == full.join("::")) {
+            return Some(Target::File(i));
+        }
+        let fi = files.iter().position(|f| f.label == seg(&base).join("::"))?;
+        let (_, k) = defs.items_of(fi).into_iter().find(|(n, _)| *n == last)?;
+        return Some(Target::Def((fi, last), k));
+    }
+    let (depth, item) = enclosing(ctx);
+    let module = match (&item, depth) {
+        (Some((kw, name)), d) if kw == "module" && d > 0 => module_def(files, name),
+        _ => None,
+    };
+    if let Some(m) = module {
+        let locals = module_locals(defs, m);
+        let before: String = u.chars[..u.s].iter().collect();
+        let member = if u.in_brackets {
+            // `u["D+"]`: the node before the `[`
+            before.strip_suffix("[\"").and_then(|b| member_chain(&format!("{b}."))).map(|(segs, _, _)| segs)
+        } else {
+            member_chain(&format!("{before}{}", u.word)).map(|(segs, _, _)| segs)
+        };
+        if let Some(segs) = member {
+            let l = locals.get(&segs[0])?.clone();
+            return Some(Target::Member(l, segs[1..].to_vec(), u.word.clone(), segs[0].clone()));
+        }
+        if u.path.len() == 1 {
+            if let Some(l) = locals.get(&u.word) {
+                return Some(Target::Local(u.word.clone(), m, l.clone()));
             }
-            if let Some(l) = locals.get(&word).filter(|_| path.len() == 1) {
+        }
+    }
+    let (id, k) = defs.lookup(0, &u.path)?;
+    Some(Target::Def(id, k))
+}
+
+pub fn hover(ctx: &Ctx) -> Option<String> {
+    let u = under_cursor(ctx)?;
+    with_defs(ctx, |defs, files| {
+        match target(ctx, &u, defs, files)? {
+            Target::File(f) => Some(format!("namespace `{}`: {} definitions", defs.file_label(f), defs.items_of(f).len())),
+            Target::Member(l, segs, name, base) => {
+                let mut locals = BTreeMap::new();
+                locals.insert(base.clone(), l);
+                let mut all = vec![base];
+                all.extend(segs);
+                describe_member(defs, &locals, &all, &name)
+            }
+            Target::Local(word, m, l) => {
                 let what = match l {
                     Local::Net => "net".to_string(),
-                    Local::Bundle(i) => format!("`{}` bundle", defs.iface(i)?.name),
-                    Local::Comp(p) => return Some(format!("`{word}`: {}", describe(defs, p, Kind::Part))),
-                    Local::Mod(mid) => format!("instance of {}", module_signature(defs.module(mid)?)),
+                    Local::Bundle(i) => format!("`{}` bundle", defs.iface(&i)?.name),
+                    Local::Comp(p) => return Some(format!("`{word}`: {}", describe(defs, &p, Kind::Part))),
+                    Local::Mod(mid) => format!("instance of {}", module_signature(defs.module(&mid)?)),
                 };
                 let port = m.ports.iter().any(|(p, _)| *p == word);
-                return Some(format!("`{word}`: {}{what}", if port { "port, " } else { "" }));
+                Some(format!("`{word}`: {}{what}", if port { "port, " } else { "" }))
+            }
+            Target::Def(id, k) => {
+                let mut text = describe(defs, &id, k);
+                if k == Kind::Part && u.chars.get(u.e) == Some(&'(') {
+                    if let Some(row) = bom_row(ctx, defs, &id, &u) {
+                        text.push_str(&row);
+                    }
+                }
+                Some(text)
             }
         }
-        let (id, k) = defs.lookup(0, &path)?;
-        let mut text = describe(defs, &id, k);
-        // a part call with a value: its bom.csv row
-        if k == Kind::Part && chars.get(e) == Some(&'(') {
-            let arg: String = chars[e + 1..].iter().take_while(|c| **c != ',' && **c != ')').collect();
-            let value = arg.trim().trim_matches('"');
-            let value = if value.is_empty() || value.contains('=') {
-                defs.part(&id).and_then(|p| p.field("value")).unwrap_or("").to_string()
-            } else {
-                value.to_string()
-            };
-            let part = defs.part(&id).map(|p| p.name.clone()).unwrap_or_default();
-            if let Some(cells) = ctx.bom.as_ref().and_then(|b| crate::bom::row(b, &part, &value)) {
-                let shown: Vec<String> = cells
-                    .iter()
-                    .filter(|(h, c)| !c.is_empty() && h != "part" && h != "value")
-                    .map(|(h, c)| format!("{h} `{c}`"))
-                    .collect();
-                text.push_str(&format!("\n\n**bom.csv** `{part} {value}`: {}", shown.join(" · ")));
-            }
-        }
-        Some(text)
     })
     .flatten()
+}
+
+/// The bom.csv row of a part call `Part(value, ...)` under the cursor.
+fn bom_row(ctx: &Ctx, defs: &Defs, id: &DefId, u: &Under) -> Option<String> {
+    let arg: String = u.chars[u.e + 1..].iter().take_while(|c| **c != ',' && **c != ')').collect();
+    let value = arg.trim().trim_matches('"');
+    let value = if value.is_empty() || value.contains('=') {
+        defs.part(id).and_then(|p| p.field("value")).unwrap_or("").to_string()
+    } else {
+        value.to_string()
+    };
+    let part = defs.part(id)?.name.clone();
+    let cells = crate::bom::row(ctx.bom.as_ref()?, &part, &value)?;
+    let shown: Vec<String> =
+        cells.iter().filter(|(h, c)| !c.is_empty() && h != "part" && h != "value").map(|(h, c)| format!("{h} `{c}`")).collect();
+    Some(format!("\n\n**bom.csv** `{part} {value}`: {}", shown.join(" · ")))
+}
+
+// ---------------------------------------------------------------- definition
+
+/// A place in a file: line (0-based) and column in characters.
+pub struct Place {
+    pub path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Go to definition: parts, modules and interfaces (in the project, the
+/// standard library or a converted KiCad library), pins and interfaces of a
+/// part, signals, ports, nets and components of a module, files in `use`.
+pub fn definition(ctx: &Ctx) -> Option<Place> {
+    let u = under_cursor(ctx)?;
+    with_defs(ctx, |defs, files| {
+        let file_text = |f: usize| -> String {
+            let p = PathBuf::from(&files[f].path);
+            let p = p.canonicalize().unwrap_or(p);
+            ctx.opts.overlay.get(&p).cloned().unwrap_or_else(|| std::fs::read_to_string(&p).unwrap_or_default())
+        };
+        let place = |f: usize, line: usize, col: usize| {
+            let p = PathBuf::from(&files[f].path);
+            Place { path: p.canonicalize().unwrap_or(p), line, col }
+        };
+        // the definition of an item, on its name
+        let item_place = |id: &DefId| -> Option<Place> {
+            let loc = item_loc(files, id)?;
+            let text = file_text(id.0);
+            let l = loc.line - 1;
+            let col = find_word(line_of(&text, l), &id.1).unwrap_or(loc.col - 1);
+            Some(place(id.0, l, col))
+        };
+        // the first line of an item's block matching `pred` (returns the column)
+        let in_item = |id: &DefId, pred: &dyn Fn(&str) -> Option<usize>| -> Option<Place> {
+            let loc = item_loc(files, id)?;
+            let text = file_text(id.0);
+            for (i, l) in text.lines().enumerate().skip(loc.line - 1) {
+                if i > loc.line - 1 && l.starts_with('}') {
+                    break;
+                }
+                if let Some(c) = pred(l) {
+                    return Some(place(id.0, i, c));
+                }
+            }
+            None
+        };
+        let decl = |kw: &'static str, name: String| {
+            move |l: &str| {
+                let t = l.trim_start();
+                let rest = t.strip_prefix(kw)?.strip_prefix(' ')?.trim_start();
+                let (tok, quote): (String, usize) = if let Some(r) = rest.strip_prefix('"') {
+                    (r.chars().take_while(|c| *c != '"').collect(), 1)
+                } else {
+                    (rest.chars().take_while(|c| is_word(*c)).collect(), 0)
+                };
+                (tok == name).then(|| l[..l.len() - rest.len()].chars().count() + quote)
+            }
+        };
+        let signal_decl = |name: String| {
+            move |l: &str| {
+                let t = l.trim_start();
+                let tok: String = t.chars().take_while(|c| is_word(*c)).collect();
+                (tok == name && t[tok.len()..].trim_start().starts_with([';', ':'])).then(|| l[..l.len() - t.len()].chars().count())
+            }
+        };
+        match target(ctx, &u, defs, files)? {
+            Target::File(f) => Some(place(f, 0, 0)),
+            Target::Def(id, _) => item_place(&id),
+            Target::Local(name, m, _) => local_place(ctx, m, &name).map(|(line, col)| Place { path: ctx.path.to_path_buf(), line, col }),
+            Target::Member(l, segs, name, _) => match (l, segs.as_slice()) {
+                (Local::Comp(id), []) => {
+                    let p = defs.part(&id)?;
+                    // an interface: where a composition declares it
+                    for def in p.lineage.iter().rev() {
+                        if let Some(pl) = in_item(def, &decl("iface", name.clone())) {
+                            return Some(pl);
+                        }
+                    }
+                    // a pin: in the KiCad part at the root of the composition
+                    let root = p.lineage.first()?;
+                    in_item(root, &decl("pin", name.clone())).or_else(|| item_place(root))
+                }
+                (Local::Comp(id), [iface]) => {
+                    let i = defs.part(&id)?.ifaces.iter().find(|i| i.name == *iface)?.iface.clone();
+                    in_item(&i, &signal_decl(name)).or_else(|| item_place(&i))
+                }
+                (Local::Bundle(i), []) => in_item(&i, &signal_decl(name)).or_else(|| item_place(&i)),
+                (Local::Mod(mid), []) => {
+                    let m = defs.module(&mid)?;
+                    let text = file_text(mid.0);
+                    port_place(&text, m, &name).map(|(line, col)| place(mid.0, line, col))
+                }
+                _ => None,
+            },
+        }
+    })
+    .flatten()
+}
+
+fn item_loc<'f>(files: &'f [SourceFile], id: &DefId) -> Option<&'f crate::parse::Loc> {
+    files[id.0].items.iter().find_map(|i| match i {
+        Item::Part(p) if p.name == id.1 => Some(&p.loc),
+        Item::Interface(x) if x.name == id.1 => Some(&x.loc),
+        Item::Module(m) if m.name == id.1 => Some(&m.loc),
+        _ => None,
+    })
+}
+
+/// Column of `word` as a whole word in `line`.
+fn find_word(line: &str, word: &str) -> Option<usize> {
+    let chars: Vec<char> = line.chars().collect();
+    let w: Vec<char> = word.chars().collect();
+    (0..chars.len().saturating_sub(w.len()) + 1).find(|&i| {
+        chars[i..].starts_with(&w)
+            && (i == 0 || !is_word(chars[i - 1]))
+            && chars.get(i + w.len()).is_none_or(|c| !is_word(*c))
+    })
+}
+
+/// A port in a module's header (which may span lines, up to its `{`).
+fn port_place(text: &str, m: &ModuleDef, name: &str) -> Option<(usize, usize)> {
+    for (i, l) in text.lines().enumerate().skip(m.loc.line - 1) {
+        let head = l.split('{').next().unwrap_or("");
+        let skip = if i == m.loc.line - 1 { head.find('(').map_or(head.len(), |p| p + 1) } else { 0 };
+        if let Some(c) = find_word(&head[skip..], name) {
+            return Some((i, head[..skip].chars().count() + c));
+        }
+        if l.contains('{') {
+            break;
+        }
+    }
+    None
+}
+
+/// Where a module-local name is declared: port, `net`, `x = ...`, `x: Part()`,
+/// or the first use of an implicit net.
+fn local_place(ctx: &Ctx, m: &ModuleDef, name: &str) -> Option<(usize, usize)> {
+    if m.ports.iter().any(|(p, _)| p == name) {
+        return port_place(ctx.text, m, name);
+    }
+    fn in_chain(c: &Chain, name: &str) -> Option<crate::parse::Loc> {
+        for e in &c.elems {
+            match e {
+                Elem::Call(Some(n), call) if n == name => return Some(call.loc.clone()),
+                Elem::Node(n) if n.base == name => return Some(n.loc.clone()),
+                Elem::Tuple(nodes, _) => {
+                    if let Some(n) = nodes.iter().find(|n| n.base == name) {
+                        return Some(n.loc.clone());
+                    }
+                }
+                Elem::Branch(b) => {
+                    if let Some(l) = in_chain(b, name) {
+                        return Some(l);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let loc = m.body.iter().find_map(|st| match st {
+        Stmt::Net(names, _) => names.iter().find(|(n, _)| n == name).map(|(_, l)| l.clone()),
+        Stmt::Bind(n, _, l) if n == name => Some(l.clone()),
+        Stmt::Chain(c) => in_chain(c, name),
+        _ => None,
+    })?;
+    let l = loc.line - 1;
+    // `x: Part()` points at the callee: look for the name on that line
+    let col = find_word(line_of(ctx.text, l), name).unwrap_or(loc.col - 1);
+    Some((l, col))
 }
 
 fn describe(defs: &Defs, id: &DefId, k: Kind) -> String {

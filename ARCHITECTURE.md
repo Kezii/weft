@@ -50,7 +50,7 @@ Two ways to use it:
 | `weft/py/netlist.py` | reads a `kicadsexpr` netlist |
 | `weft/py/netdiff.py` | netlist comparison up to designators and net names |
 | `weft/src/lsp.rs` | `weft lsp`: language server protocol (diagnostics on unsaved buffers, requests) |
-| `weft/src/ide.rs` | completion and hover: context from the text, meaning from `elab`'s name resolution |
+| `weft/src/ide.rs` | completion, hover, go to definition: context from the text, meaning from `elab`'s name resolution |
 | `editors/` | editor support: tree-sitter grammar, Zed extension (see `editors/README.md`) |
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |
@@ -102,9 +102,13 @@ rebuilding `weft`.
 - `kicad/<Lib>.weft`: converted stock KiCad libraries. `use kicad::Device;`
   converts on first use; `weft lib sync` converts all of them (223 libraries,
   22 808 symbols, ~2 minutes, all load);
-- `kicad/local/<path fingerprint>/<Lib>.weft`: project-local libraries
-  (`[libs]` in Weft.toml or the project's `sym-lib-table`), re-converted when
-  the `.kicad_sym` changes. This is how easyeda2kicad output works out of the box.
+- `kicad/local/<content fingerprint>/<Lib>.weft`: project-local libraries
+  (`[libs]` in Weft.toml or the project's `sym-lib-table`), keyed by the
+  `.kicad_sym` content (an edit gets a new conversion, copies share one). This
+  is how easyeda2kicad output works out of the box.
+- converted libraries and `std/` files are read-only (go to definition opens
+  them); `<Lib>.weft.stamp` holds the converter's fingerprint, and a library
+  converted by another version of the converter is converted again on use.
 
 ## Weft.toml
 

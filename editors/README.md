@@ -18,6 +18,12 @@ The language server is part of the `weft` binary (`weft lsp`, stdio):
 - **hover**: a part with its symbol, composition, fields, pins, interfaces
   and datasheet; a part call with its `bom.csv` row; a pin, interface or
   signal; a module's signature.
+- **go to definition**, into the sources like in Rust: a part, module or
+  interface in the project, in the standard library (`std::iface`) or in a
+  converted KiCad library; `u.VDD5` to the pin in the KiCad part, `u.i2c` to
+  the `iface` that declares it, `u.i2c.scl` or `a.p` to the signal in the
+  interface; ports, nets and components to their declaration; `use` paths to
+  the file or item. Library and std files are read-only: they are generated.
 
 While the line being typed does not parse, the server resolves names on the
 buffer without that line, or on the last version of the file that loaded.

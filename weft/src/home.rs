@@ -45,6 +45,45 @@ fn script_dir() -> Result<PathBuf, Error> {
     Ok(dir)
 }
 
+/// Generated files (std, converted libraries) are read-only: go to definition
+/// opens them in the editor, and an edit there would silently change what
+/// the compiler sees. They are regenerated, never edited.
+fn read_only(p: &Path) {
+    if let Ok(m) = std::fs::metadata(p) {
+        let mut perm = m.permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(p, perm).ok();
+    }
+}
+
+/// Fingerprint of the converter: a converted library made by another version
+/// is stale. Stored next to it as `<Lib>.weft.stamp`.
+fn converter_stamp() -> String {
+    let conv = ["sexpr.py", "symlib.py", "kicad2weft.py"];
+    let h = fnv(SCRIPTS.iter().filter(|(n, _)| conv.contains(n)).flat_map(|(n, s)| n.bytes().chain(s.bytes())));
+    format!("{h:016x}")
+}
+
+fn stamp_path(file: &Path) -> PathBuf {
+    let mut s = file.as_os_str().to_owned();
+    s.push(".stamp");
+    PathBuf::from(s)
+}
+
+fn converted_by_this_version(file: &Path) -> bool {
+    std::fs::read_to_string(stamp_path(file)).is_ok_and(|s| s.trim() == converter_stamp())
+}
+
+fn mark_converted(file: &Path) {
+    read_only(file);
+    std::fs::write(stamp_path(file), converter_stamp()).ok();
+}
+
+/// Removes a generated file before regenerating it (it is read-only).
+fn remove_generated(p: &Path) {
+    std::fs::remove_file(p).ok();
+}
+
 /// Runs an embedded script; returns whether it succeeded.
 pub fn python(script: &str, args: &[String]) -> Result<bool, Error> {
     let dir = script_dir()?;
@@ -123,6 +162,7 @@ pub fn std_file(name: &str) -> Result<PathBuf, Error> {
     if !file.exists() {
         mkdir(&dir)?;
         std::fs::write(&file, text).map_err(|e| Error::bare(format!("{}: {e}", file.display())))?;
+        read_only(&file);
     }
     Ok(file)
 }
@@ -131,31 +171,30 @@ pub fn std_file(name: &str) -> Result<PathBuf, Error> {
 pub fn kicad_lib(nick: &str, force: bool) -> Result<PathBuf, Error> {
     let dir = home().join("kicad");
     let file = dir.join(format!("{nick}.weft"));
-    if force || !file.exists() {
+    if force || !file.exists() || !converted_by_this_version(&file) {
         mkdir(&dir)?;
         eprintln!("   converting KiCad library `{nick}` -> {}", file.display());
+        remove_generated(&file);
         let ok = python("kicad2weft.py", &["--lib".into(), nick.into(), "-o".into(), file.display().to_string()])?;
         if !ok {
             return Err(Error::bare(format!("converting library `{nick}` failed")));
         }
+        mark_converted(&file);
     }
     Ok(file)
 }
 
 /// Project-local library ([libs] in Weft.toml, project sym-lib-table): converted
-/// into WEFT_HOME/kicad/local/<path fingerprint>/ and re-converted whenever the
-/// .kicad_sym is newer than the conversion.
+/// into WEFT_HOME/kicad/local/<content fingerprint>/. Keyed by content, not by
+/// path: copies of a project share one conversion, and an edited .kicad_sym
+/// gets a new one.
 pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
     let abs = sym.canonicalize().map_err(|e| Error::bare(format!("library `{nick}`: {}: {e}", sym.display())))?;
-    let h = fnv(abs.to_string_lossy().bytes());
+    let bytes = std::fs::read(&abs).map_err(|e| Error::bare(format!("library `{nick}`: {}: {e}", abs.display())))?;
+    let h = fnv(nick.bytes().chain(bytes.iter().copied()));
     let dir = home().join("kicad").join("local").join(format!("{h:016x}"));
     let file = dir.join(format!("{nick}.weft"));
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified());
-    let stale = match (modified(&file), modified(&abs)) {
-        (Ok(out), Ok(src)) => src > out,
-        _ => true,
-    };
-    if stale {
+    if !file.exists() || !converted_by_this_version(&file) {
         mkdir(&dir)?;
         eprintln!("   converting local library `{nick}` ({})", abs.display());
         let args = [
@@ -166,9 +205,11 @@ pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
             "-o".into(),
             file.display().to_string(),
         ];
+        remove_generated(&file);
         if !python("kicad2weft.py", &args)? {
             return Err(Error::bare(format!("converting local library `{nick}` failed")));
         }
+        mark_converted(&file);
     }
     Ok(file)
 }

@@ -17,10 +17,10 @@ use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _,
     PublishDiagnostics,
 };
-use lsp_types::request::{Completion, HoverRequest, Request as _};
+use lsp_types::request::{Completion, GotoDefinition, HoverRequest, Request as _};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionList, CompletionOptions, CompletionParams, CompletionResponse,
-    CompletionTextEdit, Diagnostic, DiagnosticSeverity, Hover, HoverContents, HoverParams, HoverProviderCapability,
+    CompletionTextEdit, Diagnostic, GotoDefinitionParams, GotoDefinitionResponse, Location, OneOf, DiagnosticSeverity, Hover, HoverContents, HoverParams, HoverProviderCapability,
     InitializeParams, MarkupContent, MarkupKind, Position, PublishDiagnosticsParams, Range, ServerCapabilities,
     TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
 };
@@ -50,6 +50,7 @@ pub fn run() -> Result<(), Error> {
             ..Default::default()
         }),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
         ..Default::default()
     };
     let params = conn.initialize(serde_json::to_value(caps).unwrap()).map_err(|e| err(&e))?;
@@ -89,6 +90,8 @@ impl Server {
         let result = match req.method.as_str() {
             Completion::METHOD => serde_json::from_value::<CompletionParams>(req.params)
                 .map(|p| serde_json::to_value(self.completion(p)).unwrap()),
+            GotoDefinition::METHOD => serde_json::from_value::<GotoDefinitionParams>(req.params)
+                .map(|p| serde_json::to_value(self.definition(p)).unwrap()),
             HoverRequest::METHOD => {
                 serde_json::from_value::<HoverParams>(req.params).map(|p| serde_json::to_value(self.hover(p)).unwrap())
             }
@@ -169,6 +172,17 @@ impl Server {
             })
             .collect();
         Some(CompletionResponse::List(CompletionList { is_incomplete: c.incomplete, items }))
+    }
+
+    fn definition(&mut self, p: GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
+        let pos = p.text_document_position_params.position;
+        let uri = p.text_document_position_params.text_document.uri;
+        let place = self.ide_ctx(&uri, pos, ide::definition)??;
+        let text = self.text(&place.path);
+        let line = text.lines().nth(place.line).unwrap_or("");
+        let at = Position::new(place.line as u32, utf16_col(line, place.col));
+        let uri = Url::from_file_path(&place.path).ok()?;
+        Some(GotoDefinitionResponse::Scalar(Location { uri, range: Range { start: at, end: at } }))
     }
 
     fn hover(&mut self, p: HoverParams) -> Option<Hover> {

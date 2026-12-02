@@ -59,8 +59,8 @@ are in `open-questions.md`.
 - [x] Error-tolerant lexer and parser (`rustc_lexer`, recovery, all errors).
 - [ ] Keep comments in the token stream (formatter, doc comments on parts).
 - [x] LSP: diagnostics, completion, hover; tree-sitter grammar; Zed extension.
-- [ ] LSP: go to definition (into converted libraries too), find references,
-      rename, signature help in module calls.
+- [x] LSP: go to definition (project, std, converted libraries, pins, signals).
+- [ ] LSP: find references, rename, signature help in module calls.
 - [ ] `weft fmt`.
 - [ ] `.kicad_sch` → `.weft` import of whole schematics.
 - [ ] Port the Python KiCad I/O to Rust if the python3 dependency becomes a problem.

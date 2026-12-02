@@ -159,6 +159,48 @@ has('hover on a part call shows its bom.csv row', h, ['bom.csv', 'Resistor_SMD:R
 h = hover('mux.host_tx ~ host_tx;', 'host_tx', 4)
 has('hover on a part interface', h, ['TXp', 'TXn'])
 
+# ---- go to definition: (anchor line, word on it, offset in the word) -> where
+# it lands: file name and the text at the target position
+
+
+def goto(anchor, needle, offset=0, source=None):
+    src = source or text
+    lines = src.split('\n')
+    i = next(k for k, l in enumerate(lines) if anchor in l)
+    col = lines[i].index(needle) + offset
+    send('textDocument/didChange', {'textDocument': {'uri': usb.as_uri(), 'version': 20}, 'contentChanges': [{'text': src}]})
+    send('textDocument/definition', {'textDocument': {'uri': usb.as_uri()}, 'position': {'line': i, 'character': col}}, request=True)
+    r = response()
+    if not r:
+        return None, ''
+    path = pathlib.Path(r['uri'][len('file://'):])
+    line = path.read_text().split('\n')[r['range']['start']['line']]
+    return path.name, line[r['range']['start']['character']:]
+
+
+def lands(name, got, file, starts):
+    f, at = got
+    if f != file or not at.startswith(starts):
+        print(f'FAIL  lsp: {name}: expected {file} at `{starts}`, got {f} at `{at[:50]}`')
+        sys.exit(1)
+    print(f'ok    lsp: {name}')
+
+
+lands('definition of a project part', goto('u = Tpd4e05();', 'Tpd4e05'), 'usb_c.weft', 'Tpd4e05 = TPD4E05U06DQA')
+lands('into a converted KiCad library', goto('part Tpd4e05 = TPD4E05U06DQA', 'TPD4E05U06DQA'), 'Power_Protection.weft', 'TPD4E05U06DQA = kicad')
+lands('into the standard library', goto('module AcCouple(a: DiffPair', 'DiffPair'), 'iface.weft', 'DiffPair {')
+lands('a pin, in the KiCad part', goto('u.VDD5 ~ vbus;', 'VDD5'), 'easyeda2kicad.weft', 'VDD5 ')
+lands('a pin written as a string', goto('INT_N/OUT3"]', 'INT_N', 2), 'easyeda2kicad.weft', 'INT_N/OUT3')
+lands('a part interface, where it is declared', goto('v1v8 -- R(4.7k) -- u.i2c;', 'i2c'), 'usb_c.weft', 'i2c     : I2c')
+lands('a signal, in the std interface', goto('a.p ~ b.p;', 'a.p', 2, text.replace('  a -- C(100nF) -- b;', '  a.p ~ b.p;')),
+      'iface.weft', 'p;')
+lands('a port', goto('u.VDD5 ~ vbus;', 'vbus'), 'usb_c.weft', 'vbus, v3v3')
+lands('a declared net', goto('j.VBUS ~ VBUS;', 'VBUS;'), 'usb_c.weft', 'VBUS;')
+lands('a component', goto('Hd3ss3220Config(mux,', 'mux'), 'usb_c.weft', 'mux = Hd3ss3220')
+lands('a library in `use`', goto('use kicad::Device::{', 'Device'), 'Device.weft', '')
+lands('an item in `use`', goto('use kicad::Device::{', 'D_TVS'), 'Device.weft', 'D_TVS = kicad')
+lands('a module', goto('Esd2Pairs(j.tx1, j.rx1, GND);', 'Esd2Pairs'), 'usb_c.weft', 'Esd2Pairs(x')
+
 send('shutdown', None, request=True)
 recv()
 send('exit', None)
