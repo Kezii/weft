@@ -509,8 +509,9 @@ name (see open question Q7).
 ## 11. Project and board
 
 Project settings live in `Weft.toml` (see `weft/src/manifest.rs`): source,
-top module, output path, KiCad root for sheets, designator base, local
-libraries, tests against reference schematics.
+top module, output path, designator base, modules written as sheets for a
+KiCad project (`[sheets]`: unannotated, KiCad numbers them, no `weft.lock`),
+local libraries, tests against reference schematics.
 
 Board-level settings (not implemented):
 

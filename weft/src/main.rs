@@ -25,7 +25,7 @@ weft — electrical schematics as code, compiled to KiCad
 USAGE
   weft new NAME                    create a project (NAME/Weft.toml, NAME/main.weft)
   weft build                       build the project: .kicad_sch and .net
-  weft build FILE.weft -o OUT.kicad_sch [-s SYMBOLS]... [--top MODULE] [--root ROOT.kicad_sch]
+  weft build FILE.weft -o OUT.kicad_sch [-s SYMBOLS]... [--top MODULE]
   weft check [FILE.weft]           run all checks
   weft bom [-o OUT.csv] [--format generic|jlcpcb]
                                    export the BOM table; a component without a
@@ -50,6 +50,8 @@ Manufacturing data (footprint, LCSC, MPN, ...) stays out of the source, in the
 project's bom.weft: `bom { C0805(10uF) { LCSC = \"C15850\"; } R { ... } }`.
 Designators are kept in weft.lock, keyed by what each component connects, so
 reordering the source does not renumber anything; delete it to renumber.
+Inside a KiCad project, [sheets] in Weft.toml writes modules as sheets for
+KiCad to place and annotate (examples/kicad_project_integration).
 Global directory: $WEFT_HOME, default /tmp/weft. Requires python3 and kicad-cli.
 ";
 
@@ -109,7 +111,8 @@ struct Build<'a> {
     opts: Options,
     symbols: Vec<String>,
     out: PathBuf,
-    root: Option<PathBuf>,
+    /// A sheet for a KiCad project ([sheets]): provisional designators.
+    sheet: bool,
     /// Where the IR goes (target/), so that `out` can live next to a KiCad project.
     work: &'a Path,
 }
@@ -129,12 +132,14 @@ fn build(b: &Build) -> Result<(), Error> {
         a.push("-s".into());
         a.push(s.clone());
     }
-    if let Some(r) = &b.root {
-        a.push("--root".into());
-        a.push(r.display().to_string());
+    if b.sheet {
+        a.push("--sheet".into());
     }
     if !home::python("ir2sch.py", &a)? {
         return Err(Error::bare("schematic generation failed"));
+    }
+    if b.sheet {
+        return Ok(()); // unannotated: a netlist means nothing before KiCad numbers it
     }
     home::export_net(&b.out, &b.work.join(format!("{stem}.net")))
 }
@@ -158,6 +163,11 @@ fn netdiff(a: &Path, b: &Path, extra: &[&str]) -> Result<bool, Error> {
     let mut v = vec![a.display().to_string(), b.display().to_string()];
     v.extend(extra.iter().map(|s| s.to_string()));
     home::python("netdiff.py", &v)
+}
+
+/// Options for a module of `[sheets]`: no weft.lock, KiCad annotates.
+fn sheet_opts(p: &Project) -> Result<Options, Error> {
+    Ok(Options { lock: None, ref_base: 0, ..project_opts(p, false)? })
 }
 
 /// `write`: update weft.lock (build, check) or only read it.
@@ -187,10 +197,10 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 &dir.join("Weft.toml"),
                 &format!(
                     "[package]\nname = \"{name}\"\nsource = \"main.weft\"\n\
-                     # Inside a KiCad project: write the sheet there and use it from the root.\n\
-                     # out      = \"../{name}.kicad_sch\"\n\
-                     # root     = \"../board.kicad_sch\"\n\
-                     # ref_base = 100                    # designators from R101, C101, ...\n\n\
+                     # Inside a KiCad project, modules written as sheets for KiCad to place\n\
+                     # and annotate (then no top is built unless `top` or `out` is set).\n\
+                     # [sheets]\n\
+                     # Main = \"../{name}.kicad_sch\"\n\n\
                      # Footprints and other manufacturing fields go in bom.weft; `weft bom`\n\
                      # exports the table and fails if a component lacks a required field.\n\
                      # [bom]\n# required = [\"footprint\", \"LCSC\"]\n\n\
@@ -208,7 +218,6 @@ fn run(mut args: Args) -> Result<bool, Error> {
         "build" => {
             let out = args.opt("-o")?;
             let top = args.opt("--top")?;
-            let root = args.opt("--root")?;
             let syms = args.opts("-s")?;
             match args.pos() {
                 Some(src) => {
@@ -221,7 +230,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                         opts: Options::default(),
                         symbols: syms,
                         out: out.clone(),
-                        root: root.map(PathBuf::from),
+                        sheet: false,
                         work: &work,
                     })?;
                     println!("   wrote {}", out.display());
@@ -231,24 +240,39 @@ fn run(mut args: Args) -> Result<bool, Error> {
                     let p = Project::find()?;
                     let mut symbols = p.symbol_sources()?;
                     symbols.extend(syms);
-                    let out = out.map(PathBuf::from).unwrap_or_else(|| p.out());
                     let target = p.target();
-                    build(&Build {
-                        src: p.path(&p.m.package.source),
-                        top: top.or(p.m.package.top.clone()),
-                        opts: project_opts(&p, true)?,
-                        symbols,
-                        out: out.clone(),
-                        root: root.map(PathBuf::from).or(p.m.package.root.as_ref().map(|r| p.path(r))),
-                        work: &target,
-                    })?;
-                    println!("   wrote {}", out.display());
+                    if p.builds_top() || top.is_some() || out.is_some() {
+                        let out = out.map(PathBuf::from).unwrap_or_else(|| p.out());
+                        build(&Build {
+                            src: p.path(&p.m.package.source),
+                            top: top.or(p.m.package.top.clone()),
+                            opts: project_opts(&p, true)?,
+                            symbols: symbols.clone(),
+                            out: out.clone(),
+                            sheet: false,
+                            work: &target,
+                        })?;
+                        println!("   wrote {}", out.display());
+                    }
+                    for (module, file) in p.sheets() {
+                        build(&Build {
+                            src: p.path(&p.m.package.source),
+                            top: Some(module),
+                            opts: sheet_opts(&p)?,
+                            symbols: symbols.clone(),
+                            out: file.clone(),
+                            sheet: true,
+                            work: &target.join("sheets"),
+                        })?;
+                        println!("   wrote {} (sheet: annotate it in KiCad)", file.display());
+                    }
                 }
             }
         }
 
         "check" | "ir" => {
             let top = args.opt("--top")?;
+            let from_project = args.v.is_empty();
             let (src, top, opts) = match args.pos() {
                 Some(s) => (PathBuf::from(s), top, Options::default()),
                 None => {
@@ -257,12 +281,21 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 }
             };
             args.done()?;
-            let d = compile::compile(&src, top.as_deref(), &opts)?;
-            if cmd == "ir" {
-                print!("{}", d.to_json());
-            } else {
-                println!("   ok {}", src.display());
+            let project = if from_project { Some(Project::find()?) } else { None };
+            if project.as_ref().is_none_or(|p| p.builds_top() || top.is_some() || cmd == "ir") {
+                let d = compile::compile(&src, top.as_deref(), &opts)?;
+                if cmd == "ir" {
+                    print!("{}", d.to_json());
+                    return Ok(true);
+                }
             }
+            // the modules of [sheets], each on its own
+            if let Some(p) = &project {
+                for (module, _) in p.sheets() {
+                    compile::compile(&src, Some(&module), &sheet_opts(p)?)?;
+                }
+            }
+            println!("   ok {}", src.display());
         }
 
         "bom" => {
@@ -275,6 +308,11 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 Some(f) => return Err(Error::bare(format!("unknown BOM format `{f}` (generic, jlcpcb)"))),
             };
             let p = Project::find()?;
+            if !p.builds_top() {
+                return Err(Error::bare(
+                    "with [sheets] only, KiCad owns the project: export the BOM from KiCad (`weft check` checks the required fields)",
+                ));
+            }
             let opts = project_opts(&p, false)?;
             let d = compile::compile(&p.path(&p.m.package.source), p.m.package.top.as_deref(), &opts)?;
             if !d.bom_missing.is_empty() {
@@ -311,7 +349,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                             opts,
                             symbols: p.symbol_sources()?,
                             out: out.clone(),
-                            root: None,
+                            sheet: false,
                             work: &dir,
                         })
                     })

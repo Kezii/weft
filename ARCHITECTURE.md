@@ -21,11 +21,17 @@ but not meant to be read. Symbols on a grid, no wires, one label on every pin.
 
 Two ways to use it:
 
-- **Whole schematic in weft.** `weft build` writes a standalone `.kicad_sch`.
-- **weft sheets inside a KiCad project.** A weft module becomes a sheet of a
-  hand-drawn root schematic: its ports become hierarchical labels (sheet pins
-  in KiCad), and `root` in Weft.toml makes weft write symbol instances for the
-  sheet path(s) found in the root, so designators survive. See
+- **weft is the schematic.** No Eeschema: `weft build` writes a standalone
+  `.kicad_sch` for pcbnew, and weft owns the designators (`weft.lock`, keyed
+  by what each component connects, so a change in the source does not
+  shuffle the PCB).
+- **weft inside a KiCad project** (`[sheets]` in Weft.toml). KiCad owns the
+  project and its numbering; weft supplies blocks, like a package manager:
+  each listed module is written, flattened, to its own file (ports as
+  hierarchical labels, i.e. sheet pins), unannotated (`R?`), for KiCad to
+  place and annotate. Symbol UUIDs follow the component's identity, so the
+  PCB stays linked across builds; re-annotate after a change. `weft check`
+  checks every sheet module, `[bom] required` included. See
   `examples/kicad_project_integration/`.
 
 ## Layout
@@ -46,7 +52,7 @@ Two ways to use it:
 | `weft/py/sexpr.py` | KiCad S-expression parser/printer |
 | `weft/py/symlib.py` | symbol resolution (`Lib:Sym`), `extends` flattening, pins |
 | `weft/py/kicad2weft.py` | KiCad symbols → `part` definitions |
-| `weft/py/ir2sch.py` | IR → `.kicad_sch` (labels, hierarchical labels, instances for a root) |
+| `weft/py/ir2sch.py` | IR → `.kicad_sch` (labels, hierarchical labels; `--sheet`: unannotated, UUIDs by identity); never overwrites a schematic weft did not generate |
 | `weft/py/netlist.py` | reads a `kicadsexpr` netlist |
 | `weft/py/netdiff.py` | netlist comparison up to designators and net names |
 | `weft/src/lsp.rs` | `weft lsp`: language server protocol (diagnostics on unsaved buffers, requests) |
@@ -92,7 +98,8 @@ rebuilding `weft`.
 - `ports`: nets that are ports of the top module → hierarchical labels.
 - `path` is the component's identity (spec §10), the key of `weft.lock`;
   KiCad UUIDs are a hash of `ref` (same source and lock → byte-identical
-  schematic, and the PCB link follows the locked designator).
+  schematic, and the PCB link follows the locked designator); for a sheet
+  (`[sheets]`, unannotated) a hash of `path`.
 - `symbol_pins`: the pins the weft part declares; `ir2sch` checks them against
   the KiCad symbol and fails if they differ (stale conversion).
 
@@ -115,7 +122,7 @@ rebuilding `weft`.
 ## Weft.toml
 
 See the doc comment in `weft/src/manifest.rs`. Keys: `[package]` name,
-source, top, symbols, out, root, ref_base; `[libs]`; `[bom]` file, required, out;
+source, top, symbols, out, ref_base; `[sheets]` module = file; `[libs]`; `[bom]` file, required, out;
 `[[test]]` name, reference, source, top, names, strict_pins, footprints.
 
 ## weft.lock
@@ -216,11 +223,11 @@ bookkeeping of the USB-C bench; the BOM file from footprint-only parts
 - **Do not edit** reference schematics under `examples/*/tests/`: they are
   hand-drawn references provided by the user.
 - **Build outputs** go to `$WEFT_HOME/target/<name>-<fingerprint>/`, never into
-  the repository. Generated files that are committed: a sheet that a KiCad
-  project includes (`out` in Weft.toml, e.g.
-  `examples/kicad_project_integration/board/dcdc.kicad_sch`), which the KiCad project needs;
-  `weft.lock`, which is project state (`tests/run.sh` checks it is up to
-  date). The BOM table (`weft bom`) is an output like the others.
+  the repository. Generated files that are committed: the sheets that a KiCad
+  project includes (`[sheets]` in Weft.toml, e.g.
+  `examples/kicad_project_integration/board/dcdc.kicad_sch`), which the KiCad
+  project needs; `weft.lock`, which is project state (`tests/run.sh` checks
+  both are up to date). The BOM table (`weft bom`) is an output like the others.
 - **Grammar changes** touch three places: `parse.rs` (the reference), the
   tree-sitter grammar in `editors/tree-sitter-weft/` (regenerate with
   `tools/tree-sitter.sh generate`, commit, `editors/zed/update-grammar.sh`;

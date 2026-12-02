@@ -1,7 +1,7 @@
 // dcdc.weft — 12 V -> 3.3 V buck on TPS563200, used as a sheet of a
 // hand-drawn KiCad root schematic (../board/board.kicad_sch).
 //
-// The ports of the top module (VIN, VOUT, GND) become hierarchical labels:
+// The ports of Buck (VIN, VOUT, GND) become hierarchical labels:
 // in KiCad they show up as the pins of the sheet.
 
 use kicad::Device::{R, C, L};

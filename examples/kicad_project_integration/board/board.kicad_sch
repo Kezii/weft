@@ -5,7 +5,7 @@
 	(uuid "0ebb73b8-d003-54fa-bc18-26535fd3b9b1")
 	(paper "A4")
 	(title_block
-		(title "board: hand-drawn root with a weft sheet")
+		(title "board: hand-drawn root, the weft sheet used twice")
 	)
 	(lib_symbols
 		(symbol "Connector_Generic:Conn_01x02"
@@ -413,6 +413,182 @@
 			(justify left bottom)
 		)
 		(uuid "95c7b00d-c5b3-5299-af8e-b27df7016d95")
+	)
+	(symbol
+		(lib_id "Connector_Generic:Conn_01x02")
+		(at 180.34 93.98 0)
+		(unit 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(uuid "1c16eab9-62cf-53a5-9158-aa4ccb367445")
+		(property "Reference" "J3"
+			(at 180.34 88.9 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "VOUT 3V3 AUX"
+			(at 180.34 101.6 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical"
+			(at 180.34 93.98 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(hide yes)
+			)
+		)
+		(pin "1"
+			(uuid "27933b89-4c29-553c-bd22-691ccd2efcc3")
+		)
+		(pin "2"
+			(uuid "dcdd48d6-10ec-5e6d-a85f-001be5846883")
+		)
+		(instances
+			(project "board"
+				(path "/0ebb73b8-d003-54fa-bc18-26535fd3b9b1"
+					(reference "J3")
+					(unit 1)
+				)
+			)
+		)
+	)
+	(label "VOUT_AUX"
+		(at 175.26 93.98 180)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "7da3d355-37f0-5740-b48c-5a7530845d63")
+	)
+	(label "GND"
+		(at 175.26 96.52 180)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "b4eb6cc3-563f-51ee-81b4-5e57099628e2")
+	)
+	(sheet
+		(at 101.6 88.9)
+		(size 30.48 25.4)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(fields_autoplaced yes)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "101f8c3e-0c02-5f31-8d83-e294e8cb27ea")
+		(property "Sheetname" "dcdc_aux"
+			(at 101.6 88.1 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "dcdc.kicad_sch"
+			(at 101.6 115.1 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(pin "VIN" passive
+			(at 101.6 93.98 180)
+			(uuid "ff2954aa-0f07-5b2e-bda2-dd76cffbac4c")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(pin "GND" passive
+			(at 101.6 99.06 180)
+			(uuid "3e19b123-a9e8-5bbe-a979-1821dc6a34d8")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(pin "VOUT" passive
+			(at 132.08 93.98 0)
+			(uuid "8b503d09-cae8-5c79-ad49-96596da472ff")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify right)
+			)
+		)
+		(instances
+			(project "board"
+				(path "/0ebb73b8-d003-54fa-bc18-26535fd3b9b1"
+					(page "3")
+				)
+			)
+		)
+	)
+	(label "VIN"
+		(at 101.6 93.98 180)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "95b81d1a-b021-54ed-a6d3-e30b559e1e18")
+	)
+	(label "GND"
+		(at 101.6 99.06 180)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right bottom)
+		)
+		(uuid "036a25fc-7cb7-5280-81f1-bc5600c5d8a8")
+	)
+	(label "VOUT_AUX"
+		(at 132.08 93.98 0)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left bottom)
+		)
+		(uuid "b169da9b-c1e4-5b03-800c-5a0fff1f68d4")
 	)
 	(sheet_instances
 		(path "/"

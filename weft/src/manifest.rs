@@ -7,8 +7,10 @@
 //! top      = "UsbCPort"              # default: Main, else the last module of the source file
 //! symbols  = ["../usb_c.kicad_sch"]  # extra symbol sources (.kicad_sym / .kicad_sch)
 //! out      = "../board/usb_c.kicad_sch"  # default: <target>/<name>.kicad_sch (target is under $WEFT_HOME)
-//! root     = "../board/board.kicad_sch"  # KiCad root schematic that uses `out` as a sheet
 //! ref_base = 300                     # designators start at R301, C301, ...
+//!
+//! [sheets]                           # weft inside a KiCad project: modules written as sheets
+//! Buck = "../board/buck.kicad_sch"   # for KiCad to place and annotate (no top built, see below)
 //!
 //! [libs]                             # project-local KiCad libraries: `use kicad::easyeda2kicad;`
 //! easyeda2kicad = "lib/easyeda2kicad.kicad_sym"
@@ -28,6 +30,13 @@
 //!
 //! A KiCad project `sym-lib-table` next to Weft.toml is read too; `[libs]`
 //! entries win over it.
+//!
+//! Two ways to use weft. Without `[sheets]`, weft is the schematic: `weft
+//! build` writes the top module to `out`, for pcbnew, with designators kept in
+//! weft.lock. With `[sheets]`, KiCad owns the project: each listed module is
+//! written, flattened, to its file, with provisional designators, and KiCad
+//! annotates it where it is placed. The top is then built only if `top` or
+//! `out` is set.
 
 use crate::parse::Error;
 use serde::Deserialize;
@@ -40,6 +49,8 @@ pub struct Manifest {
     pub package: Package,
     #[serde(default)]
     pub libs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub sheets: BTreeMap<String, String>,
     #[serde(default)]
     pub bom: Bom,
     #[serde(default)]
@@ -80,7 +91,6 @@ pub struct Package {
     #[serde(default)]
     pub symbols: Vec<String>,
     pub out: Option<String>,
-    pub root: Option<String>,
     #[serde(default)]
     pub ref_base: usize,
 }
@@ -155,6 +165,17 @@ impl Project {
             Some(o) => self.path(o),
             None => self.target().join(format!("{}.kicad_sch", self.m.package.name)),
         }
+    }
+
+    /// `[sheets]`: (module, file).
+    pub fn sheets(&self) -> Vec<(String, PathBuf)> {
+        self.m.sheets.iter().map(|(m, f)| (m.clone(), self.path(f))).collect()
+    }
+
+    /// Whether `weft build` writes the top module: always without `[sheets]`,
+    /// with them only if `top` or `out` asks for it.
+    pub fn builds_top(&self) -> bool {
+        self.m.sheets.is_empty() || self.m.package.top.is_some() || self.m.package.out.is_some()
     }
 
     pub fn bom(&self) -> crate::bom::Config {
