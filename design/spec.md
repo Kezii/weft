@@ -8,9 +8,8 @@ real use cases that do not fit reopen the design (`design/open-questions.md`).
 - One mechanism for definitions: **composition** (`=`, `+`). No classes, no
   traits, no `chip`, `series`, `pintype`.
 - Pin types are not built into the compiler: they live in `std/core.weft`.
-- **`mpn`** is the last level of every component, the physical part.
-  Distributor codes (LCSC, DigiKey, …) attach to the `mpn`; distributors are
-  declared with `supplier`, not built in.
+- Manufacturing data (MPN, distributor codes, footprints that are not a
+  design choice) is out of the language: it lives in `bom.csv` (§5).
 
 Principles:
 
@@ -20,8 +19,8 @@ Principles:
 4. **The compiler checks, it does not choose** (v1 is manual; see `TODO.md`).
 5. **Names only where they are needed.**
 
-Definition keywords: `enum`, `pin`, `part`, `package`, `mpn`, `supplier`,
-`interface`, `module`. Plus `net`, `resolve`, `board`.
+Definition keywords: `enum`, `pin`, `part`, `package`, `interface`,
+`module`. Plus `net`, `board`.
 
 ---
 
@@ -161,7 +160,8 @@ number; for a chip the package maps names to pads (§4.2).
 
 In practice most parts come from KiCad: `use kicad::Device;` provides
 `part R = kicad "Device:R" { ... }` with pins taken from the symbol, and a
-project refines them (`part R0402 = R { footprint = "..."; }`).
+project uses them as they are (footprints in `bom.csv`, §5) or refines them
+where the package is a design decision (`part C0805 = C { footprint = "..."; }`).
 
 ### 4.2 Chips: die, package
 
@@ -198,79 +198,42 @@ every symbol pin exists in the die. Die pins missing from the package are
   `if mcu.VBAT.bonded { ... }`.
 - `for pad in mcu.VDD.pads { ... }` iterates over the physical pads of a pin.
 
-## 5. From generic to physical part: `mpn`, `supplier`, `resolve`
+## 5. Manufacturing data: `bom.csv` (implemented)
 
-A component's hierarchy always ends with an `mpn`:
-
-```
-R  →  R_UniRoyal_0402 (package, tolerance)  →  mpn "0402WGF1002TCE" (10k)
-STM32F103_MD (die)  →  STM32F103C8T6 (package)  →  mpn "STM32F103C8T6"
-                                                 →  mpn "STM32F103C8T6TR" (reel)
-```
-
-### 5.1 `mpn`
+The source describes the circuit: parts, values, connections, and the design
+decisions that make it work. What is needed only to buy and place it
+(footprint when it is not a design choice, MPN, distributor codes) lives in
+the project's `bom.csv`, one row per **group** = (weft part, value):
 
 ```
-mpn "STM32F103C8T6" by "STMicroelectronics" = STM32F103C8T6 {
-  lcsc = "C8734";
-}
-mpn "STM32F103C8T6TR" by "STMicroelectronics" = STM32F103C8T6 {
-  packaging = reel;
-}
+part,value,qty,refs,footprint,LCSC
+C,100nF,6,C1 C2 C3 C4 C5 C6,Capacitor_SMD:C_0402_1005Metric,C1525
+C0805,22uF,2,C205 C206,Capacitor_SMD:C_0805_2012Metric,
+R,4.7k,2,R4 R5,,
 ```
 
-An `mpn` is a composition like any other, with two differences: it must be
-**complete** (no required field without a value), and fields named after a
-`supplier` are **that distributor's codes**.
+- `part`, `value` are the key; `qty`, `refs` are written by the compiler.
+  Every other column is a part field: its cells go onto every component of
+  the group and from there into the KiCad schematic (`LCSC` for JLCPCB).
+- **The source wins.** A package that is a design decision stays in the
+  source: `part C0805 = C { footprint = "..."; }` (a 22uF 0402 loses most of
+  its capacitance at 12 V), or once on an instance, `C(22uF, footprint = "...")`.
+  When every component of a group gets a field from the source, its cell is a
+  copy that the compiler rewrites; when only some do, the cell applies to the
+  others.
+- **Merging** (`weft build`, `weft check`): new groups get a row with empty
+  cells, the holes to fill, reported as a warning; rows are sorted by key;
+  columns from `[bom] columns` in Weft.toml are added; the header's separator
+  (`,` `;` tab) is accepted. Hand-written cells and columns are never lost: a
+  row whose group is gone stays with `qty` 0 while it holds something.
+  `weft test` and `weft ir` read the file without writing it.
+- A row is per group, not per designator, so renumbering does not touch it.
 
-Table form, for families with one code per value:
-
-```
-mpn table by "UNI-ROYAL" = R_UniRoyal_0402 (value, mpn, lcsc) {
-  (1k,   "0402WGF1001TCE", "C11702"),
-  (10k,  "0402WGF1002TCE", "C25744"),
-  (100k, "0402WGF1003TCE", "C25741"),
-}
-```
-
-Each row is `mpn "<mpn>" by "UNI-ROYAL" = R_UniRoyal_0402 { value = <value>; lcsc = "<lcsc>"; }`.
-Columns are part fields, `mpn`, or supplier names.
-
-### 5.2 `supplier`
-
-```
-supplier lcsc {
-  sku    = "C[0-9]+";                                 // validation regex
-  url    = "https://www.lcsc.com/product-detail/{sku}.html";
-  field  = "LCSC";                                    // KiCad symbol field
-}
-```
-
-Defined in `std/suppliers.weft` or in the project. The toolchain uses them to
-validate codes, write them as symbol fields in `.kicad_sch` (JLCPCB plugins
-read the `LCSC` field), and produce BOM columns. A `digikey = "..."` field on
-an `mpn` without `supplier digikey` is an error.
-
-### 5.3 `resolve`
-
-An instance in the circuit can be at any level: `R(10k)`,
-`R_UniRoyal_0402(10k)`, `STM32F103C8T6`. For the BOM every instance must reach
-**exactly one** `mpn`.
-
-1. If exactly one `mpn` is built from the instance's part with the same values
-   (`R_UniRoyal_0402(10k)` → `"0402WGF1002TCE"`), that is it.
-2. Otherwise the project's `resolve` table decides, top to bottom, first match:
-
-```
-resolve {
-  R                    => R_UniRoyal_0402;     // then rule 1 on the value
-  C if value <= 1nF    => C_Murata_GJM1555;
-  STM32F103C8T6        => "STM32F103C8T6";     // two possible mpns: pick one
-}
-```
-
-3. Zero or several possible `mpn`s is an error that lists them. `weft bom`
-   fails listing unresolved instances; the schematic is generated anyway.
+This replaces the earlier in-language `mpn` / `supplier` / `resolve` design
+(draft 0.3): a table is the natural editor for sourcing, and it keeps
+manufacturing churn out of the circuit's diffs. Still open: electrical
+requirements in the source (`C(22uF, voltage >= 16V)`) checked against what
+the BOM picks, and a vendor BOM export (JLCPCB format) generated from it.
 
 ## 6. Interfaces and protocols
 
@@ -307,8 +270,8 @@ How they connect:
 - **A chain containing bundles runs once per signal.** Parts are instantiated
   once per copy; single nets are shared by all copies:
   ```
-  a -- C0402(100nF) -- b;            // two capacitors, p-p and n-n
-  v1v8 -- R0402(4.7k) -- u.i2c;      // one pull-up per I2C line
+  a -- C(100nF) -- b;            // two capacitors, p-p and n-n
+  v1v8 -- R(4.7k) -- u.i2c;      // one pull-up per I2C line
   a -- [C(1pF) -- GND] -- b;         // one shunt per signal
   ```
 - A single net joined **directly** (no part in between) to a bundle is an
@@ -446,7 +409,6 @@ All local, no search:
 - two-terminal voltages: if both ends are on `power` nets, the difference is
   checked against the part's limit (`voltage` for C, etc.; the part names the
   field with `v_rating = voltage;`);
-- `supplier` codes match their regex.
 
 ## 10. Identity and designators (no lockfile)
 
@@ -454,7 +416,9 @@ All local, no search:
 - KiCad UUID = hash of the path. Designators in path order, starting at
   `ref_base + 1`.
 - Known limit: inserting an unnamed component before others with the same
-  prefix renumbers them. Remedy: name what you care about.
+  prefix renumbers them, and renaming a part changes every path (Q14).
+  Remedy for now: name what you care about. `bom.csv` is per group, so it
+  does not depend on designators.
 - Undeclared nets: interface signal, then local net, then the innermost port
   name (see open question Q7).
 
@@ -470,7 +434,6 @@ Board-level settings (not implemented):
 board Demo {
   top    = Main();
   layers = 4;
-  bom    { columns = [ref, value, footprint, mfr, mpn, lcsc]; }
   netclass rf50 { impedance = 50Ω; interfaces = [Rf50]; }
 }
 ```

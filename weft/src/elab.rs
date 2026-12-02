@@ -1076,7 +1076,7 @@ impl<'a> Elab<'a> {
 
     // ------------------------------------------------------------ output
 
-    pub fn finish(mut self, top: &str) -> Result<String> {
+    pub fn finish(mut self, top: &str) -> Result<Design> {
         // pins per net
         let mut members: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
         for ci in 0..self.comps.len() {
@@ -1141,8 +1141,7 @@ impl<'a> Elab<'a> {
                 }
             }
         }
-        // JSON
-        let mut out = String::new();
+        // output
         let mut ports = Vec::new();
         for n in self.top_ports.clone() {
             let r = self.nets.find(n);
@@ -1152,64 +1151,123 @@ impl<'a> Elab<'a> {
                 }
             }
         }
-        out.push_str(&format!(
-            "{{\n  \"version\": 0,\n  \"top\": {},\n  \"ports\": [{}],\n  \"components\": [\n",
-            js(top),
-            ports.iter().map(|p| js(p)).collect::<Vec<_>>().join(", ")
-        ));
+        let mut comps = Vec::new();
         for (i, c) in self.comps.iter().enumerate() {
             let mut pins = Vec::new();
             for (num, n) in &c.pin_net {
                 let r = self.nets.find(*n);
                 if let Some(name) = names.get(&r) {
-                    pins.push(format!("{}: {}", js(num), js(name)));
+                    pins.push((num.clone(), name.clone()));
                 }
             }
-            let fields: Vec<String> = c
-                .part
+            comps.push(OutComp {
+                ref_: refs[i].clone(),
+                path: c.path.clone(),
+                part: c.part.name.clone(),
+                lib_id: c.part.lib_id.clone(),
+                fields: c.part.fields.iter().filter(|(k, v)| k != "prefix" && !v.is_empty()).cloned().collect(),
+                symbol_pins: c.part.pins.iter().map(|p| (p.number.clone(), p.name.clone().unwrap_or_default(), p.dir.clone())).collect(),
+                pins,
+                nc: c.nc.iter().cloned().collect(),
+            });
+        }
+        let mut net_list: Vec<(&String, usize)> = names.iter().map(|(r, n)| (n, *r)).collect();
+        net_list.sort();
+        let nets = net_list
+            .iter()
+            .map(|(name, r)| {
+                let nodes = members.get(r).map(|m| m.iter().map(|(ci, num)| (refs[*ci].clone(), num.clone())).collect()).unwrap_or_default();
+                ((*name).clone(), nodes)
+            })
+            .collect();
+        Ok(Design { top: top.to_string(), ports, comps, nets })
+    }
+}
+
+// ---------------------------------------------------------------- design
+
+/// The elaborated circuit, before serialization: the BOM step fills in
+/// fields here before the IR is written.
+pub struct Design {
+    pub top: String,
+    pub ports: Vec<String>,
+    pub comps: Vec<OutComp>,
+    pub nets: Vec<(String, Vec<(String, String)>)>,
+}
+
+pub struct OutComp {
+    pub ref_: String,
+    pub path: String,
+    /// The weft part name (`R0402`, `R`): with the value, the BOM group key.
+    pub part: String,
+    pub lib_id: String,
+    /// Non-empty fields set in the source, `value` and `footprint` included.
+    pub fields: Vec<(String, String)>,
+    /// (number, name, direction)
+    pub symbol_pins: Vec<(String, String, String)>,
+    /// (pin number, net name), connected pins only.
+    pub pins: Vec<(String, String)>,
+    pub nc: Vec<String>,
+}
+
+impl OutComp {
+    pub fn field(&self, k: &str) -> Option<&str> {
+        self.fields.iter().find(|(f, _)| f == k).map(|(_, v)| v.as_str())
+    }
+
+    pub fn set_field(&mut self, k: &str, v: &str) {
+        match self.fields.iter_mut().find(|(f, _)| f == k) {
+            Some(slot) => slot.1 = v.to_string(),
+            None => self.fields.push((k.to_string(), v.to_string())),
+        }
+    }
+}
+
+impl Design {
+    /// IR version 0 (see ARCHITECTURE.md).
+    pub fn to_json(&self) -> String {
+        let list = |v: Vec<String>| v.join(", ");
+        let mut out = format!(
+            "{{\n  \"version\": 0,\n  \"top\": {},\n  \"ports\": [{}],\n  \"components\": [\n",
+            js(&self.top),
+            list(self.ports.iter().map(|p| js(p)).collect())
+        );
+        for (i, c) in self.comps.iter().enumerate() {
+            let fields = c
                 .fields
                 .iter()
-                .filter(|(k, _)| !matches!(k.as_str(), "prefix" | "value" | "footprint"))
+                .filter(|(k, _)| k != "value" && k != "footprint")
                 .map(|(k, v)| format!("{}: {}", js(k), js(v)))
                 .collect();
-            let all_pins: Vec<String> = c
-                .part
-                .pins
-                .iter()
-                .map(|p| format!("[{}, {}, {}]", js(&p.number), js(p.name.as_deref().unwrap_or("")), js(&p.dir)))
-                .collect();
+            let symbol_pins = c.symbol_pins.iter().map(|(n, name, d)| format!("[{}, {}, {}]", js(n), js(name), js(d))).collect();
+            let pins = c.pins.iter().map(|(n, net)| format!("{}: {}", js(n), js(net))).collect();
             out.push_str(&format!(
                 "    {{\"ref\": {}, \"path\": {}, \"part\": {}, \"lib_id\": {}, \"value\": {}, \"footprint\": {},\n     \"fields\": {{{}}},\n     \"symbol_pins\": [{}],\n     \"pins\": {{{}}},\n     \"nc\": [{}]}}{}\n",
-                js(&refs[i]),
+                js(&c.ref_),
                 js(&c.path),
-                js(&c.part.name),
-                js(&c.part.lib_id),
-                js(c.part.field("value").unwrap_or("")),
-                js(c.part.field("footprint").unwrap_or("")),
-                fields.join(", "),
-                all_pins.join(", "),
-                pins.join(", "),
-                c.nc.iter().map(|n| js(n)).collect::<Vec<_>>().join(", "),
+                js(&c.part),
+                js(&c.lib_id),
+                js(c.field("value").unwrap_or("")),
+                js(c.field("footprint").unwrap_or("")),
+                list(fields),
+                list(symbol_pins),
+                list(pins),
+                list(c.nc.iter().map(|n| js(n)).collect()),
                 if i + 1 < self.comps.len() { "," } else { "" }
             ));
         }
         out.push_str("  ],\n  \"nets\": [\n");
-        let mut net_list: Vec<(&String, usize)> = names.iter().map(|(r, n)| (n, *r)).collect();
-        net_list.sort();
-        for (i, (name, r)) in net_list.iter().enumerate() {
-            let nodes: Vec<String> = members
-                .get(r)
-                .map(|m| m.iter().map(|(ci, num)| format!("[{}, {}]", js(&refs[*ci]), js(num))).collect())
-                .unwrap_or_default();
+        for (i, (name, nodes)) in self.nets.iter().enumerate() {
+            let nodes = nodes.iter().map(|(r, n)| format!("[{}, {}]", js(r), js(n))).collect();
             out.push_str(&format!(
                 "    {{\"name\": {}, \"nodes\": [{}]}}{}\n",
                 js(name),
-                nodes.join(", "),
-                if i + 1 < net_list.len() { "," } else { "" }
+                list(nodes),
+                if i + 1 < self.nets.len() { "," } else { "" }
             ));
         }
         out.push_str("  ]\n}\n");
-        Ok(out)
+        out
     }
 }
 

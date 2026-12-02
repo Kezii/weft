@@ -13,6 +13,10 @@
 //! [libs]                             # project-local KiCad libraries: `use kicad::easyeda2kicad;`
 //! easyeda2kicad = "lib/easyeda2kicad.kicad_sym"
 //!
+//! [bom]                              # manufacturing data, one row per (part, value); see bom.rs
+//! file    = "bom.csv"                # default
+//! columns = ["LCSC", "MPN"]          # extra columns, after footprint
+//!
 //! [[test]]
 //! name        = "matches-reference"
 //! reference   = "../usb_c.kicad_sch" # .kicad_sch or .net
@@ -36,7 +40,28 @@ pub struct Manifest {
     #[serde(default)]
     pub libs: BTreeMap<String, String>,
     #[serde(default)]
+    pub bom: Bom,
+    #[serde(default)]
     pub test: Vec<Test>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bom {
+    #[serde(default = "default_bom")]
+    pub file: String,
+    #[serde(default)]
+    pub columns: Vec<String>,
+}
+
+impl Default for Bom {
+    fn default() -> Self {
+        Bom { file: default_bom(), columns: Vec::new() }
+    }
+}
+
+fn default_bom() -> String {
+    "bom.csv".into()
 }
 
 #[derive(Deserialize)]

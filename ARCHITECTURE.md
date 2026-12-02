@@ -38,6 +38,7 @@ Two ways to use it:
 | `weft/src/elab.rs` | parts, module flattening, net union-find, designators, IR JSON |
 | `weft/src/compile.rs` | file loading, `use` resolution (incl. `use kicad::Lib`), top module choice |
 | `weft/src/manifest.rs` | `Weft.toml`, project sym-lib-table |
+| `weft/src/bom.rs` | `bom.csv`: manufacturing data per (part, value), merged at every build |
 | `weft/src/home.rs` | global directory, embedded Python scripts, library conversion, `kicad-cli` |
 | `weft/py/` | all KiCad I/O, in Python (standard library only), embedded in the binary with `include_str!` |
 | `weft/py/sexpr.py` | KiCad S-expression parser/printer |
@@ -102,8 +103,17 @@ rebuilding `weft`.
 ## Weft.toml
 
 See the doc comment in `weft/src/manifest.rs`. Keys: `[package]` name,
-source, top, symbols, out, root, ref_base; `[libs]`; `[[test]]` name,
-reference, source, top, names, strict_pins, footprints.
+source, top, symbols, out, root, ref_base; `[libs]`; `[bom]` file, columns;
+`[[test]]` name, reference, source, top, names, strict_pins, footprints.
+
+## bom.csv
+
+Manufacturing data stays out of the source (spec §5, `weft/src/bom.rs`):
+one row per (weft part, value), extra columns are part fields copied onto the
+components before the IR is written. `weft build` and `weft check` merge the
+file (add rows with holes, sort, keep hand-written cells); `weft test` and
+`weft ir` only read it. Fields set in the source win over the file. It is a
+project source file: commit it (`tests/run.sh` checks it is up to date).
 
 ## Language implemented (v0)
 
@@ -128,11 +138,12 @@ A subset of `design/spec.md`:
 - pins: `u.NAME`, `u.3`, `u["D+"]`, `u.tx1` (part interface), `u.tx1.p`;
   a name with several pins (VBUS) joins them all
 - part arguments: one positional (the value) and fields by name
+- `bom.csv` (spec §5): footprints and other fields per (part, value)
 - checks: unknown names, pins, signals; ambiguous glob imports; implicit net
   with one connection; chain ending on a component; component port type;
   interface/width mismatches; a single net joined directly to a bundle
 
-Not yet: interface directions/roles/topologies, pinmux, `mpn`/`supplier`/`resolve`,
+Not yet: interface directions/roles/topologies, pinmux, requirements checked against the BOM,
 `+` composition, electrical checks, modules in chains.
 
 The embedded standard library lives in `weft/std/` (`std::iface`), included
@@ -154,7 +165,8 @@ Features that came about this way: component ports (`module M(u: Part, ...)`)
 from the USB-C bench; `~?` and `.bonded` from STM32 packages without VBAT;
 `kicad::"74xx"` from library names starting with a digit; namespaces from
 real name clashes between stock libraries; signal bundles from the `_P/_N`
-bookkeeping of the USB-C bench.
+bookkeeping of the USB-C bench; `bom.csv` from footprint-only parts
+(`R0402`, `C0402`) cluttering the DC-DC source.
 
 ## Working here
 

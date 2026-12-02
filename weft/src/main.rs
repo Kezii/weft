@@ -1,5 +1,6 @@
 //! weft — electrical schematics as code, compiled to KiCad.
 
+mod bom;
 mod compile;
 mod elab;
 mod home;
@@ -17,9 +18,9 @@ weft — electrical schematics as code, compiled to KiCad
 
 USAGE
   weft new NAME                    create a project (NAME/Weft.toml, NAME/main.weft)
-  weft build                       build the project: .kicad_sch and .net
+  weft build                       build the project: .kicad_sch and .net, merge bom.csv
   weft build FILE.weft -o OUT.kicad_sch [-s SYMBOLS]... [--top MODULE] [--root ROOT.kicad_sch]
-  weft check [FILE.weft]           run all checks, write nothing
+  weft check [FILE.weft]           run all checks; in a project, also merge bom.csv
   weft ir [FILE.weft]              print the intermediate representation (JSON)
   weft test                        project tests: netlist equal to a reference schematic
   weft diff A B [--names] [--strict-pins] [--no-footprint]
@@ -33,6 +34,9 @@ USAGE
 In source files, `use kicad::Device;` loads a converted KiCad library and
 converts it on first use. Project-local libraries come from [libs] in
 Weft.toml and from the project's sym-lib-table.
+Manufacturing data (footprint, LCSC, MPN, ...) can stay out of the source: the
+project's bom.csv has one row per (part, value); build and check add the
+missing rows with empty cells and keep what you wrote.
 Global directory: $WEFT_HOME, default /tmp/weft. Requires python3 and kicad-cli.
 ";
 
@@ -143,8 +147,10 @@ fn netdiff(a: &Path, b: &Path, extra: &[&str]) -> Result<bool, Error> {
     home::python("netdiff.py", &v)
 }
 
-fn project_opts(p: &Project) -> Result<Options, Error> {
-    Ok(Options { libs: p.libs()?, ref_base: p.m.package.ref_base })
+/// `write`: merge and rewrite the BOM file (build, check) or only read it.
+fn project_opts(p: &Project, write: bool) -> Result<Options, Error> {
+    let bom = bom::Config { path: p.path(&p.m.bom.file), columns: p.m.bom.columns.clone(), write };
+    Ok(Options { libs: p.libs()?, ref_base: p.m.package.ref_base, bom: Some(bom) })
 }
 
 fn run(mut args: Args) -> Result<bool, Error> {
@@ -167,15 +173,16 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 &dir.join("Weft.toml"),
                 &format!(
                     "[package]\nname = \"{name}\"\nsource = \"main.weft\"\n\n\
+                     # Footprints and other manufacturing fields go in bom.csv (one row per part\n\
+                     # and value), which build and check keep up to date.\n\
+                     # [bom]\n# columns = [\"LCSC\"]\n\n\
                      # [[test]]\n# name = \"matches-reference\"\n# reference = \"reference.kicad_sch\"\n"
                 ),
             )?;
             write(
                 &dir.join("main.weft"),
                 "use kicad::Device::{R, C};\n\n\
-                 part R0402 = R { footprint = \"Resistor_SMD:R_0402_1005Metric\"; }\n\
-                 part C0402 = C { footprint = \"Capacitor_SMD:C_0402_1005Metric\"; }\n\n\
-                 module Main(VCC, GND) {\n  VCC -- C0402(100nF) -- GND;\n  VCC -- R0402(10k) -- mid -- R0402(10k) -- GND;\n}\n",
+                 module Main(VCC, GND) {\n  VCC -- C(100nF) -- GND;\n  VCC -- R(10k) -- mid -- R(10k) -- GND;\n}\n",
             )?;
             println!("created {name}/ (Weft.toml, main.weft)");
         }
@@ -211,7 +218,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                     build(&Build {
                         src: p.path(&p.m.package.source),
                         top: top.or(p.m.package.top.clone()),
-                        opts: project_opts(&p)?,
+                        opts: project_opts(&p, true)?,
                         symbols,
                         out: out.clone(),
                         root: root.map(PathBuf::from).or(p.m.package.root.as_ref().map(|r| p.path(r))),
@@ -228,7 +235,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 Some(s) => (PathBuf::from(s), top, Options::default()),
                 None => {
                     let p = Project::find()?;
-                    (p.path(&p.m.package.source), top.or(p.m.package.top.clone()), project_opts(&p)?)
+                    (p.path(&p.m.package.source), top.or(p.m.package.top.clone()), project_opts(&p, cmd == "check")?)
                 }
             };
             args.done()?;
@@ -252,7 +259,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
             for t in &p.m.test {
                 println!("test {} ...", t.name);
                 let out = dir.join(format!("{}.kicad_sch", t.name));
-                let result = project_opts(&p)
+                let result = project_opts(&p, false)
                     .and_then(|opts| {
                         build(&Build {
                             src: p.path(t.source.as_deref().unwrap_or(&p.m.package.source)),

@@ -1,0 +1,10 @@
+part,value,qty,refs,footprint
+C,100nF,6,C1 C2 C3 C4 C5 C6,Capacitor_SMD:C_0402_1005Metric
+Hd3ss3220,HD3SS3220RNHR,1,U1,easyeda2kicad:WQFN-30_L4.5-W2.5-P0.4-BL-EP
+R,0R,1,R1,Resistor_SMD:R_0402_1005Metric
+R,200k,2,R2 R3,Resistor_SMD:R_0402_1005Metric
+R,4.7k,2,R4 R5,Resistor_SMD:R_0402_1005Metric
+R,910k,1,R6,Resistor_SMD:R_0402_1005Metric
+Smf5v0a,SMF5.0A,1,D1,Diode_SMD:D_SOD-123F
+Tpd4e05,TPD4E05U06,3,U2 U3 U4,Package_SON:USON-10_2.5x1.0mm_P0.5mm
+UsbC,USB_C_Receptacle,1,J1,Connector_USB:USB_C_Receptacle_Molex_105450-0101

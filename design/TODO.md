@@ -10,7 +10,7 @@ are in `open-questions.md`.
 - [ ] **Lockfile** (`weft.lock`): UUIDs, designators and choices fixed across
       builds. Matching by name, then by part type + connectivity signature,
       then by position. Fixes renumbering when an unnamed component is
-      inserted (spec §10).
+      inserted (spec §10). Needs Q14 (identity) first.
 
 ## Pinmux
 
@@ -23,6 +23,10 @@ are in `open-questions.md`.
 - [ ] v1 conflicts list the alternatives in a *note*; next step: propose the fix.
 
 ## Parts
+
+- [ ] Requirements in the source (`C(22uF, voltage >= 16V)`) checked against
+      the BOM row (needs part parameters: from the MPN, or extra columns).
+- [ ] Vendor BOM / CPL export (JLCPCB format) from `bom.csv`.
 
 - [ ] **Parametric selection**: `TvsDiode(c_j <= 0.3pF)` picks a part from a
       catalogue (jlcparts) satisfying the constraints. atopile's approach.

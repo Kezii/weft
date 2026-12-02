@@ -7,10 +7,11 @@ use kicad::Power_Protection::TPD4E05U06DQA;
 use kicad::easyeda2kicad::HD3SS3220RNHR;      // project-local library: [libs] in Weft.toml
 use std::iface::{DiffPair, I2c};
 
-// ---- project parts: stock symbols with footprint, value and pin groups ----
+// ---- project parts: stock symbols with pin groups ----
+// Passives are used as they are (R, C): their footprints are in bom.csv, one
+// row per (part, value). A part that is one specific component can fix its
+// footprint here instead, and bom.csv shows it as a copy.
 
-part R0402 = R { footprint = "Resistor_SMD:R_0402_1005Metric"; }
-part C0402 = C { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
 part Smf5v0a = D_TVS { value = "SMF5.0A"; footprint = "Diode_SMD:D_SOD-123F"; }
 
 part UsbC = USB_C_Receptacle {
@@ -50,7 +51,7 @@ module Esd2Pairs(x: DiffPair, y: DiffPair, gnd) {
 
 // AC coupling: the chain runs once per signal, so this is two capacitors.
 module AcCouple(a: DiffPair, b: DiffPair) {
-  a -- C0402(100nF) -- b;
+  a -- C(100nF) -- b;
 }
 
 // HD3SS3220 configuration: supplies, straps, pull-ups.
@@ -58,13 +59,13 @@ module AcCouple(a: DiffPair, b: DiffPair) {
 module Hd3ss3220Config(u: Hd3ss3220, vbus, v3v3, v1v8, gnd) {
   u.VDD5 ~ vbus;
   u.VCC33 ~ v3v3;
-  v3v3 -- C0402(100nF) -- gnd;
+  v3v3 -- C(100nF) -- gnd;
 
   gnd ~ u.GND ~ u.EP ~ u.ENn_MUX ~ u.ENn_CC ~ u.PORT;
-  u.ADDR -- R0402(0R) -- gnd;                  // I2C address
-  v3v3 -- R0402(200k) -- u.DIR;
-  v3v3 -- R0402(200k) -- u["INT_N/OUT3"];
-  v1v8 -- R0402(4.7k) -- u.i2c;                // one pull-up per I2C line, at 1.8 V
+  u.ADDR -- R(0R) -- gnd;                  // I2C address
+  v3v3 -- R(200k) -- u.DIR;
+  v3v3 -- R(200k) -- u["INT_N/OUT3"];
+  v1v8 -- R(4.7k) -- u.i2c;                // one pull-up per I2C line, at 1.8 V
 
   nc u.CURRENT_MODE, u.ID, u.VCONN_FAULT_N;
 }
@@ -81,7 +82,7 @@ module UsbCPort(V3V3, V1V8, GND, host_tx: DiffPair, host_rx: DiffPair) {
 
   j.VBUS ~ VBUS;
   GND ~ j.GND ~ j.SHIELD;
-  VBUS -- [Smf5v0a() -- GND] -- [C0402(100nF) -- GND] -- R0402(910k) -- mux.VBUS_DET;
+  VBUS -- [Smf5v0a() -- GND] -- [C(100nF) -- GND] -- R(910k) -- mux.VBUS_DET;
   nc j.SBU1, j.SBU2;
 
   // CC and USB 2

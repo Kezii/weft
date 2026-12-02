@@ -20,6 +20,8 @@ pub struct Options {
     pub libs: BTreeMap<String, PathBuf>,
     /// Designators start at ref_base + 1.
     pub ref_base: usize,
+    /// The project BOM file, merged after elaboration.
+    pub bom: Option<crate::bom::Config>,
 }
 
 struct Loader<'a> {
@@ -98,6 +100,14 @@ impl Loader<'_> {
 
 /// Compiles `file` and returns the IR as JSON.
 pub fn compile(file: &Path, top: Option<&str>, opts: &Options) -> Result<String, Error> {
+    let mut d = elaborate(file, top, opts)?;
+    if let Some(cfg) = &opts.bom {
+        crate::bom::apply(&mut d, cfg)?;
+    }
+    Ok(d.to_json())
+}
+
+fn elaborate(file: &Path, top: Option<&str>, opts: &Options) -> Result<elab::Design, Error> {
     let root = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),

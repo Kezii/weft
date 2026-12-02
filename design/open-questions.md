@@ -5,6 +5,25 @@ the user before it is implemented (see "The language design is always open"
 in ARCHITECTURE.md). Newest first. Resolved questions stay here, marked
 **[resolved]**, with the decision taken.
 
+## From examples/dcdc_sheet (manufacturing data)
+
+**Q13. Manufacturing data in the source. [resolved]** The DC-DC source started
+with four parts that only set a footprint (`R0402`, `C0402`, `C0805`, `L4x4`),
+and LCSC codes would have added more. **Decision:** the source is the circuit
+plus its design decisions; the rest goes in `bom.csv`, one row per
+(part, value), merged by the compiler, source wins (spec §5). A footprint that
+is a design decision (`C0805` for DC bias) stays in the source.
+
+**Q14. Stable identity of unnamed components.** An unnamed instance is
+`<module>/<Part>#<n>`: inserting one before others renumbers them, and
+renaming a part (`R0402` -> `R`) changes every path, so every KiCad UUID
+changes (seen when converting the DC-DC sheet). bom.csv is immune (it is per
+group), but designators and the PCB link are not. Options: identify an
+unnamed component by part + the nets it touches, falling back to the ordinal
+for parallel twins; then a `weft.lock` (TODO.md) mapping identity ->
+designator, so a new component takes the next free number and nothing moves.
+Supersedes Q8 and part of Q9.
+
 ## From the stock library conversion (223 libraries, 22 808 symbols)
 
 **Q1. Symbol names that are not identifiers.** 1 047 KiCad symbols start with
