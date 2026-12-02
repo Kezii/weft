@@ -88,12 +88,8 @@ fn remove_generated(p: &Path) {
 pub fn python(script: &str, args: &[String]) -> Result<bool, Error> {
     let dir = script_dir()?;
     let py = std::env::var("WEFT_PYTHON").unwrap_or_else(|_| "python3".into());
-    let status = Command::new(&py)
-        .arg("-B")
-        .arg(dir.join(script))
-        .args(args)
-        .status()
-        .map_err(|e| Error::bare(format!("cannot run {py}: {e}")))?;
+    let status =
+        Command::new(&py).arg("-B").arg(dir.join(script)).args(args).status().map_err(|e| Error::bare(format!("cannot run {py}: {e}")))?;
     Ok(status.success())
 }
 
@@ -117,10 +113,10 @@ pub fn stock_footprint_libs() -> Vec<(String, PathBuf)> {
         if let Ok(rd) = std::fs::read_dir(Path::new(d).join("footprints")) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.extension().is_some_and(|x| x == "pretty") {
-                    if let Some(s) = p.file_stem() {
-                        v.push((s.to_string_lossy().into_owned(), p.clone()));
-                    }
+                if p.extension().is_some_and(|x| x == "pretty")
+                    && let Some(s) = p.file_stem()
+                {
+                    v.push((s.to_string_lossy().into_owned(), p.clone()));
                 }
             }
         }
@@ -137,10 +133,10 @@ fn stock(sub: &str, ext: &str) -> Vec<String> {
         if let Ok(rd) = std::fs::read_dir(Path::new(d).join(sub)) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.extension().is_some_and(|x| x == ext) {
-                    if let Some(s) = p.file_stem() {
-                        v.push(s.to_string_lossy().into_owned());
-                    }
+                if p.extension().is_some_and(|x| x == ext)
+                    && let Some(s) = p.file_stem()
+                {
+                    v.push(s.to_string_lossy().into_owned());
                 }
             }
         }
@@ -197,14 +193,7 @@ pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
     if !file.exists() || !converted_by_this_version(&file) {
         mkdir(&dir)?;
         eprintln!("   converting local library `{nick}` ({})", abs.display());
-        let args = [
-            "-s".into(),
-            format!("{nick}={}", abs.display()),
-            "--lib".into(),
-            nick.into(),
-            "-o".into(),
-            file.display().to_string(),
-        ];
+        let args = ["-s".into(), format!("{nick}={}", abs.display()), "--lib".into(), nick.into(), "-o".into(), file.display().to_string()];
         remove_generated(&file);
         if !python("kicad2weft.py", &args)? {
             return Err(Error::bare(format!("converting local library `{nick}` failed")));

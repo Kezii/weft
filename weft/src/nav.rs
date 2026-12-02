@@ -2,16 +2,16 @@
 //! rename, signature help, document and workspace symbols, designators shown
 //! inline. `ide.rs` resolves a single name; this file runs it over files.
 //!
-//! Identity of a name = where it is defined: two occurrences are the same
-//! symbol when go-to-definition takes both to the same place. References are
-//! the occurrences of the same word, in the project's own files, that resolve
+//! Identity of a name = where it is declared: two names are the same symbol
+//! when go-to-definition takes both to the same place. References are the
+//! names of the project's own files (from their syntax trees) that resolve
 //! there. Generated files (std, converted libraries) are never searched nor
 //! edited.
 
 use crate::compile::{self, Options};
 use crate::elab::{self, Defs, Kind, SourceFile};
-use crate::ide::{self, Ctx, Place, Texts};
-use crate::parse::{self, Chain, Elem, Item, Stmt};
+use crate::ide::{self, Ctx, Place, Role};
+use crate::parse::{self, Elem, Item, Name, Stmt};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -60,48 +60,6 @@ fn with_project<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile], usize) -> R) 
     None
 }
 
-/// Occurrences of `name` in a text: as a word, or as a whole quoted string.
-/// Comments are skipped. (line, start, end, quoted), columns in characters.
-fn occurrences(text: &str, name: &str) -> Vec<(usize, usize, usize, bool)> {
-    let mut out = Vec::new();
-    let n: Vec<char> = name.chars().collect();
-    for (li, l) in text.lines().enumerate() {
-        if !l.contains(name) {
-            continue;
-        }
-        let c: Vec<char> = l.chars().collect();
-        let mut i = 0;
-        while i < c.len() {
-            if c[i] == '/' && c.get(i + 1) == Some(&'/') {
-                break;
-            }
-            if c[i] == '"' {
-                let mut j = i + 1;
-                while j < c.len() && c[j] != '"' {
-                    j += if c[j] == '\\' { 2 } else { 1 };
-                }
-                if j <= c.len() && c[i + 1..j.min(c.len())] == n[..] {
-                    out.push((li, i + 1, j, true));
-                }
-                i = j + 1;
-                continue;
-            }
-            if ide::is_word(c[i]) {
-                let s = i;
-                while i < c.len() && ide::is_word(c[i]) {
-                    i += 1;
-                }
-                if c[s..i] == n[..] && !c[s].is_ascii_digit() {
-                    out.push((li, s, i, false));
-                }
-                continue;
-            }
-            i += 1;
-        }
-    }
-    out
-}
-
 pub struct Refs {
     /// The definition.
     pub def: Place,
@@ -112,57 +70,47 @@ pub struct Refs {
 
 /// Every occurrence of the name under the cursor, in the project's files.
 pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
-    let u = ide::under_cursor(ctx)?;
+    let items = ide::parse(ctx.path, ctx.text);
+    let o = ide::name_at(&items, ctx.line, ctx.col)?;
     with_project(ctx, |defs, files, fi| {
-        let texts = Texts::new(ctx.opts, files);
-        let def = ide::place_of(ctx, &u, defs, files, fi, &texts)?;
+        let decl = ide::declaration(&ide::resolve(&o, defs, files, fi)?, defs, files, fi)?;
+        let def = ide::place(files, decl.0, decl.1.as_ref());
         let mut spans = Vec::new();
         for i in 0..files.len() {
-            let path = texts.path(i);
+            let path = ide::file_path(files, i);
             if generated(&path) {
                 continue;
             }
-            let text = texts.get(i);
-            for (line, s, e, quoted) in occurrences(&text, &u.word) {
-                let c = ctx.at(&path, &text, line, s);
-                let Some(u2) = ide::under_cursor(&c) else { continue };
-                if ide::place_of(&c, &u2, defs, files, i, &texts).as_ref() == Some(&def) {
-                    spans.push(Span { path: path.clone(), line, s, e, quoted });
-                }
-            }
+            // this file as in the editor, even when the project loaded with its last good text
+            let names = ide::names(if i == fi { &items } else { &files[i].items });
+            let mut found: Vec<Span> = names
+                .iter()
+                .filter(|x| x.name.text == o.name.text)
+                .filter(|x| {
+                    let d = ide::resolve(x, defs, files, i).and_then(|t| ide::declaration(&t, defs, files, i));
+                    d.is_some_and(|(f, n)| ide::place(files, f, n.as_ref()) == def)
+                })
+                .map(|x| span(&path, x.name))
+                .collect();
+            found.sort_by_key(|s| (s.line, s.s));
+            spans.extend(found);
         }
         // the declaration (not found above when it is in a library)
-        let at_def = def_span(&def, &u.word, &texts, files);
-        spans.retain(|x| include_decl || at_def.as_ref().is_none_or(|d| !same_start(x, d)));
-        if let Some(d) = at_def.filter(|_| include_decl) {
-            if !spans.iter().any(|x| same_start(x, &d)) {
-                spans.insert(0, d);
-            }
+        let at_def = decl.1.as_ref().map(|n| span(&def.path, n));
+        spans.retain(|x| include_decl || at_def.as_ref().is_none_or(|d| x != d));
+        if let Some(d) = at_def.filter(|_| include_decl)
+            && !spans.contains(&d)
+        {
+            spans.insert(0, d);
         }
-        Some(Refs { def, name: u.word.clone(), spans })
+        Some(Refs { def, name: o.name.text.clone(), spans })
     })
     .flatten()
 }
 
-fn same_start(a: &Span, b: &Span) -> bool {
-    a.path == b.path && a.line == b.line && a.s == b.s
-}
-
-/// The span of the name at its definition, if the name is written there (it
-/// is not for a whole file, `use kicad::Device`).
-fn def_span(def: &Place, name: &str, texts: &Texts, files: &[SourceFile]) -> Option<Span> {
-    let i = (0..files.len()).find(|&i| texts.path(i) == def.path)?;
-    let text = texts.get(i);
-    let c: Vec<char> = ide::line_of(&text, def.line).chars().collect();
-    let n = name.chars().count();
-    let found: String = c.get(def.col..def.col + n)?.iter().collect();
-    (found == name).then(|| Span {
-        path: def.path.clone(),
-        line: def.line,
-        s: def.col,
-        e: def.col + n,
-        quoted: def.col > 0 && c[def.col - 1] == '"',
-    })
+fn span(path: &Path, n: &Name) -> Span {
+    let (s, e) = n.span();
+    Span { path: path.to_path_buf(), line: n.loc.line - 1, s, e, quoted: n.quoted }
 }
 
 // ---------------------------------------------------------------- rename
@@ -178,12 +126,18 @@ pub enum FileEdit {
 pub fn prepare_rename(ctx: &Ctx) -> Result<Span, String> {
     let r = references(ctx, true).ok_or("nothing to rename here")?;
     check_renamable(&r)?;
-    r.spans.into_iter().find(|s| s.path == ctx.path && s.line == ctx.line && s.s <= ctx.col && ctx.col <= s.e).ok_or_else(|| "nothing to rename here".into())
+    r.spans
+        .into_iter()
+        .find(|s| s.path == ctx.path && s.line == ctx.line && s.s <= ctx.col && ctx.col <= s.e)
+        .ok_or_else(|| "nothing to rename here".into())
 }
 
 fn check_renamable(r: &Refs) -> Result<(), String> {
     if generated(&r.def.path) {
-        return Err(format!("`{}` is defined in a generated file (standard library or converted KiCad library): it cannot be renamed", r.name));
+        return Err(format!(
+            "`{}` is defined in a generated file (standard library or converted KiCad library): it cannot be renamed",
+            r.name
+        ));
     }
     if !r.spans.iter().any(|s| s.path == r.def.path && s.line == r.def.line && s.s == r.def.col) {
         return Err(format!("`{}` names a file: rename the file instead", r.name));
@@ -264,10 +218,10 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
             edits.push((lock.path.clone(), FileEdit::Whole(out)));
         }
     }
-    if let Some(bom) = &ctx.opts.bom {
-        if let Some(out) = crate::bom::rename_parts(&read(&bom.path), &parts) {
-            edits.push((bom.path.clone(), FileEdit::Whole(out)));
-        }
+    if let Some(bom) = &ctx.opts.bom
+        && let Some(out) = crate::bom::rename_parts(&read(&bom.path), &parts)
+    {
+        edits.push((bom.path.clone(), FileEdit::Whole(out)));
     }
     Ok(edits)
 }
@@ -346,8 +300,8 @@ pub fn signature(ctx: &Ctx) -> Option<Signature> {
         let (name, params, doc): (String, Vec<String>, Option<String>) = match kind {
             Kind::Module => {
                 let m = defs.module(&id)?;
-                let ps = m.ports.iter().map(|(p, t)| t.as_ref().map_or(p.clone(), |t| format!("{p}: {}", t.join("::")))).collect();
-                (m.name.clone(), ps, None)
+                let ps = m.ports.iter().map(|(p, t)| t.as_ref().map_or(p.to_string(), |t| format!("{p}: {}", t.join("::")))).collect();
+                (m.name.to_string(), ps, None)
             }
             Kind::Part => {
                 let p = defs.part(&id)?;
@@ -378,7 +332,13 @@ pub fn signature(ctx: &Ctx) -> Option<Signature> {
         let active = match &named {
             Some(n) => params.iter().position(|p| word(p) == *n).unwrap_or(params.len()),
             // a part takes one positional argument, its value
-            None if kind == Kind::Part => if commas == 0 { 0 } else { params.len() },
+            None if kind == Kind::Part => {
+                if commas == 0 {
+                    0
+                } else {
+                    params.len()
+                }
+            }
             None => commas,
         };
         Some(Signature { label, params: offsets, active, doc })
@@ -415,130 +375,70 @@ pub struct Symbol {
     pub children: Vec<Symbol>,
 }
 
-fn sym(name: &str, kind: SymKind, detail: Option<String>, line: usize, s: usize) -> Symbol {
-    let e = s + name.chars().count();
-    Symbol { name: name.to_string(), kind, detail, first: line, last: line, line, s, e, children: Vec::new() }
-}
-
-/// The last line of the item starting at `line`: its closing `}` or `;`.
-fn item_end(text: &str, line: usize) -> usize {
-    let mut depth = 0i32;
-    let mut opened = false;
-    for (i, l) in text.lines().enumerate().skip(line) {
-        let mut quoted = false;
-        let c: Vec<char> = l.chars().collect();
-        for (k, &ch) in c.iter().enumerate() {
-            match ch {
-                '"' => quoted = !quoted,
-                _ if quoted => {}
-                '/' if c.get(k + 1) == Some(&'/') => break,
-                '{' | '(' => {
-                    depth += 1;
-                    opened |= ch == '{';
-                }
-                '}' | ')' => {
-                    depth -= 1;
-                    if depth == 0 && opened {
-                        return i;
-                    }
-                }
-                ';' if depth == 0 => return i,
-                _ => {}
-            }
-        }
-    }
-    text.lines().count().saturating_sub(1)
+fn sym(name: &Name, kind: SymKind, detail: Option<String>) -> Symbol {
+    let (s, e) = name.span();
+    let line = name.loc.line - 1;
+    Symbol { name: name.text.clone(), kind, detail, first: line, last: line, line, s, e, children: Vec::new() }
 }
 
 /// The outline of a file (parsed with recovery, so it works while editing).
 pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
-    let (items, _) = parse::parse_partial(text, &path.display().to_string());
-    let line_of = |l: usize| ide::line_of(text, l);
-    let at = |l: usize, name: &str, from: usize| -> usize {
-        let line: String = line_of(l).chars().skip(from).collect();
-        from + ide::find_word(&line, name).unwrap_or(0)
-    };
+    let items = ide::parse(path, text);
     let mut out = Vec::new();
     for it in &items {
-        let (name, kind, loc, detail) = match it {
+        let (name, kind, loc, end, detail) = match it {
             Item::Part(p) => {
                 let base = match &p.base {
                     parse::PartBase::Kicad(s) => format!("kicad \"{s}\""),
                     parse::PartBase::Part(b) => b.join("::"),
                 };
-                (&p.name, SymKind::Part, &p.loc, Some(base))
+                (&p.name, SymKind::Part, &p.loc, &p.end, Some(base))
             }
-            Item::Interface(i) => (&i.name, SymKind::Interface, &i.loc, None),
-            Item::Module(m) => (&m.name, SymKind::Module, &m.loc, Some(ide::module_signature(m))),
+            Item::Interface(i) => (&i.name, SymKind::Interface, &i.loc, &i.end, None),
+            Item::Module(m) => (&m.name, SymKind::Module, &m.loc, &m.end, Some(ide::module_signature(m))),
             Item::Use { .. } => continue,
         };
-        let l = loc.line - 1;
-        let mut s = sym(name, kind, detail, l, at(l, name, 0));
-        s.last = item_end(text, l).max(l);
-        let block_find = |name: &str| -> Option<(usize, usize)> {
-            (l..=s.last).find_map(|i| {
-                let skip = if i == l { s.e } else { 0 };
-                let rest: String = line_of(i).chars().skip(skip).collect();
-                ide::find_word(&rest, name).map(|c| (i, skip + c))
-            })
-        };
+        let mut s = sym(name, kind, detail);
+        s.first = loc.line - 1;
+        s.last = (end.line - 1).max(s.first);
         match it {
-            Item::Part(p) => {
-                for d in &p.ifaces {
-                    let li = d.loc.line - 1;
-                    s.children.push(sym(&d.name, SymKind::Iface, Some(d.ty.join("::")), li, at(li, &d.name, 0)));
-                }
-            }
-            Item::Interface(i) => {
-                for (sig, _) in &i.signals {
-                    if let Some((li, c)) = block_find(sig) {
-                        s.children.push(sym(sig, SymKind::Signal, None, li, c));
-                    }
-                }
-            }
+            Item::Part(p) => s.children.extend(p.ifaces.iter().map(|d| sym(&d.name, SymKind::Iface, Some(d.ty.join("::"))))),
+            Item::Interface(i) => s.children.extend(i.signals.iter().map(|(sig, _)| sym(sig, SymKind::Signal, None))),
             Item::Module(m) => {
                 for (p, t) in &m.ports {
-                    if let Some((li, c)) = ide::port_place(text, m, p) {
-                        s.children.push(sym(p, SymKind::Port, t.as_ref().map(|t| t.join("::")), li, c));
-                    }
+                    s.children.push(sym(p, SymKind::Port, t.as_ref().map(|t| t.join("::"))));
                 }
-                let mut seen: Vec<String> = Vec::new();
-                fn chain(c: &Chain, out: &mut Vec<(String, parse::Loc, String)>) {
+                fn chain<'a>(c: &'a parse::Chain, out: &mut Vec<(&'a Name, String, SymKind)>) {
                     for e in &c.elems {
                         match e {
-                            Elem::Call(Some(n), call) => out.push((n.clone(), call.loc.clone(), call.callee.join("::"))),
+                            Elem::Call(Some(n), call) => out.push((n, call.callee.join("::"), SymKind::Component)),
                             Elem::Branch(b) => chain(b, out),
                             _ => {}
                         }
                     }
                 }
+                let mut named: Vec<(&Name, String, SymKind)> = Vec::new();
                 for st in &m.body {
-                    let mut named: Vec<(String, parse::Loc, String, SymKind)> = Vec::new();
                     match st {
                         Stmt::Net(names, ty) => {
-                            for (n, loc) in names {
-                                named.push((n.clone(), loc.clone(), ty.as_ref().map_or("net".into(), |t| t.join("::")), SymKind::Net));
-                            }
+                            let ty = ty.as_ref().map_or("net".into(), |t| t.join("::"));
+                            named.extend(names.iter().map(|n| (n, ty.clone(), SymKind::Net)));
                         }
-                        Stmt::Bind(n, call, loc) => named.push((n.clone(), loc.clone(), call.callee.join("::"), SymKind::Component)),
-                        Stmt::Chain(c) => {
-                            let mut v = Vec::new();
-                            chain(c, &mut v);
-                            named.extend(v.into_iter().map(|(n, l, t)| (n, l, t, SymKind::Component)));
-                        }
+                        Stmt::Bind(n, call, _) => named.push((n, call.callee.join("::"), SymKind::Component)),
+                        Stmt::Chain(c) => chain(c, &mut named),
                         Stmt::Nc(_) => {}
                     }
-                    for (n, loc, ty, mut kind) in named {
-                        if seen.contains(&n) {
-                            continue;
-                        }
-                        seen.push(n.clone());
-                        if kind == SymKind::Component && module_called(&items, &ty) {
-                            kind = SymKind::Instance;
-                        }
-                        let li = loc.line - 1;
-                        s.children.push(sym(&n, kind, Some(ty), li, at(li, &n, 0)));
+                }
+                let mut seen: Vec<&str> = Vec::new();
+                for (n, ty, mut kind) in named {
+                    if seen.contains(&n.as_str()) {
+                        continue;
                     }
+                    seen.push(n);
+                    if kind == SymKind::Component && module_called(&items, &ty) {
+                        kind = SymKind::Instance;
+                    }
+                    s.children.push(sym(n, kind, Some(ty)));
                 }
             }
             Item::Use { .. } => {}
@@ -567,26 +467,27 @@ pub struct WsSymbol {
 pub fn workspace_symbols(main: &Path, opts: &Options, query: &str) -> Vec<WsSymbol> {
     const MAX: usize = 300;
     let Ok(files) = compile::load(main, opts) else { return Vec::new() };
-    let texts = Texts::new(opts, &files);
     let q = query.to_lowercase();
     let mut order: Vec<usize> = (0..files.len()).collect();
-    order.sort_by_key(|&i| generated(&texts.path(i)));
+    order.sort_by_key(|&i| generated(&ide::file_path(&files, i)));
     let mut out = Vec::new();
     for i in order {
         for it in &files[i].items {
-            let (name, kind, loc) = match it {
-                Item::Part(p) => (&p.name, SymKind::Part, &p.loc),
-                Item::Interface(x) => (&x.name, SymKind::Interface, &x.loc),
-                Item::Module(m) => (&m.name, SymKind::Module, &m.loc),
+            let (name, kind) = match it {
+                Item::Part(p) => (&p.name, SymKind::Part),
+                Item::Interface(x) => (&x.name, SymKind::Interface),
+                Item::Module(m) => (&m.name, SymKind::Module),
                 Item::Use { .. } => continue,
             };
             if !name.to_lowercase().contains(&q) {
                 continue;
             }
-            let text = texts.get(i);
-            let l = loc.line - 1;
-            let col = ide::find_word(ide::line_of(&text, l), name).unwrap_or(0);
-            out.push(WsSymbol { name: name.clone(), kind, container: files[i].label.clone(), place: Place { path: texts.path(i), line: l, col } });
+            out.push(WsSymbol {
+                name: name.text.clone(),
+                kind,
+                container: files[i].label.clone(),
+                place: ide::place(&files, i, Some(name)),
+            });
             if out.len() == MAX {
                 return out;
             }
@@ -614,15 +515,11 @@ pub fn designators(main: &Path, top: Option<&str>, opts: &Options) -> HashMap<Pa
     let mut out: HashMap<PathBuf, Vec<Hint>> = HashMap::new();
     let Ok(d) = compile::design(main, top, opts) else { return out };
     let mut at: BTreeMap<(PathBuf, usize, usize), Vec<String>> = BTreeMap::new();
+    // after the `)` of the call
     for c in &d.comps {
-        at.entry((canon(&c.loc.file), c.loc.line - 1, c.loc.col - 1)).or_default().push(c.ref_.clone());
+        at.entry((canon(&c.end.file), c.end.line - 1, c.end.col)).or_default().push(c.ref_.clone());
     }
-    let mut texts: HashMap<PathBuf, String> = HashMap::new();
     for ((path, line, col), mut refs) in at {
-        let text = texts
-            .entry(path.clone())
-            .or_insert_with(|| opts.overlay.get(&path).cloned().unwrap_or_else(|| std::fs::read_to_string(&path).unwrap_or_default()));
-        let (line, col) = call_end(text, line, col);
         refs.sort_by_key(|r| crate::bom::ref_order(r));
         const SHOWN: usize = 4;
         let (label, tooltip) = if refs.len() > SHOWN {
@@ -635,108 +532,34 @@ pub fn designators(main: &Path, top: Option<&str>, opts: &Options) -> HashMap<Pa
     out
 }
 
-/// After the call starting at (line, col): its closing `)`, or the callee.
-fn call_end(text: &str, line: usize, col: usize) -> (usize, usize) {
-    let lines: Vec<Vec<char>> = text.lines().map(|l| l.chars().collect()).collect();
-    let Some(first) = lines.get(line) else { return (line, col) };
-    let mut c = col;
-    while c < first.len() && (ide::is_word(first[c]) || first[c] == ':') {
-        c += 1;
-    }
-    let mut k = c;
-    while k < first.len() && first[k] == ' ' {
-        k += 1;
-    }
-    if first.get(k) != Some(&'(') {
-        return (line, c);
-    }
-    let (mut depth, mut quoted) = (0i32, false);
-    let mut l = line;
-    while l < lines.len() {
-        let start = if l == line { k } else { 0 };
-        for (i, &ch) in lines[l].iter().enumerate().skip(start) {
-            match ch {
-                '"' => quoted = !quoted,
-                _ if quoted => {}
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return (l, i + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
-        l += 1;
-    }
-    (line, c)
-}
-
+/// Types of the members used in a file's modules: the direction of a pin
+/// (`u.VIN: PowerIn`), the interface of a part interface (`u.i2c: I2c`).
 /// Types of the members used in a file's modules: the direction of a pin
 /// (`u.VIN: PowerIn`), the interface of a part interface (`u.i2c: I2c`).
 pub fn member_types(ctx: &Ctx) -> Vec<Hint> {
-    ide::with_defs(ctx, |defs, files| {
+    let items = ide::parse(ctx.path, ctx.text);
+    ide::with_defs(ctx, |defs, _| {
         let mut out = Vec::new();
-        for it in &files[0].items {
+        for it in &items {
             let Item::Module(m) = it else { continue };
             let locals = ide::module_locals(defs, 0, m);
-            let first = m.loc.line - 1;
-            for li in first..=item_end(ctx.text, first) {
-                let c: Vec<char> = ide::line_of(ctx.text, li).chars().collect();
-                let mut i = 0;
-                while i < c.len() {
-                    if c[i] == '/' && c.get(i + 1) == Some(&'/') {
-                        break;
-                    }
-                    if c[i] == '"' {
-                        i += 1;
-                        while i < c.len() && c[i] != '"' {
-                            i += 1;
-                        }
-                        i += 1;
-                        continue;
-                    }
-                    if !ide::is_word(c[i]) || (i > 0 && (ide::is_word(c[i - 1]) || c[i - 1] == '.')) {
-                        i += 1;
-                        continue;
-                    }
-                    // a base name, then `.member` or `["member"]`
-                    let s = i;
-                    while i < c.len() && ide::is_word(c[i]) {
-                        i += 1;
-                    }
-                    let base: String = c[s..i].iter().collect();
-                    let (member, end) = if c.get(i) == Some(&'.') {
-                        let ms = i + 1;
-                        let mut e = ms;
-                        while e < c.len() && ide::is_word(c[e]) {
-                            e += 1;
-                        }
-                        (c[ms..e].iter().collect::<String>(), e)
-                    } else if c.get(i) == Some(&'[') && c.get(i + 1) == Some(&'"') {
-                        let ms = i + 2;
-                        let Some(q) = c[ms..].iter().position(|&x| x == '"') else { continue };
-                        let e = ms + q + 2; // past `"]`
-                        (c[ms..ms + q].iter().collect::<String>(), e.min(c.len()))
-                    } else {
-                        continue;
-                    };
-                    i = end;
-                    // `u.i2c.scl`: a signal, no type to show
-                    if c.get(end) == Some(&'.') || member.is_empty() {
-                        continue;
-                    }
-                    let Some(ide::Local::Comp(id)) = locals.get(&base) else { continue };
-                    let Some(p) = defs.part(id) else { continue };
-                    let label = if let Some(f) = p.ifaces.iter().find(|f| f.name == member) {
-                        defs.iface(&f.iface).map(|x| x.name.clone())
-                    } else {
-                        p.pins.iter().find(|x| x.name.as_deref() == Some(&member) || x.number == member).map(|x| x.dir.clone())
-                    };
-                    if let Some(l) = label {
-                        out.push(Hint { is_type: true, line: li, col: end, label: format!(": {l}"), tooltip: None });
-                    }
+            for o in ide::module_names(m) {
+                // `u.i2c.scl`: a signal, no type to show
+                let Role::Member(_, node, 0) = o.role else { continue };
+                if node.subs.len() != 1 {
+                    continue;
+                }
+                let Some(ide::Local::Comp(id)) = locals.get(node.base.as_str()) else { continue };
+                let Some(p) = defs.part(id) else { continue };
+                let member = &o.name.text;
+                let label = match p.ifaces.iter().find(|f| f.name == *member) {
+                    Some(f) => defs.iface(&f.iface).map(|x| x.name.clone()),
+                    None => p.pins.iter().find(|x| x.name.as_ref() == Some(member) || x.number == *member).map(|x| x.dir.clone()),
+                };
+                if let Some(l) = label {
+                    // after `.name`, or after `["name"]`
+                    let col = o.name.span().1 + if o.name.quoted { 2 } else { 0 };
+                    out.push(Hint { is_type: true, line: o.name.loc.line - 1, col, label: format!(": {l}"), tooltip: None });
                 }
             }
         }

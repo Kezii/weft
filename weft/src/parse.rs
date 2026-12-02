@@ -90,8 +90,89 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 // ---------------------------------------------------------------- AST
 
+/// A name as written in the source: its text (unquoted) and where it starts.
+/// The language server finds names by these positions.
+#[derive(Clone, Debug)]
+pub struct Name {
+    pub text: String,
+    pub loc: Loc,
+    /// Written as a string: `"D+"`, `kicad::"74xx"`.
+    pub quoted: bool,
+}
+
+impl Name {
+    /// Columns (0-based, in characters) of the text, without the quotes.
+    pub fn span(&self) -> (usize, usize) {
+        let s = self.loc.col - 1 + usize::from(self.quoted);
+        (s, s + self.text.chars().count())
+    }
+}
+
+impl std::ops::Deref for Name {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.text
+    }
+}
+
+impl fmt::Display for Name {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// Names compare by their text: where they are written does not matter.
+impl PartialEq for Name {
+    fn eq(&self, o: &Name) -> bool {
+        self.text == o.text
+    }
+}
+
+impl PartialEq<str> for Name {
+    fn eq(&self, o: &str) -> bool {
+        self.text == o
+    }
+}
+
+impl PartialEq<&str> for Name {
+    fn eq(&self, o: &&str) -> bool {
+        self.text == *o
+    }
+}
+
+impl PartialEq<String> for Name {
+    fn eq(&self, o: &String) -> bool {
+        self.text == *o
+    }
+}
+
+impl PartialEq<Name> for String {
+    fn eq(&self, o: &Name) -> bool {
+        *self == o.text
+    }
+}
+
 /// A `::`-separated path. Segments that are not identifiers come from strings.
-pub type Path = Vec<String>;
+#[derive(Clone, Debug, Default)]
+pub struct Path {
+    pub segs: Vec<String>,
+    /// The segments as written.
+    pub names: Vec<Name>,
+}
+
+impl std::ops::Deref for Path {
+    type Target = Vec<String>;
+    fn deref(&self) -> &Vec<String> {
+        &self.segs
+    }
+}
+
+impl Path {
+    fn push(&mut self, n: Name) {
+        self.segs.push(n.text.clone());
+        self.names.push(n);
+    }
+}
 
 pub fn show(p: &[String]) -> String {
     p.join("::")
@@ -100,11 +181,11 @@ pub fn show(p: &[String]) -> String {
 #[derive(Debug, Clone)]
 pub enum UseKind {
     /// `use a::b;` / `use a::b as x;`: the namespace (or a single item) under a name.
-    Name(String),
+    Name(Name),
     /// `use a::b::*;`
     Glob,
     /// `use a::b::{X, Y as Z};`
-    Names(Vec<(String, String)>),
+    Names(Vec<(Name, Name)>),
 }
 
 #[derive(Debug)]
@@ -123,22 +204,22 @@ pub enum PartBase {
 
 #[derive(Debug)]
 pub struct PinDecl {
-    pub name: Option<String>,
-    pub numbers: Vec<String>,
+    pub name: Option<Name>,
+    pub numbers: Vec<Name>,
     pub dir: String,
 }
 
 #[derive(Debug)]
 pub enum IfaceMap {
     /// ("TX1+", "TX1-"): in the order of the interface's signals.
-    Pos(Vec<String>),
+    Pos(Vec<Name>),
     /// (p = "TX1+", n = "TX1-")
-    Named(Vec<(String, String)>),
+    Named(Vec<(Name, Name)>),
 }
 
 #[derive(Debug)]
 pub struct IfaceDecl {
-    pub name: String,
+    pub name: Name,
     pub ty: Path,
     pub map: IfaceMap,
     pub loc: Loc,
@@ -146,36 +227,40 @@ pub struct IfaceDecl {
 
 #[derive(Debug)]
 pub struct PartDef {
-    pub name: String,
+    pub name: Name,
     pub base: PartBase,
     pub fields: Vec<(String, String)>,
     pub pins: Vec<PinDecl>,
     pub ifaces: Vec<IfaceDecl>,
     pub loc: Loc,
+    /// The closing `}`.
+    pub end: Loc,
 }
 
 #[derive(Debug)]
 pub struct InterfaceDef {
-    pub name: String,
+    pub name: Name,
     /// (signal, optional direction): directions are not checked in v0.
-    pub signals: Vec<(String, Option<String>)>,
+    pub signals: Vec<(Name, Option<String>)>,
     pub loc: Loc,
+    pub end: Loc,
 }
 
 #[derive(Debug)]
 pub struct ModuleDef {
-    pub name: String,
+    pub name: Name,
     /// (name, type): the type is a part (component port) or an interface.
-    pub ports: Vec<(String, Option<Path>)>,
+    pub ports: Vec<(Name, Option<Path>)>,
     pub body: Vec<Stmt>,
     pub loc: Loc,
+    pub end: Loc,
 }
 
 #[derive(Debug)]
 pub enum Stmt {
-    Net(Vec<(String, Loc)>, Option<Path>),
+    Net(Vec<Name>, Option<Path>),
     Nc(Vec<Node>),
-    Bind(String, Call, Loc),
+    Bind(Name, Call, Loc),
     Chain(Chain),
 }
 
@@ -189,20 +274,20 @@ pub struct Chain {
 pub enum Elem {
     Node(Node),
     Tuple(Vec<Node>, Loc),
-    Call(Option<String>, Call),
+    Call(Option<Name>, Call),
     Branch(Chain),
 }
 
 #[derive(Debug, Clone)]
 pub struct Node {
-    pub base: String,
-    pub subs: Vec<String>,
+    pub base: Name,
+    pub subs: Vec<Name>,
     pub loc: Loc,
 }
 
 impl Node {
     pub fn show(&self) -> String {
-        let mut s = self.base.clone();
+        let mut s = self.base.text.clone();
         for x in &self.subs {
             s.push('.');
             s.push_str(x);
@@ -216,6 +301,8 @@ pub struct Call {
     pub callee: Path,
     pub args: Vec<Arg>,
     pub loc: Loc,
+    /// The closing `)`.
+    pub end: Loc,
 }
 
 #[derive(Debug)]
@@ -228,7 +315,7 @@ pub enum Value {
 #[derive(Debug)]
 pub enum Arg {
     Pos(Value),
-    Named(String, Value, Loc),
+    Named(Name, Value, Loc),
 }
 
 // ---------------------------------------------------------------- cursor
@@ -292,14 +379,12 @@ impl Cursor {
 
     /// `--`: two consecutive '-', the first one with Joint spacing.
     fn is_dash2(&self) -> bool {
-        matches!(self.peek(), Some(TT::Punct('-', Spacing::Joint, _)))
-            && self.is_punct_at(1, '-')
+        matches!(self.peek(), Some(TT::Punct('-', Spacing::Joint, _))) && self.is_punct_at(1, '-')
     }
 
     /// `::` at offset n
     fn is_path_sep_at(&self, n: usize) -> bool {
-        matches!(self.peek_at(n), Some(TT::Punct(':', Spacing::Joint, _)))
-            && self.is_punct_at(n + 1, ':')
+        matches!(self.peek_at(n), Some(TT::Punct(':', Spacing::Joint, _))) && self.is_punct_at(n + 1, ':')
     }
 
     fn is_path_sep(&self) -> bool {
@@ -341,11 +426,15 @@ impl Cursor {
     }
 
     fn expect_ident(&mut self) -> Result<String> {
+        self.expect_name().map(|n| n.text)
+    }
+
+    fn expect_name(&mut self) -> Result<Name> {
         match self.peek() {
-            Some(TT::Ident(i, _)) => {
-                let s = i.clone();
+            Some(TT::Ident(i, l)) => {
+                let n = Name { text: i.clone(), loc: l.clone(), quoted: false };
                 self.pos += 1;
-                Ok(s)
+                Ok(n)
             }
             _ => self.err(format!("expected a name, found {}", self.describe())),
         }
@@ -363,11 +452,16 @@ impl Cursor {
     }
 
     fn expect_string(&mut self) -> Result<String> {
+        self.expect_quoted().map(|n| n.text)
+    }
+
+    fn expect_quoted(&mut self) -> Result<Name> {
         match self.peek() {
-            Some(TT::Literal(l, _)) => match unquote(l) {
+            Some(TT::Literal(l, loc)) => match unquote(l) {
                 Some(s) => {
+                    let n = Name { text: s, loc: loc.clone(), quoted: true };
                     self.pos += 1;
-                    Ok(s)
+                    Ok(n)
                 }
                 None => self.err("expected a string"),
             },
@@ -376,12 +470,13 @@ impl Cursor {
     }
 
     /// A path segment: identifier or string.
-    fn expect_seg(&mut self) -> Result<String> {
-        if self.is_string_at(0) { self.expect_string() } else { self.expect_ident() }
+    fn expect_seg(&mut self) -> Result<Name> {
+        if self.is_string_at(0) { self.expect_quoted() } else { self.expect_name() }
     }
 
     fn parse_path(&mut self) -> Result<Path> {
-        let mut p = vec![self.expect_seg()?];
+        let mut p = Path::default();
+        p.push(self.expect_seg()?);
         while self.is_path_sep() {
             self.pos += 2;
             p.push(self.expect_seg()?);
@@ -465,7 +560,8 @@ pub fn parse_partial(src: &str, file: &str) -> (Vec<Item>, Vec<Error>) {
 }
 
 fn parse_use(c: &mut Cursor, loc: Loc) -> Result<Item> {
-    let mut path = vec![c.expect_seg()?];
+    let mut path = Path::default();
+    path.push(c.expect_seg()?);
     let mut kind = None;
     while c.is_path_sep() {
         c.pos += 2;
@@ -482,7 +578,7 @@ fn parse_use(c: &mut Cursor, loc: Loc) -> Result<Item> {
                 let n = b.expect_seg()?;
                 let alias = if b.is_kw("as") {
                     b.next();
-                    b.expect_ident()?
+                    b.expect_name()?
                 } else {
                     n.clone()
                 };
@@ -500,9 +596,9 @@ fn parse_use(c: &mut Cursor, loc: Loc) -> Result<Item> {
         Some(k) => k,
         None if c.is_kw("as") => {
             c.next();
-            UseKind::Name(c.expect_ident()?)
+            UseKind::Name(c.expect_name()?)
         }
-        None => UseKind::Name(path.last().unwrap().clone()),
+        None => UseKind::Name(path.names.last().unwrap().clone()),
     };
     c.expect_punct(';')?;
     Ok(Item::Use { path, kind, loc })
@@ -516,7 +612,7 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
     }
     if c.is_kw("part") {
         c.next();
-        let name = c.expect_ident()?;
+        let name = c.expect_name()?;
         c.expect_punct('=')?;
         let base = if c.is_kw("kicad") && c.is_string_at(1) {
             c.next();
@@ -539,17 +635,17 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
                 b.skip_stmt();
             }
         }
-        return Ok(Item::Part(PartDef { name, base, fields, pins, ifaces, loc }));
+        return Ok(Item::Part(PartDef { name, base, fields, pins, ifaces, loc, end: b.end }));
     }
     if c.is_kw("interface") {
         c.next();
-        let name = c.expect_ident()?;
+        let name = c.expect_name()?;
         let (body, end) = c.expect_group(Delim::Brace)?;
         let mut b = c.sub(body, end);
         let mut signals = Vec::new();
         while !b.done() {
             let r = (|| {
-                let s = b.expect_ident()?;
+                let s = b.expect_name()?;
                 let dir = if b.is_punct(':') {
                     b.next();
                     Some(b.expect_ident()?)
@@ -567,16 +663,16 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
                 }
             }
         }
-        return Ok(Item::Interface(InterfaceDef { name, signals, loc }));
+        return Ok(Item::Interface(InterfaceDef { name, signals, loc, end: b.end }));
     }
     if c.is_kw("module") {
         c.next();
-        let name = c.expect_ident()?;
+        let name = c.expect_name()?;
         let (ps, pend) = c.expect_group(Delim::Paren)?;
         let mut p = c.sub(ps, pend);
         let mut ports = Vec::new();
         while !p.done() {
-            let pname = p.expect_ident()?;
+            let pname = p.expect_name()?;
             let ty = if p.is_punct(':') {
                 p.next();
                 Some(p.parse_path()?)
@@ -600,7 +696,7 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
                 }
             }
         }
-        return Ok(Item::Module(ModuleDef { name, ports, body: stmts, loc }));
+        return Ok(Item::Module(ModuleDef { name, ports, body: stmts, loc, end: b.end }));
     }
     c.err(format!("expected a definition (`use`, `part`, `interface`, `module`), found {}", c.describe()))
 }
@@ -631,7 +727,7 @@ fn parse_part_entry(
     } else if b.is_kw("iface") && b.is_ident_at(1) {
         let iloc = b.loc();
         b.next();
-        let name = b.expect_ident()?;
+        let name = b.expect_name()?;
         b.expect_punct(':')?;
         let ty = b.parse_path()?;
         b.expect_punct('=')?;
@@ -640,7 +736,7 @@ fn parse_part_entry(
         let map = if m.is_ident_at(0) && m.is_assign_at(1) {
             let mut v = Vec::new();
             while !m.done() {
-                let sig = m.expect_ident()?;
+                let sig = m.expect_name()?;
                 m.expect_punct('=')?;
                 v.push((sig, parse_pin_tok(&mut m)?));
                 if !m.done() {
@@ -665,7 +761,7 @@ fn parse_part_entry(
         b.expect_punct('=')?;
         let v = match parse_value(b)? {
             Value::Text(t) => t,
-            Value::Node(n) => n.base,
+            Value::Node(n) => n.base.text,
             Value::Tuple(_, l) => return Err(Error::at(&l, "a field takes a single value")),
         };
         b.expect_punct(';')?;
@@ -674,23 +770,22 @@ fn parse_part_entry(
     Ok(())
 }
 
-fn parse_pin_tok(c: &mut Cursor) -> Result<String> {
+fn parse_pin_tok(c: &mut Cursor) -> Result<Name> {
     match c.peek() {
-        Some(TT::Ident(i, _)) => {
-            let s = i.clone();
+        Some(TT::Ident(..)) => c.expect_name(),
+        Some(TT::Literal(l, loc)) => {
+            let n = match unquote(l) {
+                Some(text) => Name { text, loc: loc.clone(), quoted: true },
+                None => Name { text: l.clone(), loc: loc.clone(), quoted: false },
+            };
             c.next();
-            Ok(s)
-        }
-        Some(TT::Literal(l, _)) => {
-            let s = l.clone();
-            c.next();
-            Ok(unquote(&s).unwrap_or(s))
+            Ok(n)
         }
         _ => c.err(format!("expected a pin name or number, found {}", c.describe())),
     }
 }
 
-fn parse_pin_list(c: &mut Cursor) -> Result<Vec<String>> {
+fn parse_pin_list(c: &mut Cursor) -> Result<Vec<Name>> {
     let mut v = vec![parse_pin_tok(c)?];
     while c.is_punct(',') {
         c.next();
@@ -705,8 +800,7 @@ fn parse_stmt(c: &mut Cursor) -> Result<Stmt> {
         c.next();
         let mut names = Vec::new();
         loop {
-            let l = c.loc();
-            names.push((c.expect_ident()?, l));
+            names.push(c.expect_name()?);
             if c.is_punct(',') {
                 c.next();
             } else {
@@ -733,7 +827,7 @@ fn parse_stmt(c: &mut Cursor) -> Result<Stmt> {
         return Ok(Stmt::Nc(nodes));
     }
     if c.is_ident_at(0) && c.is_assign_at(1) {
-        let name = c.expect_ident()?;
+        let name = c.expect_name()?;
         c.next();
         let call = parse_call(c)?;
         c.expect_punct(';')?;
@@ -794,7 +888,7 @@ fn parse_elem(c: &mut Cursor) -> Result<Elem> {
     }
     // name: Part(...)   (single `:`, not `::`)
     if c.is_ident_at(0) && c.is_punct_at(1, ':') && !c.is_path_sep_at(1) {
-        let name = c.expect_ident()?;
+        let name = c.expect_name()?;
         c.next();
         return Ok(Elem::Call(Some(name), parse_call(c)?));
     }
@@ -813,7 +907,7 @@ fn parse_call(c: &mut Cursor) -> Result<Call> {
     while !a.done() {
         if a.is_ident_at(0) && a.is_assign_at(1) {
             let l = a.loc();
-            let k = a.expect_ident()?;
+            let k = a.expect_name()?;
             a.next();
             args.push(Arg::Named(k, parse_value(&mut a)?, l));
         } else {
@@ -823,7 +917,7 @@ fn parse_call(c: &mut Cursor) -> Result<Call> {
             a.expect_punct(',')?;
         }
     }
-    Ok(Call { callee, args, loc })
+    Ok(Call { callee, args, loc, end: a.end })
 }
 
 fn parse_value(c: &mut Cursor) -> Result<Value> {
@@ -851,14 +945,13 @@ fn parse_value(c: &mut Cursor) -> Result<Value> {
 
 fn parse_node(c: &mut Cursor) -> Result<Node> {
     let loc = c.loc();
-    let base = c.expect_ident()?;
+    let base = c.expect_name()?;
     let mut subs = Vec::new();
     loop {
         if c.is_punct('.') {
             c.next();
             subs.push(match c.next() {
-                Some(TT::Ident(i, _)) => i,
-                Some(TT::Literal(l, _)) => l,
+                Some(TT::Ident(text, loc) | TT::Literal(text, loc)) => Name { text, loc, quoted: false },
                 _ => return Err(Error::at(&loc, "expected a pin, port or signal name after `.`")),
             });
         } else if matches!(c.peek(), Some(TT::Group(Delim::Bracket, inner, ..))
@@ -868,7 +961,7 @@ fn parse_node(c: &mut Cursor) -> Result<Node> {
             // start with a string is a chain branch, not an index.
             let (ts, end) = c.expect_group(Delim::Bracket)?;
             let mut b = c.sub(ts, end);
-            subs.push(b.expect_string()?);
+            subs.push(b.expect_quoted()?);
             if !b.done() {
                 return b.err("expected `]`");
             }

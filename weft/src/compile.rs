@@ -8,7 +8,7 @@
 
 use crate::elab::{self, Import, SourceFile};
 use crate::home;
-use crate::parse::{self, show, Error, Item, Loc, UseKind};
+use crate::parse::{self, Error, Item, Loc, UseKind, show};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -92,14 +92,14 @@ impl Loader<'_> {
             let (file, label, rest) = self.locate(p, loc)?;
             let f = self.load(&file, label)?;
             match (kind, rest.as_slice()) {
-                (UseKind::Name(alias), []) => imports.push(Import::Namespace { alias: alias.clone(), file: f }),
+                (UseKind::Name(alias), []) => imports.push(Import::Namespace { alias: alias.to_string(), file: f }),
                 (UseKind::Name(alias), [name]) => {
-                    imports.push(Import::Item { alias: alias.clone(), file: f, name: name.clone(), loc: loc.clone() })
+                    imports.push(Import::Item { alias: alias.to_string(), file: f, name: name.clone(), loc: loc.clone() })
                 }
                 (UseKind::Glob, []) => imports.push(Import::Glob { file: f }),
                 (UseKind::Names(names), []) => {
                     for (n, a) in names {
-                        imports.push(Import::Item { alias: a.clone(), file: f, name: n.clone(), loc: loc.clone() });
+                        imports.push(Import::Item { alias: a.to_string(), file: f, name: n.to_string(), loc: loc.clone() });
                     }
                 }
                 _ => return Err(Error::at(loc, format!("`use {}`: no such file or item", show(p)))),
@@ -173,7 +173,8 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
                 Item::Module(m) => Some(m.name.clone()),
                 _ => None,
             })
-            .ok_or_else(|| Error::bare("no module to compile (set `top`)"))?,
+            .ok_or_else(|| Error::bare("no module to compile (set `top`)"))?
+            .to_string(),
     };
     let top_id = defs.top(&top)?;
     let mut e = elab::Elab::new(&defs);

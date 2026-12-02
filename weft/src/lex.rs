@@ -180,12 +180,12 @@ pub fn lex(src: &str, file: &str) -> Lexed {
             let mut kind = t.kind;
             // A weft string never spans lines (stricter than Rust): one that
             // does is really unterminated, so it is cut at the end of its line.
-            if let TokenKind::Literal { kind: LiteralKind::Str { .. }, .. } = t.kind {
-                if let Some(nl) = src[off..off + len].find('\n') {
-                    len = nl;
-                    restart = true;
-                    kind = TokenKind::Literal { kind: LiteralKind::Str { terminated: false }, suffix_start: nl as u32 };
-                }
+            if let TokenKind::Literal { kind: LiteralKind::Str { .. }, .. } = t.kind
+                && let Some(nl) = src[off..off + len].find('\n')
+            {
+                len = nl;
+                restart = true;
+                kind = TokenKind::Literal { kind: LiteralKind::Str { terminated: false }, suffix_start: nl as u32 };
             }
             let text = &src[off..off + len];
             let loc = Loc { file: file.to_string(), line, col };
@@ -219,12 +219,10 @@ pub fn lex(src: &str, file: &str) -> Lexed {
                         LiteralKind::RawStr { n_hashes: None }
                         | LiteralKind::RawByteStr { n_hashes: None }
                         | LiteralKind::RawCStr { n_hashes: None } => Some("invalid raw string"),
-                        LiteralKind::Int { empty_int: true, .. } => Some(
-                            "invalid number: `0b`, `0o` and `0x` start binary, octal and hex numbers (write `0R`, not `0ohm`)",
-                        ),
-                        LiteralKind::Float { empty_exponent: true, .. } => {
-                            Some("invalid number: `e` must be followed by an exponent")
+                        LiteralKind::Int { empty_int: true, .. } => {
+                            Some("invalid number: `0b`, `0o` and `0x` start binary, octal and hex numbers (write `0R`, not `0ohm`)")
                         }
+                        LiteralKind::Float { empty_exponent: true, .. } => Some("invalid number: `e` must be followed by an exponent"),
                         _ => None,
                     };
                     match msg {
@@ -257,7 +255,7 @@ pub fn lex(src: &str, file: &str) -> Lexed {
                 last.adjacent = prev_kept && keep;
             }
             if keep {
-                flat.push(Flat { kind: kind, text, loc, adjacent: false });
+                flat.push(Flat { kind, text, loc, adjacent: false });
             }
             prev_kept = keep;
             if restart {

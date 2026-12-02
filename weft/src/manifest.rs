@@ -195,9 +195,5 @@ fn parse_sym_lib_table(text: &str) -> Vec<(String, String)> {
         let end = chunk[start..].find('"')? + start;
         Some(chunk[start..end].to_string())
     }
-    text.split("(lib ")
-        .skip(1)
-        .filter(|c| !c.contains("(disabled)"))
-        .filter_map(|c| Some((field(c, "name")?, field(c, "uri")?)))
-        .collect()
+    text.split("(lib ").skip(1).filter(|c| !c.contains("(disabled)")).filter_map(|c| Some((field(c, "name")?, field(c, "uri")?))).collect()
 }

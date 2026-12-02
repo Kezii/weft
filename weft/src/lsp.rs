@@ -14,30 +14,27 @@
 //! next build assigns, after each part call.
 
 use crate::compile::{self, Options};
-use crate::manifest::Project;
-use crate::parse::Error;
 use crate::ide;
+use crate::manifest::Project;
 use crate::nav;
+use crate::parse::Error;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _,
-    PublishDiagnostics,
+    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _, PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest,
-    PrepareRenameRequest, References, Rename, Request as _, SignatureHelpRequest, WorkspaceSymbolRequest,
+    Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest,
+    References, Rename, Request as _, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionList, CompletionOptions, CompletionParams, CompletionResponse,
-    CompletionTextEdit, Diagnostic, DiagnosticSeverity, DocumentHighlight, DocumentHighlightKind,
-    DocumentHighlightParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, Documentation,
-    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability,
-    InitializeParams, InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, InlayHintTooltip, Location, MarkupContent,
-    MarkupKind, OneOf, ParameterInformation, ParameterLabel, Position, PrepareRenameResponse,
-    PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities,
-    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind,
-    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit,
-    WorkspaceSymbolParams, WorkspaceSymbolResponse,
+    CompletionItem, CompletionItemKind, CompletionList, CompletionOptions, CompletionParams, CompletionResponse, CompletionTextEdit,
+    Diagnostic, DiagnosticSeverity, DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams, DocumentSymbol,
+    DocumentSymbolParams, DocumentSymbolResponse, Documentation, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
+    HoverParams, HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, InlayHintTooltip,
+    Location, MarkupContent, MarkupKind, OneOf, ParameterInformation, ParameterLabel, Position, PrepareRenameResponse,
+    PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities, SignatureHelp, SignatureHelpOptions,
+    SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind, TextDocumentPositionParams, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -94,11 +91,7 @@ pub fn run() -> Result<(), Error> {
     let params = conn.initialize(serde_json::to_value(caps).unwrap()).map_err(|e| err(&e))?;
     let init: InitializeParams = serde_json::from_value(params).map_err(|e| err(&e))?;
     #[allow(deprecated)]
-    let root = init
-        .workspace_folders
-        .and_then(|f| f.into_iter().next().map(|f| f.uri))
-        .or(init.root_uri)
-        .and_then(|u| path_of(&u));
+    let root = init.workspace_folders.and_then(|f| f.into_iter().next().map(|f| f.uri)).or(init.root_uri).and_then(|u| path_of(&u));
     let mut s = Server {
         conn,
         docs: HashMap::new(),
@@ -274,10 +267,8 @@ impl Server {
     fn location(&self, s: &nav::Span) -> Option<Location> {
         let text = self.text(&s.path);
         let line = text.lines().nth(s.line).unwrap_or("");
-        let range = Range {
-            start: Position::new(s.line as u32, utf16_col(line, s.s)),
-            end: Position::new(s.line as u32, utf16_col(line, s.e)),
-        };
+        let range =
+            Range { start: Position::new(s.line as u32, utf16_col(line, s.s)), end: Position::new(s.line as u32, utf16_col(line, s.e)) };
         Some(Location { uri: Url::from_file_path(&s.path).ok()?, range })
     }
 
@@ -325,11 +316,9 @@ impl Server {
         for (path, e) in edits {
             let Ok(uri) = Url::from_file_path(&path) else { continue };
             let v = match e {
-                nav::FileEdit::Spans(spans, new) => spans
-                    .iter()
-                    .filter_map(|s| self.location(s))
-                    .map(|l| TextEdit { range: l.range, new_text: new.clone() })
-                    .collect(),
+                nav::FileEdit::Spans(spans, new) => {
+                    spans.iter().filter_map(|s| self.location(s)).map(|l| TextEdit { range: l.range, new_text: new.clone() }).collect()
+                }
                 nav::FileEdit::Whole(text) => {
                     let old = self.text(&path);
                     let last = old.split('\n').count().saturating_sub(1);
@@ -374,10 +363,8 @@ impl Server {
                 start: Position::new(s.line as u32, utf16_col(line(s.line), s.s)),
                 end: Position::new(s.line as u32, utf16_col(line(s.line), s.e)),
             };
-            let range = Range {
-                start: Position::new(s.first as u32, 0),
-                end: Position::new(s.last as u32, utf16_col(line(s.last), usize::MAX)),
-            };
+            let range =
+                Range { start: Position::new(s.first as u32, 0), end: Position::new(s.last as u32, utf16_col(line(s.last), usize::MAX)) };
             DocumentSymbol {
                 name: s.name,
                 detail: s.detail,
@@ -401,10 +388,10 @@ impl Server {
         open.sort();
         files.extend(open);
         for f in files {
-            if let (opts, _, Some((m, _))) = self.project(&f) {
-                if !mains.iter().any(|(_, x)| *x == m) {
-                    mains.push((opts, m));
-                }
+            if let (opts, _, Some((m, _))) = self.project(&f)
+                && !mains.iter().any(|(_, x)| *x == m)
+            {
+                mains.push((opts, m));
             }
         }
         let mut found: Vec<nav::WsSymbol> = Vec::new();
@@ -470,19 +457,21 @@ impl Server {
 
     /// Whether `main` loads `path` (so the file is checked through it).
     fn reaches(&self, main: &Path, path: &Path, opts: &Options) -> bool {
-        main == path || compile::load(main, opts).is_ok_and(|files| files.iter().any(|f| {
-            let p = PathBuf::from(&f.path);
-            p.canonicalize().unwrap_or(p) == path
-        }))
+        main == path
+            || compile::load(main, opts).is_ok_and(|files| {
+                files.iter().any(|f| {
+                    let p = PathBuf::from(&f.path);
+                    p.canonicalize().unwrap_or(p) == path
+                })
+            })
     }
 
     fn notification(&mut self, n: Notification) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
         let changed = match n.method.as_str() {
             DidOpenTextDocument::METHOD => {
                 let p: lsp_types::DidOpenTextDocumentParams = serde_json::from_value(n.params)?;
-                path_of(&p.text_document.uri).map(|path| {
+                path_of(&p.text_document.uri).inspect(|path| {
                     self.docs.insert(path.clone(), p.text_document.text);
-                    path
                 })
             }
             DidChangeTextDocument::METHOD => {
@@ -528,10 +517,10 @@ impl Server {
         }
         let (seen, r) = result.unwrap_or_else(|| compile::check(path, None, &opts));
         // remember the text if it loads, for completion while it does not
-        if let Some(t) = self.docs.get(path) {
-            if compile::load(path, &opts).is_ok() {
-                self.last_good.insert(path.to_path_buf(), t.clone());
-            }
+        if let Some(t) = self.docs.get(path)
+            && compile::load(path, &opts).is_ok()
+        {
+            self.last_good.insert(path.to_path_buf(), t.clone());
         }
 
         // diagnostics per file
@@ -593,10 +582,10 @@ fn footprint_index(uri: &Url) -> Vec<String> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.extension().is_some_and(|x| x == "kicad_mod") {
-                    if let Some(s) = p.file_stem() {
-                        v.push(format!("{nick}:{}", s.to_string_lossy()));
-                    }
+                if p.extension().is_some_and(|x| x == "kicad_mod")
+                    && let Some(s) = p.file_stem()
+                {
+                    v.push(format!("{nick}:{}", s.to_string_lossy()));
                 }
             }
         }

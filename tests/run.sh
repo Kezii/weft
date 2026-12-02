@@ -26,6 +26,19 @@ bad()  { fail=$((fail + 1)); echo "FAIL  $1"; [ -f "$2" ] && sed 's/^/      /' "
 target=$(cd "$root/weft" && cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
 weft="$target/release/weft"
 
+# ---- 0. style: rustfmt (weft/rustfmt.toml) and clippy without warnings ----
+if (cd "$root/weft" && cargo fmt --check) > "$tmp/log" 2>&1; then
+  ok "rustfmt: sources formatted"
+else
+  echo "run: cd weft && cargo fmt" >> "$tmp/log"
+  bad "rustfmt: sources not formatted" "$tmp/log"
+fi
+if (cd "$root/weft" && cargo clippy --release -q -- -D warnings) > "$tmp/log" 2>&1; then
+  ok "clippy: no warnings"
+else
+  bad "clippy: warnings" "$tmp/log"
+fi
+
 # ---- 1. project tests ----
 for manifest in $(find "$root/examples" -name Weft.toml | sort); do
   dir=$(dirname "$manifest")

@@ -35,7 +35,7 @@ Two ways to use it:
 | `weft/` | Rust crate: the `weft` binary (cargo-like CLI) |
 | `weft/src/main.rs` | CLI: `new`, `build`, `check`, `ir`, `test`, `diff`, `import`, `lib`, `lsp` |
 | `weft/src/lex.rs` | lexer: Rust's token rules (`rustc_lexer`) → token trees; never gives up, reports every error |
-| `weft/src/parse.rs` | parser → AST, with error recovery (`parse_partial` for a file being edited) |
+| `weft/src/parse.rs` | parser → AST, with error recovery (`parse_partial` for a file being edited); every name keeps where it is written (`Name`), calls and definitions where they end |
 | `weft/src/elab.rs` | parts, module flattening, net union-find, designators, IR JSON |
 | `weft/src/compile.rs` | file loading, `use` resolution (incl. `use kicad::Lib`), top module choice |
 | `weft/src/manifest.rs` | `Weft.toml`, project sym-lib-table |
@@ -50,8 +50,8 @@ Two ways to use it:
 | `weft/py/netlist.py` | reads a `kicadsexpr` netlist |
 | `weft/py/netdiff.py` | netlist comparison up to designators and net names |
 | `weft/src/lsp.rs` | `weft lsp`: language server protocol (diagnostics on unsaved buffers, requests) |
-| `weft/src/ide.rs` | completion, hover, go to definition: context from the text, meaning from `elab`'s name resolution |
-| `weft/src/nav.rs` | project-wide LSP features: references, checked rename (with weft.lock and bom.csv), signature help, symbols, inlay hints (designators, pin types) |
+| `weft/src/ide.rs` | completion (context from the text before the cursor); the names of the AST with their role, what each refers to and where it is declared; hover, go to definition. Meaning from `elab`'s name resolution |
+| `weft/src/nav.rs` | project-wide LSP features on `ide`'s names: references, checked rename (with weft.lock and bom.csv), signature help, symbols, inlay hints (designators, pin types) |
 | `editors/` | editor support: tree-sitter grammar, Zed extension (see `editors/README.md`) |
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |
@@ -193,6 +193,8 @@ bookkeeping of the USB-C bench; `bom.csv` from footprint-only parts
 
 - **Build**: `cd weft && cargo build --release`. The build directory is
   cargo's (`cargo metadata` → `target_directory`).
+- **Style**: `cargo fmt` (`weft/rustfmt.toml`) and `cargo clippy` without
+  warnings; `tests/run.sh` checks both.
 - **Tests**: `tests/run.sh` (add `--libs` after `weft lib sync` to check that
   every stock library loads). Each project under `examples/`
   has a `Weft.toml` with `[[test]]` entries comparing its netlist with a real

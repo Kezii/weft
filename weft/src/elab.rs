@@ -4,9 +4,7 @@
 use crate::parse::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub const DIRS: &[&str] = &[
-    "In", "Out", "Io", "Od", "Oe", "Tri", "Passive", "PowerIn", "PowerOut", "Nc", "Free", "Unspecified",
-];
+pub const DIRS: &[&str] = &["In", "Out", "Io", "Od", "Oe", "Tri", "Passive", "PowerIn", "PowerOut", "Nc", "Free", "Unspecified"];
 
 /// Fields an instance can always set, besides the part's own.
 pub const INSTANCE_FIELDS: &[&str] = &["value", "footprint", "datasheet", "ref"];
@@ -98,8 +96,7 @@ impl Part {
 
     /// Pin numbers matching a pin name or a pin number.
     fn lookup(&self, s: &str) -> Vec<String> {
-        let by_name: Vec<String> =
-            self.pins.iter().filter(|p| p.name.as_deref() == Some(s)).map(|p| p.number.clone()).collect();
+        let by_name: Vec<String> = self.pins.iter().filter(|p| p.name.as_deref() == Some(s)).map(|p| p.number.clone()).collect();
         if !by_name.is_empty() {
             return by_name;
         }
@@ -140,22 +137,19 @@ impl<'a> Defs<'a> {
                     return Ok(r);
                 }
                 for imp in &self.files[file].imports {
-                    if let Import::Item { alias, file: f, name: n, loc: iloc } = imp {
-                        if alias == name {
-                            return local(*f, n).ok_or_else(|| {
-                                Error::at(iloc, format!("`{}` has no `{n}`", self.files[*f].label))
-                            });
-                        }
+                    if let Import::Item { alias, file: f, name: n, loc: iloc } = imp
+                        && alias == name
+                    {
+                        return local(*f, n).ok_or_else(|| Error::at(iloc, format!("`{}` has no `{n}`", self.files[*f].label)));
                     }
                 }
                 let mut found: Vec<(DefId, Kind)> = Vec::new();
                 for imp in &self.files[file].imports {
-                    if let Import::Glob { file: f } = imp {
-                        if let Some(r) = local(*f, name) {
-                            if !found.iter().any(|(id, _)| *id == r.0) {
-                                found.push(r);
-                            }
-                        }
+                    if let Import::Glob { file: f } = imp
+                        && let Some(r) = local(*f, name)
+                        && !found.iter().any(|(id, _)| *id == r.0)
+                    {
+                        found.push(r);
                     }
                 }
                 match found.len() {
@@ -172,20 +166,15 @@ impl<'a> Defs<'a> {
             }
             [ns, name] => {
                 for imp in &self.files[file].imports {
-                    if let Import::Namespace { alias, file: f } = imp {
-                        if alias == ns {
-                            return local(*f, name).ok_or_else(|| {
-                                Error::at(loc, format!("`{}` has no `{name}`", self.files[*f].label))
-                            });
-                        }
+                    if let Import::Namespace { alias, file: f } = imp
+                        && alias == ns
+                    {
+                        return local(*f, name).ok_or_else(|| Error::at(loc, format!("`{}` has no `{name}`", self.files[*f].label)));
                     }
                 }
                 Err(Error::at(loc, format!("unknown namespace `{ns}` (add `use ...::{ns};`)")))
             }
-            _ => Err(Error::at(
-                loc,
-                format!("`{}`: only `Name` or `Namespace::Name` (import the namespace with `use`)", show(path)),
-            )),
+            _ => Err(Error::at(loc, format!("`{}`: only `Name` or `Namespace::Name` (import the namespace with `use`)", show(path)))),
         }
     }
 
@@ -200,8 +189,7 @@ impl<'a> Defs<'a> {
     /// The top module, looked up in the main file (index 0).
     pub fn top(&self, name: &str) -> Result<DefId> {
         let loc = Loc { file: self.files[0].path.clone(), line: 1, col: 1 };
-        self.resolve_kind(0, &[name.to_string()], Kind::Module, &loc)
-            .map_err(|_| Error::bare(format!("top module `{name}` not found")))
+        self.resolve_kind(0, &[name.to_string()], Kind::Module, &loc).map_err(|_| Error::bare(format!("top module `{name}` not found")))
     }
 
     pub fn has_local_module(&self, name: &str) -> bool {
@@ -243,8 +231,7 @@ impl<'a> Defs<'a> {
     /// imported by name, and glob imports (a name in several globs is left out,
     /// as it would be ambiguous).
     pub fn visible(&self, file: usize) -> Vec<(String, Kind, DefId)> {
-        let mut v: Vec<(String, Kind, DefId)> =
-            self.locals[file].iter().map(|(n, k)| (n.clone(), *k, (file, n.clone()))).collect();
+        let mut v: Vec<(String, Kind, DefId)> = self.locals[file].iter().map(|(n, k)| (n.clone(), *k, (file, n.clone()))).collect();
         let mut globbed: HashMap<String, Vec<(Kind, DefId)>> = HashMap::new();
         for imp in &self.files[file].imports {
             match imp {
@@ -297,10 +284,10 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
                 Item::Module(m) => (&m.name, Kind::Module, &m.loc),
                 Item::Use { .. } => continue,
             };
-            if locals[fi].insert(name.clone(), kind).is_some() {
+            if locals[fi].insert(name.to_string(), kind).is_some() {
                 return Err(Error::at(loc, format!("`{name}` is defined twice in this file")));
             }
-            let id = (fi, name.clone());
+            let id = (fi, name.to_string());
             match it {
                 Item::Part(p) => {
                     raw_parts.insert(id, p);
@@ -325,9 +312,9 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
             if sigs.contains(s) {
                 return Err(Error::at(&i.loc, format!("signal `{s}` declared twice")));
             }
-            sigs.push(s.clone());
+            sigs.push(s.to_string());
         }
-        defs.ifaces.insert(id, Iface { name: i.name.clone(), signals: sigs });
+        defs.ifaces.insert(id, Iface { name: i.name.to_string(), signals: sigs });
     }
     let ids: Vec<DefId> = raw_parts.keys().cloned().collect();
     for id in ids {
@@ -336,12 +323,7 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
     Ok(defs)
 }
 
-fn resolve_part(
-    id: &DefId,
-    raw: &HashMap<DefId, &PartDef>,
-    defs: &mut Defs,
-    stack: &mut Vec<DefId>,
-) -> Result<Part> {
+fn resolve_part(id: &DefId, raw: &HashMap<DefId, &PartDef>, defs: &mut Defs, stack: &mut Vec<DefId>) -> Result<Part> {
     if let Some(p) = defs.parts.get(id) {
         return Ok(p.clone());
     }
@@ -356,7 +338,7 @@ fn resolve_part(
                 return Err(Error::at(&def.loc, format!("invalid lib_id `{lib_id}`: expected \"Library:Symbol\"")));
             }
             Part {
-                name: def.name.clone(),
+                name: def.name.to_string(),
                 lib_id: lib_id.clone(),
                 fields: Vec::new(),
                 pins: Vec::new(),
@@ -367,7 +349,7 @@ fn resolve_part(
         PartBase::Part(path) => {
             let base = defs.resolve_kind(id.0, path, Kind::Part, &def.loc)?;
             let mut b = resolve_part(&base, raw, defs, stack)?;
-            b.name = def.name.clone();
+            b.name = def.name.to_string();
             b
         }
     };
@@ -384,7 +366,7 @@ fn resolve_part(
             if part.pins.iter().any(|p| &p.number == n) {
                 return Err(Error::at(&def.loc, format!("pin number `{n}` declared twice")));
             }
-            part.pins.push(Pin { number: n.clone(), name: d.name.clone(), dir: d.dir.clone() });
+            part.pins.push(Pin { number: n.to_string(), name: d.name.as_ref().map(|n| n.to_string()), dir: d.dir.clone() });
         }
     }
     for (k, v) in &def.fields {
@@ -398,16 +380,22 @@ fn resolve_part(
                 if v.len() != iface.signals.len() {
                     return Err(Error::at(
                         &decl.loc,
-                        format!("`{}` has {} signals ({}), got {} pin(s)", iface.name, iface.signals.len(), iface.signals.join(", "), v.len()),
+                        format!(
+                            "`{}` has {} signals ({}), got {} pin(s)",
+                            iface.name,
+                            iface.signals.len(),
+                            iface.signals.join(", "),
+                            v.len()
+                        ),
                     ));
                 }
-                v.clone()
+                v.iter().map(|n| n.to_string()).collect()
             }
             IfaceMap::Named(v) => {
                 let mut out = Vec::new();
                 for s in &iface.signals {
                     match v.iter().find(|(k, _)| k == s) {
-                        Some((_, pin)) => out.push(pin.clone()),
+                        Some((_, pin)) => out.push(pin.to_string()),
                         None => return Err(Error::at(&decl.loc, format!("signal `{s}` of `{}` is not mapped", iface.name))),
                     }
                 }
@@ -425,7 +413,7 @@ fn resolve_part(
         if part.ifaces.iter().any(|i| i.name == decl.name) || !part.lookup(&decl.name).is_empty() {
             return Err(Error::at(&decl.loc, format!("`{}` already has a pin or interface named `{}`", part.name, decl.name)));
         }
-        part.ifaces.push(PartIface { name: decl.name.clone(), iface: iid, pins });
+        part.ifaces.push(PartIface { name: decl.name.to_string(), iface: iid, pins });
     }
     defs.parts.insert(id.clone(), part.clone());
     Ok(part)
@@ -507,8 +495,9 @@ struct Comp {
     ref_: Option<String>,
     pin_net: BTreeMap<String, usize>,
     nc: BTreeSet<String>,
-    /// The call that created it.
+    /// The call that created it, and its closing `)`.
     loc: Loc,
+    end: Loc,
 }
 
 #[derive(Clone)]
@@ -646,7 +635,7 @@ impl<'a> Elab<'a> {
                     let n = self.nets.new_net();
                     self.nets.mark_explicit(n);
                     let o = self.tick();
-                    self.nets.name(n, 0, o, p.clone());
+                    self.nets.name(n, 0, o, p.to_string());
                     self.top_ports.push(n);
                     ports.push(Bind::Net(n));
                 }
@@ -656,9 +645,7 @@ impl<'a> Elab<'a> {
                         self.top_ports.extend(&nets);
                         ports.push(Bind::Bundle(iid, nets));
                     }
-                    _ => {
-                        return Err(Error::at(&def.loc, format!("the top module cannot have component ports (`{p}`)")))
-                    }
+                    _ => return Err(Error::at(&def.loc, format!("the top module cannot have component ports (`{p}`)"))),
                 },
             }
         }
@@ -686,7 +673,7 @@ impl<'a> Elab<'a> {
                     let o = self.tick();
                     self.nets.name(*n, scope.depth, o, format!("{}{p}", scope.prefix));
                     self.nets.mark_explicit(*n);
-                    self.label(scope.id, 0, *n, p.clone());
+                    self.label(scope.id, 0, *n, p.to_string());
                 }
                 Bind::Bundle(iid, nets) => {
                     let sigs = self.defs.ifaces[iid].signals.clone();
@@ -697,10 +684,10 @@ impl<'a> Elab<'a> {
                         self.label(scope.id, 0, *n, format!("{p}.{s}"));
                     }
                 }
-                Bind::Comp(ci) => self.scopes[scope.id].comps.push((p.clone(), *ci)),
+                Bind::Comp(ci) => self.scopes[scope.id].comps.push((p.to_string(), *ci)),
                 _ => {}
             }
-            scope.binds.insert(p.clone(), b);
+            scope.binds.insert(p.to_string(), b);
         }
         for st in &def.body {
             self.stmt(st, scope)?;
@@ -714,14 +701,11 @@ impl<'a> Elab<'a> {
             Stmt::Net(names, ty) => {
                 let iface = match ty {
                     None => None,
-                    Some(t) => {
-                        let loc = &names[0].1;
-                        Some(self.defs.resolve_kind(scope.file, t, Kind::Interface, loc)?)
-                    }
+                    Some(t) => Some(self.defs.resolve_kind(scope.file, t, Kind::Interface, &names[0].loc)?),
                 };
-                for (n, loc) in names {
-                    if scope.binds.contains_key(n) {
-                        return Err(Error::at(loc, format!("`{n}` is already defined in this module")));
+                for n in names {
+                    if scope.binds.contains_key(n.as_str()) {
+                        return Err(Error::at(&n.loc, format!("`{n}` is already defined in this module")));
                     }
                     let b = match &iface {
                         None => {
@@ -729,7 +713,7 @@ impl<'a> Elab<'a> {
                             self.nets.mark_explicit(id);
                             let o = self.tick();
                             self.nets.name(id, scope.depth, o, format!("{}{n}", scope.prefix));
-                            self.label(scope.id, 1, id, n.clone());
+                            self.label(scope.id, 1, id, n.to_string());
                             Bind::Net(id)
                         }
                         Some(iid) => {
@@ -741,7 +725,7 @@ impl<'a> Elab<'a> {
                             Bind::Bundle(iid.clone(), nets)
                         }
                     };
-                    scope.binds.insert(n.clone(), b);
+                    scope.binds.insert(n.to_string(), b);
                 }
             }
             Stmt::Nc(nodes) => {
@@ -753,17 +737,17 @@ impl<'a> Elab<'a> {
                 }
             }
             Stmt::Bind(name, call, loc) => {
-                if scope.binds.contains_key(name) {
+                if scope.binds.contains_key(name.as_str()) {
                     return Err(Error::at(loc, format!("`{name}` is already defined in this module")));
                 }
                 let b = self.call(call, Some(name), scope)?;
-                scope.binds.insert(name.clone(), b);
+                scope.binds.insert(name.to_string(), b);
             }
             Stmt::Chain(ch) => {
                 if let [Elem::Call(name, call)] = ch.elems.as_slice() {
-                    let b = self.call(call, name.as_deref(), scope)?;
+                    let b = self.call(call, name.as_ref().map(|n| n.as_str()), scope)?;
                     if let Some(n) = name {
-                        scope.binds.insert(n.clone(), b);
+                        scope.binds.insert(n.to_string(), b);
                     }
                 } else {
                     let tree = self.pre(&ch.elems, scope)?;
@@ -803,11 +787,11 @@ impl<'a> Elab<'a> {
                     }
                     ("value".to_string(), v, &call.loc)
                 }
-                Arg::Named(k, v, l) => (k.clone(), v, l),
+                Arg::Named(k, v, l) => (k.to_string(), v, l),
             };
             let text = match v {
                 Value::Text(t) => t.clone(),
-                Value::Node(n) if n.subs.is_empty() => n.base.clone(),
+                Value::Node(n) if n.subs.is_empty() => n.base.to_string(),
                 Value::Node(n) => return Err(Error::at(&n.loc, "expected a value, found a pin reference")),
                 Value::Tuple(_, l) => return Err(Error::at(l, "expected a value, found a tuple")),
             };
@@ -831,6 +815,7 @@ impl<'a> Elab<'a> {
             pin_net: BTreeMap::new(),
             nc: BTreeSet::new(),
             loc: call.loc.clone(),
+            end: call.end.clone(),
         });
         Ok(Bind::Comp(self.comps.len() - 1))
     }
@@ -854,13 +839,12 @@ impl<'a> Elab<'a> {
                 },
             };
             let (pname, pty) = &def.ports[idx];
-            let bind = self.port_arg(id.0, pname, pty.as_deref(), v, &call.loc, scope)?;
+            let bind = self.port_arg(id.0, pname, pty.as_ref().map(|t| t.as_slice()), v, &call.loc, scope)?;
             if ports[idx].replace(bind).is_some() {
                 return Err(Error::at(&call.loc, format!("port `{pname}` connected twice")));
             }
         }
-        let missing: Vec<&str> =
-            def.ports.iter().zip(&ports).filter(|(_, n)| n.is_none()).map(|((p, _), _)| p.as_str()).collect();
+        let missing: Vec<&str> = def.ports.iter().zip(&ports).filter(|(_, n)| n.is_none()).map(|((p, _), _)| p.as_str()).collect();
         if !missing.is_empty() {
             return Err(Error::at(&call.loc, format!("unconnected ports: {}", missing.join(", "))));
         }
@@ -868,7 +852,7 @@ impl<'a> Elab<'a> {
         let inst = match name {
             Some(n) => n.to_string(),
             None => {
-                let c = scope.anon.entry(def.name.clone()).or_insert(0);
+                let c = scope.anon.entry(def.name.to_string()).or_insert(0);
                 *c += 1;
                 format!("{}#{}", def.name, c)
             }
@@ -876,7 +860,7 @@ impl<'a> Elab<'a> {
         let si = match name {
             Some(n) => Inst::Named(n.to_string()),
             None => Inst::Anon(
-                def.name.clone(),
+                def.name.to_string(),
                 ports
                     .iter()
                     .filter_map(|b| match b {
@@ -902,12 +886,12 @@ impl<'a> Elab<'a> {
         let port_map = def
             .ports
             .iter()
-            .filter_map(|(p, _)| match &sub.binds[p] {
-                b @ (Bind::Net(_) | Bind::Bundle(..)) => Some((p.clone(), b.clone())),
+            .filter_map(|(p, _)| match &sub.binds[p.as_str()] {
+                b @ (Bind::Net(_) | Bind::Bundle(..)) => Some((p.to_string(), b.clone())),
                 _ => None,
             })
             .collect();
-        Ok(Bind::Mod(def.name.clone(), port_map))
+        Ok(Bind::Mod(def.name.to_string(), port_map))
     }
 
     /// The value passed to a module port.
@@ -932,7 +916,7 @@ impl<'a> Elab<'a> {
         };
         match self.port_type(mod_file, ty, call_loc)? {
             (pid, Kind::Part) => match v {
-                Value::Node(n) if n.subs.is_empty() => match scope.binds.get(&n.base) {
+                Value::Node(n) if n.subs.is_empty() => match scope.binds.get(n.base.as_str()) {
                     Some(Bind::Comp(ci)) => {
                         let part = &self.comps[*ci].part;
                         if !part.lineage.contains(&pid) {
@@ -951,9 +935,7 @@ impl<'a> Elab<'a> {
                 let conn = match v {
                     Value::Node(n) => self.node(n, scope)?,
                     Value::Tuple(nodes, l) => self.tuple(nodes, l, scope)?,
-                    Value::Text(t) => {
-                        return Err(Error::at(call_loc, format!("port `{pname}` takes a `{}`, found `{t}`", show(ty))))
-                    }
+                    Value::Text(t) => return Err(Error::at(call_loc, format!("port `{pname}` takes a `{}`, found `{t}`", show(ty)))),
                 };
                 let iface = &self.defs.ifaces[&iid];
                 match conn {
@@ -963,10 +945,9 @@ impl<'a> Elab<'a> {
                         call_loc,
                         format!("port `{pname}` is a `{}` ({} signals), the tuple has {}", iface.name, iface.signals.len(), nets.len()),
                     )),
-                    Conn::Bundle(Some(other), _) => Err(Error::at(
-                        call_loc,
-                        format!("port `{pname}` is a `{}`, got a `{}`", iface.name, self.defs.ifaces[&other].name),
-                    )),
+                    Conn::Bundle(Some(other), _) => {
+                        Err(Error::at(call_loc, format!("port `{pname}` is a `{}`, got a `{}`", iface.name, self.defs.ifaces[&other].name)))
+                    }
                     Conn::Net(_) => Err(Error::at(call_loc, format!("port `{pname}` is a `{}`, got a single net", iface.name))),
                 }
             }
@@ -994,7 +975,7 @@ impl<'a> Elab<'a> {
     }
 
     fn comp_pins(&mut self, node: &Node, scope: &Scope) -> Result<(usize, Vec<String>)> {
-        let Some(Bind::Comp(ci)) = scope.binds.get(&node.base).cloned() else {
+        let Some(Bind::Comp(ci)) = scope.binds.get(node.base.as_str()).cloned() else {
             return Err(Error::at(&node.loc, format!("`{}` is not a component", node.base)));
         };
         let [sub] = node.subs.as_slice() else {
@@ -1021,7 +1002,7 @@ impl<'a> Elab<'a> {
     fn node(&mut self, node: &Node, scope: &mut Scope) -> Result<Conn> {
         let subs = node.subs.as_slice();
         let too_deep = || Error::at(&node.loc, format!("`{}`: too many `.` levels", node.show()));
-        match scope.binds.get(&node.base).cloned() {
+        match scope.binds.get(node.base.as_str()).cloned() {
             Some(Bind::Net(n)) => match subs {
                 [] => Ok(Conn::Net(n)),
                 [s, ..] => Err(Error::at(&node.loc, format!("`{}` is a net, it has no `.{s}`", node.base))),
@@ -1067,7 +1048,7 @@ impl<'a> Elab<'a> {
                 let Some(first) = subs.first() else {
                     return Err(Error::at(&node.loc, format!("`{}` is a `{m}` module: name the port", node.base)));
                 };
-                match (ports.get(first), &subs[1..]) {
+                match (ports.get(first.as_str()), &subs[1..]) {
                     (None, _) => Err(Error::at(&node.loc, format!("module `{m}` has no port `{first}`"))),
                     (Some(Bind::Net(n)), []) => Ok(Conn::Net(*n)),
                     (Some(Bind::Bundle(iid, nets)), []) => Ok(Conn::Bundle(Some(iid.clone()), nets.clone())),
@@ -1080,9 +1061,9 @@ impl<'a> Elab<'a> {
                 let id = self.nets.new_net();
                 let o = self.tick();
                 self.nets.name(id, scope.depth, o, format!("{}{}", scope.prefix, node.base));
-                self.nets.implicit_loc[id] = Some((node.base.clone(), node.loc.clone()));
-                self.label(scope.id, 1, id, node.base.clone());
-                scope.binds.insert(node.base.clone(), Bind::Net(id));
+                self.nets.implicit_loc[id] = Some((node.base.to_string(), node.loc.clone()));
+                self.label(scope.id, 1, id, node.base.to_string());
+                scope.binds.insert(node.base.to_string(), Bind::Net(id));
                 Ok(Conn::Net(id))
             }
             None => Err(Error::at(&node.loc, format!("`{}` is not defined", node.base))),
@@ -1112,18 +1093,15 @@ impl<'a> Elab<'a> {
                     if kind != Kind::Part {
                         return Err(Error::at(&call.loc, format!("a {} cannot be placed in a chain (v0)", kind_name(kind))));
                     }
-                    R::Call(name.clone(), call)
+                    R::Call(name.as_ref().map(|n| n.to_string()), call)
                 }
                 Elem::Branch(ch) => R::Branch(self.pre(&ch.elems, scope)?, ch.loc.clone()),
             });
         }
-        if let Some(R::Call(_, call)) = out.last() {
-            if out.len() > 1 || matches!(elems.first(), Some(Elem::Call(..))) {
-                return Err(Error::at(
-                    &call.loc,
-                    format!("the chain ends on `{}`: its second end is left unconnected", show(&call.callee)),
-                ));
-            }
+        if let Some(R::Call(_, call)) = out.last()
+            && (out.len() > 1 || matches!(elems.first(), Some(Elem::Call(..))))
+        {
+            return Err(Error::at(&call.loc, format!("the chain ends on `{}`: its second end is left unconnected", show(&call.callee))));
         }
         Ok(out)
     }
@@ -1145,10 +1123,10 @@ impl<'a> Elab<'a> {
         fn shorts<'t>(t: &'t [R<'t>], before: Option<&'t R<'t>>) -> Option<Loc> {
             let mut prev = before;
             for r in t {
-                if let (Some(R::Conn(a, _)), R::Conn(b, l)) = (prev, r) {
-                    if matches!(a, Conn::Net(_)) != matches!(b, Conn::Net(_)) {
-                        return Some(l.clone());
-                    }
+                if let (Some(R::Conn(a, _)), R::Conn(b, l)) = (prev, r)
+                    && matches!(a, Conn::Net(_)) != matches!(b, Conn::Net(_))
+                {
+                    return Some(l.clone());
                 }
                 if let R::Branch(sub, _) = r {
                     if let Some(l) = shorts(sub, prev) {
@@ -1172,13 +1150,10 @@ impl<'a> Elab<'a> {
             if *n != w {
                 return Err(Error::at(l, format!("bundles of different width in one chain ({w} and {n})")));
             }
-            if let (Some(a), Some(b)) = (&first_iface, i) {
-                if a != b {
-                    return Err(Error::at(
-                        l,
-                        format!("`{}` and `{}` in one chain", self.defs.ifaces[a].name, self.defs.ifaces[b].name),
-                    ));
-                }
+            if let (Some(a), Some(b)) = (&first_iface, i)
+                && a != b
+            {
+                return Err(Error::at(l, format!("`{}` and `{}` in one chain", self.defs.ifaces[a].name, self.defs.ifaces[b].name)));
             }
         }
         let _ = loc;
@@ -1207,10 +1182,10 @@ impl<'a> Elab<'a> {
                     }
                     let b = self.call(call, name.as_deref(), scope)?;
                     let Bind::Comp(ci) = b else { unreachable!() };
-                    if let Some(n) = name {
-                        if scope.binds.insert(n.clone(), Bind::Comp(ci)).is_some() {
-                            return Err(Error::at(&call.loc, format!("`{n}` is already defined in this module")));
-                        }
+                    if let Some(n) = name
+                        && scope.binds.insert(n.clone(), Bind::Comp(ci)).is_some()
+                    {
+                        return Err(Error::at(&call.loc, format!("`{n}` is already defined in this module")));
                     }
                     let nums: Vec<String> = self.comps[ci].part.pins.iter().map(|p| p.number.clone()).collect();
                     if nums.len() != 2 {
@@ -1323,7 +1298,7 @@ impl<'a> Elab<'a> {
                 }
             };
             // the parent index keeps siblings of different parents apart
-            seg.push(format!("{}\u{0}{s}", self.scopes[sid].parent.map_or(usize::MAX, |p| p)));
+            seg.push(format!("{}\u{0}{s}", self.scopes[sid].parent.unwrap_or(usize::MAX)));
             args.push(a);
         }
         untwin(&mut seg, |i| args[i].clone());
@@ -1346,14 +1321,15 @@ impl<'a> Elab<'a> {
         let mut taken: BTreeSet<String> = self.comps.iter().filter_map(|c| c.ref_.clone()).collect();
         let locked: HashMap<&str, &str> = self.lock.iter().map(|(r, k)| (k.as_str(), r.as_str())).collect();
         let mut refs: Vec<Option<String>> = self.comps.iter().map(|c| c.ref_.clone()).collect();
-        for ci in 0..self.comps.len() {
-            if refs[ci].is_some() {
+        for (ci, slot) in refs.iter_mut().enumerate() {
+            if slot.is_some() {
                 continue;
             }
-            if let Some(&r) = locked.get(keys[ci].as_str()) {
-                if split_ref(r).0 == prefix(ci) && taken.insert(r.to_string()) {
-                    refs[ci] = Some(r.to_string());
-                }
+            if let Some(&r) = locked.get(keys[ci].as_str())
+                && split_ref(r).0 == prefix(ci)
+                && taken.insert(r.to_string())
+            {
+                *slot = Some(r.to_string());
             }
         }
         let mut next: HashMap<String, usize> = HashMap::new();
@@ -1363,8 +1339,8 @@ impl<'a> Elab<'a> {
             *e = (*e).max(n);
         }
         let mut fresh = Vec::new();
-        for ci in 0..self.comps.len() {
-            if refs[ci].is_some() {
+        for (ci, slot) in refs.iter_mut().enumerate() {
+            if slot.is_some() {
                 continue;
             }
             let p = prefix(ci);
@@ -1373,7 +1349,7 @@ impl<'a> Elab<'a> {
                 *n += 1;
                 let r = format!("{p}{n}");
                 if taken.insert(r.clone()) {
-                    refs[ci] = Some(r);
+                    *slot = Some(r);
                     break;
                 }
             }
@@ -1428,7 +1404,8 @@ impl<'a> Elab<'a> {
                     (*ci, format!("{}.{label}", refs[*ci]), num.clone(), p.map_or("Unspecified", |x| x.dir.as_str()))
                 })
                 .collect();
-            let show = |v: &[&(usize, String, String, &str)]| v.iter().map(|(_, n, _, d)| format!("{n} ({d})")).collect::<Vec<_>>().join(", ");
+            let show =
+                |v: &[&(usize, String, String, &str)]| v.iter().map(|(_, n, _, d)| format!("{n} ({d})")).collect::<Vec<_>>().join(", ");
             let of = |ds: &[&str]| pins.iter().filter(|p| ds.contains(&p.3)).collect::<Vec<_>>();
             if pins.len() > 1 {
                 // one error per pin name: `NC = 1, 2, 13, 14` is one group
@@ -1523,10 +1500,10 @@ impl<'a> Elab<'a> {
         let mut ports = Vec::new();
         for n in self.top_ports.clone() {
             let r = self.nets.find(n);
-            if let Some(name) = names.get(&r) {
-                if !ports.contains(name) {
-                    ports.push(name.clone());
-                }
+            if let Some(name) = names.get(&r)
+                && !ports.contains(name)
+            {
+                ports.push(name.clone());
             }
         }
         let mut comps = Vec::new();
@@ -1547,7 +1524,7 @@ impl<'a> Elab<'a> {
                 symbol_pins: c.part.pins.iter().map(|p| (p.number.clone(), p.name.clone().unwrap_or_default(), p.dir.clone())).collect(),
                 pins,
                 nc: c.nc.iter().cloned().collect(),
-                loc: c.loc.clone(),
+                end: c.end.clone(),
             });
         }
         let mut net_list: Vec<(&String, usize)> = names.iter().map(|(r, n)| (n, *r)).collect();
@@ -1555,7 +1532,8 @@ impl<'a> Elab<'a> {
         let nets = net_list
             .iter()
             .map(|(name, r)| {
-                let nodes = members.get(r).map(|m| m.iter().map(|(ci, num)| (refs[*ci].clone(), num.clone())).collect()).unwrap_or_default();
+                let nodes =
+                    members.get(r).map(|m| m.iter().map(|(ci, num)| (refs[*ci].clone(), num.clone())).collect()).unwrap_or_default();
                 ((*name).clone(), nodes)
             })
             .collect();
@@ -1591,8 +1569,9 @@ pub struct OutComp {
     /// (pin number, net name), connected pins only.
     pub pins: Vec<(String, String)>,
     pub nc: Vec<String>,
-    /// The call that created it (not in the IR): for the language server.
-    pub loc: Loc,
+    /// The closing `)` of the call that created it (not in the IR): for the
+    /// language server.
+    pub end: Loc,
 }
 
 impl OutComp {
@@ -1618,12 +1597,8 @@ impl Design {
             list(self.ports.iter().map(|p| js(p)).collect())
         );
         for (i, c) in self.comps.iter().enumerate() {
-            let fields = c
-                .fields
-                .iter()
-                .filter(|(k, _)| k != "value" && k != "footprint")
-                .map(|(k, v)| format!("{}: {}", js(k), js(v)))
-                .collect();
+            let fields =
+                c.fields.iter().filter(|(k, _)| k != "value" && k != "footprint").map(|(k, v)| format!("{}: {}", js(k), js(v))).collect();
             let symbol_pins = c.symbol_pins.iter().map(|(n, name, d)| format!("[{}, {}, {}]", js(n), js(name), js(d))).collect();
             let pins = c.pins.iter().map(|(n, net)| format!("{}: {}", js(n), js(net))).collect();
             out.push_str(&format!(

@@ -173,9 +173,8 @@ pub fn row(path: &std::path::Path, part: &str, value: &str) -> Option<Vec<(Strin
     let (header, rows) = read_csv(&text).ok()?;
     let col = |name: &str| header.iter().position(|h| h == name);
     let (p, v) = (col("part")?, col("value")?);
-    let cells = rows.into_iter().map(|(_, r)| r).find(|r| {
-        r.get(p).map(|s| s.trim()) == Some(part) && r.get(v).map(|s| s.trim()) == Some(value)
-    })?;
+    let cells =
+        rows.into_iter().map(|(_, r)| r).find(|r| r.get(p).map(|s| s.trim()) == Some(part) && r.get(v).map(|s| s.trim()) == Some(value))?;
     Some(header.into_iter().zip(cells).map(|(h, c)| (h, c.trim().to_string())).collect())
 }
 
@@ -208,15 +207,12 @@ pub(crate) fn ref_order(r: &str) -> (String, usize) {
 // ---------------------------------------------------------------- CSV (RFC 4180)
 
 fn csv_line<'a>(cells: impl Iterator<Item = &'a str>) -> String {
-    let cells: Vec<String> = cells
-        .map(|c| {
-            if c.contains([',', '"', '\n', '\r']) || c != c.trim() {
-                format!("\"{}\"", c.replace('"', "\"\""))
-            } else {
-                c.to_string()
-            }
-        })
-        .collect();
+    let cells: Vec<String> =
+        cells
+            .map(|c| {
+                if c.contains([',', '"', '\n', '\r']) || c != c.trim() { format!("\"{}\"", c.replace('"', "\"\"")) } else { c.to_string() }
+            })
+            .collect();
     cells.join(",") + "\n"
 }
 
