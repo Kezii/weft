@@ -112,7 +112,8 @@ mutate "$usb" usb_c.weft usb_c.cap_flipped_strict differ    's/a -- C(100nF) -- 
 # bom.weft: manufacturing data out of the source
 mutate "$usb" bom.weft   usb_c.bom_entry_lost differ        '/^  R {/d'
 mutate "$usb" bom.weft   usb_c.bom_value_first equal        's/^}$/  R(910k) { footprint = "Resistor_SMD:R_0402_1005Metric"; }\n}/; s/^  R { footprint = "Resistor_SMD:R_0402_1005Metric"; }/  R { footprint = "Resistor_SMD:R_0603_1608Metric"; }\n  R(0R) { footprint = "Resistor_SMD:R_0402_1005Metric"; }\n  R(200k) { footprint = "Resistor_SMD:R_0402_1005Metric"; }\n  R(4.7k) { footprint = "Resistor_SMD:R_0402_1005Metric"; }/'
-mutate "$usb" bom.weft   usb_c.bom_source_wins equal        's/^use kicad::Device::{R, C};/&\nuse usb_c::Smf5v0a;/; s/^}$/  Smf5v0a { footprint = "Diode_SMD:D_SMA"; }\n}/'
+mutate "$usb" bom.weft   usb_c.bom_source_wins equal        's/Diode_SMD:D_SOD-123F/Diode_SMD:D_SMA/' \
+  usb_c.weft 's/value = "SMF5.0A";/& footprint = "Diode_SMD:D_SOD-123F";/'
 mutate "$usb" bom.weft   usb_c.bom_dup_entry  compile_error '/^  R {/p'
 mutate "$usb" bom.weft   usb_c.bom_value_spelling differ    's/^}$/  R(4k7) { footprint = "Resistor_SMD:R_0603_1608Metric"; }\n}/'
 mutate "$usb" bom.weft   usb_c.bom_value_field compile_error 's/^  R {/  R { value = "1k";/'

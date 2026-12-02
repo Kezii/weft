@@ -8,13 +8,13 @@ use kicad::easyeda2kicad::HD3SS3220RNHR;      // project-local library: [libs] i
 use std::iface::{DiffPair, I2c};
 
 // ---- project parts: stock symbols with pin groups ----
-// Passives are used as they are (R, C): their footprints are in bom.weft. A
-// part that is one specific component can fix its footprint here instead.
+// Footprints are in bom.weft. The pin groups (iface) are worth declaring for
+// pairs used more than once; a pin whose name is not an identifier can also be
+// named directly: j["TX1+"].
 
-part Smf5v0a = D_TVS { value = "SMF5.0A"; footprint = "Diode_SMD:D_SOD-123F"; }
+part Smf5v0a = D_TVS { value = "SMF5.0A"; }
 
 part UsbC = USB_C_Receptacle {
-  footprint = "Connector_USB:USB_C_Receptacle_Molex_105450-0101";
   iface usb2 : DiffPair = ("D+", "D-");
   iface tx1  : DiffPair = ("TX1+", "TX1-");
   iface rx1  : DiffPair = ("RX1+", "RX1-");

@@ -309,7 +309,9 @@ Where bundles come from:
     iface i2c : I2c      = (scl = "SCL/OUT2", sda = "SDA/OUT1");   // by name
   }
   ```
-  Used as `j.tx1`; one signal as `j.tx1.p`.
+  Used as `j.tx1`; one signal as `j.tx1.p`. Worth it for a part used in
+  several places (an MCU, a library part); for a pair used once a tuple does
+  the same: `(j["TX1+"], j["TX1-"]) ~ mux.tx1`.
 - **Module ports** typed with an interface: `module AcCouple(a: DiffPair, b: DiffPair)`.
   On the top module they become one port per signal, named `<port>_<signal>`
   (`host_tx_p`, `host_tx_n`): sheet pins in KiCad.
@@ -415,6 +417,8 @@ u.VCC33 ~ v3v3 -- C(100nF) -- gnd;
   errors). Next to a branch either is accepted.
 - An element is a **node** (net, pin, pad, port, single-signal interface) or a
   **two-terminal** (a two-pin part; a module with `ends`, not implemented).
+- A pin is `u.NAME`, `u.3` by pad number, or `u["D+"]` when its name is not
+  an identifier (`u["SCL/OUT2"]`).
 - Consecutive two-terminals: an anonymous net between them. Consecutive nodes:
   the same net.
 - `[ ... ]` is a **branch** from the current node (SMILES-style branches).

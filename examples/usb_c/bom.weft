@@ -1,9 +1,12 @@
-// Manufacturing data: what the generic parts of usb_c.weft are bought as.
-// The parts with a footprint of their own (UsbC, Smf5v0a, ...) need nothing.
+// Manufacturing data: what the parts of usb_c.weft are bought as. The chips
+// (HD3SS3220, TPD4E05) take the footprint of their KiCad symbol.
 
 use kicad::Device::{R, C};
+use usb_c::{Smf5v0a, UsbC};
 
 bom {
   R { footprint = "Resistor_SMD:R_0402_1005Metric"; }
   C { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+  Smf5v0a { footprint = "Diode_SMD:D_SOD-123F"; }
+  UsbC { footprint = "Connector_USB:USB_C_Receptacle_Molex_105450-0101"; }
 }
