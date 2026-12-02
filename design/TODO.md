@@ -68,7 +68,7 @@ are in `open-questions.md`.
 
 ## Tooling
 
-- [ ] Parallel `weft lib sync` (today ~2 minutes on one core).
+- [x] Parallel `weft lib sync` (223 stock libraries: 2:16 -> 19 s on 16 cores).
 - [x] Error-tolerant lexer and parser (`rustc_lexer`, recovery, all errors).
 - [ ] Keep comments in the token stream (formatter, doc comments on parts).
 - [x] LSP: diagnostics, completion, hover; tree-sitter grammar; Zed extension.

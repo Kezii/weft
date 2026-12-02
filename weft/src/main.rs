@@ -389,13 +389,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 if libs.is_empty() {
                     libs = home::stock_symbol_libs();
                 }
-                let mut failed = 0;
-                for l in &libs {
-                    if let Err(e) = home::kicad_lib(l, true) {
-                        eprintln!("   {e}");
-                        failed += 1;
-                    }
-                }
+                let failed = sync_libs(&libs);
                 println!("{} of {} libraries converted into {}", libs.len() - failed, libs.len(), home::home().join("kicad").display());
                 return Ok(failed == 0);
             }
@@ -405,6 +399,46 @@ fn run(mut args: Args) -> Result<bool, Error> {
         other => return Err(Error::bare(format!("unknown command `{other}` (see weft help)"))),
     }
     Ok(true)
+}
+
+/// Converts the libraries in parallel (one worker per core, at most one per
+/// library) and reports them in input order. Returns the number of failures.
+fn sync_libs(libs: &[String]) -> usize {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Write the embedded scripts once, before the workers start.
+    if let Err(e) = home::python_dir() {
+        eprintln!("   {e}");
+        return libs.len();
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(libs.len());
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<(bool, String)>>> = libs.iter().map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(l) = libs.get(i) else { break };
+                    let (r, mut log) = home::kicad_lib_captured(l, true);
+                    let ok = r.is_ok();
+                    if let Err(e) = r {
+                        log.push_str(&format!("   {e}\n"));
+                    }
+                    *results[i].lock().unwrap() = Some((ok, log));
+                }
+            });
+        }
+    });
+    let mut failed = 0;
+    for r in results {
+        let (ok, log) = r.into_inner().unwrap().unwrap_or((false, String::new()));
+        eprint!("{log}");
+        if !ok {
+            failed += 1;
+        }
+    }
+    failed
 }
 
 fn main() -> ExitCode {

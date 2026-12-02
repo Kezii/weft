@@ -31,14 +31,24 @@ fn mkdir(p: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(p).map_err(|e| Error::bare(format!("{}: {e}", p.display())))
 }
 
+/// Makes sure the embedded scripts are on disk (call before spawning threads).
+pub fn python_dir() -> Result<PathBuf, Error> {
+    script_dir()
+}
+
 /// Writes the scripts to WEFT_HOME/py/<fingerprint>/ (once per version).
 fn script_dir() -> Result<PathBuf, Error> {
     let h = fnv(SCRIPTS.iter().flat_map(|(n, s)| n.bytes().chain(s.bytes())));
     let dir = home().join("py").join(format!("{h:016x}"));
     if !dir.join(".ok").exists() {
         mkdir(&dir)?;
+        // Temporary name unique to this process and thread, then an atomic
+        // rename: a concurrent reader never sees a half-written script.
+        let id = format!("{}.{:?}", std::process::id(), std::thread::current().id());
         for (n, s) in SCRIPTS {
-            std::fs::write(dir.join(n), s).map_err(|e| Error::bare(format!("{n}: {e}")))?;
+            let tmp = dir.join(format!("{n}.{id}.tmp"));
+            std::fs::write(&tmp, s).map_err(|e| Error::bare(format!("{n}: {e}")))?;
+            std::fs::rename(&tmp, dir.join(n)).map_err(|e| Error::bare(format!("{n}: {e}")))?;
         }
         std::fs::write(dir.join(".ok"), "").ok();
     }
@@ -84,13 +94,29 @@ fn remove_generated(p: &Path) {
     std::fs::remove_file(p).ok();
 }
 
-/// Runs an embedded script; returns whether it succeeded.
-pub fn python(script: &str, args: &[String]) -> Result<bool, Error> {
+fn python_command(script: &str, args: &[String]) -> Result<(Command, String), Error> {
     let dir = script_dir()?;
     let py = std::env::var("WEFT_PYTHON").unwrap_or_else(|_| "python3".into());
-    let status =
-        Command::new(&py).arg("-B").arg(dir.join(script)).args(args).status().map_err(|e| Error::bare(format!("cannot run {py}: {e}")))?;
+    let mut c = Command::new(&py);
+    c.arg("-B").arg(dir.join(script)).args(args);
+    Ok((c, py))
+}
+
+/// Runs an embedded script; returns whether it succeeded.
+pub fn python(script: &str, args: &[String]) -> Result<bool, Error> {
+    let (mut c, py) = python_command(script, args)?;
+    let status = c.status().map_err(|e| Error::bare(format!("cannot run {py}: {e}")))?;
     Ok(status.success())
+}
+
+/// Like `python`, but captures the script's output into `log` instead of
+/// letting it interleave with other scripts running at the same time.
+fn python_captured(script: &str, args: &[String], log: &mut String) -> Result<bool, Error> {
+    let (mut c, py) = python_command(script, args)?;
+    let o = c.stdin(std::process::Stdio::null()).output().map_err(|e| Error::bare(format!("cannot run {py}: {e}")))?;
+    log.push_str(&String::from_utf8_lossy(&o.stdout));
+    log.push_str(&String::from_utf8_lossy(&o.stderr));
+    Ok(o.status.success())
 }
 
 /// Standard library files embedded in the binary: `use std::<name>::...`.
@@ -165,13 +191,31 @@ pub fn std_file(name: &str) -> Result<PathBuf, Error> {
 
 /// `use kicad::Lib;` -> WEFT_HOME/kicad/Lib.weft, converted on first use.
 pub fn kicad_lib(nick: &str, force: bool) -> Result<PathBuf, Error> {
+    let mut log = String::new();
+    let r = convert_kicad_lib(nick, force, &mut log, false);
+    eprint!("{log}");
+    r
+}
+
+/// Same as `kicad_lib`, but the progress messages and the converter's output
+/// are returned (in order) instead of printed, so that several libraries can
+/// be converted in parallel and reported one after another. Each library only
+/// writes its own files (`<nick>.weft`, `.weft.tmp`, `.weft.stamp`).
+pub fn kicad_lib_captured(nick: &str, force: bool) -> (Result<PathBuf, Error>, String) {
+    let mut log = String::new();
+    let r = convert_kicad_lib(nick, force, &mut log, true);
+    (r, log)
+}
+
+fn convert_kicad_lib(nick: &str, force: bool, log: &mut String, capture: bool) -> Result<PathBuf, Error> {
     let dir = home().join("kicad");
     let file = dir.join(format!("{nick}.weft"));
     if force || !file.exists() || !converted_by_this_version(&file) {
         mkdir(&dir)?;
-        eprintln!("   converting KiCad library `{nick}` -> {}", file.display());
+        log.push_str(&format!("   converting KiCad library `{nick}` -> {}\n", file.display()));
         remove_generated(&file);
-        let ok = python("kicad2weft.py", &["--lib".into(), nick.into(), "-o".into(), file.display().to_string()])?;
+        let args = ["--lib".into(), nick.into(), "-o".into(), file.display().to_string()];
+        let ok = if capture { python_captured("kicad2weft.py", &args, log)? } else { python("kicad2weft.py", &args)? };
         if !ok {
             return Err(Error::bare(format!("converting library `{nick}` failed")));
         }
