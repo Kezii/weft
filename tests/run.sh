@@ -8,7 +8,8 @@
 #    that passes proves nothing.
 # 3. bom.csv and weft.lock: the committed files are up to date, merging keeps
 #    hand-written data, designators survive reordering.
-# 4. With --libs: every converted stock KiCad library must load (weft lib sync first).
+# 4. The lexer accepts and rejects exactly what rustc does (tests/lex/cases.txt).
+# 5. With --libs: every converted stock KiCad library must load (weft lib sync first).
 #
 # Usage: tests/run.sh [--libs]
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -153,7 +154,29 @@ lock_case insert_first "$dcdc" dcdc.weft \
   's.replace("  vout -- R(33k)", "  net sense;\n  vout -- R(0R) -- sense -- C(1nF) -- gnd;\n  vout -- R(33k)")' \
   '> R204 Feedback/R(sense,vout);> C207 Feedback/C(gnd,sense);'
 
-# ---- 4. stock libraries ----
+# ---- 4. lexer: weft and rustc agree ----
+# Every value in tests/lex/cases.txt is accepted or rejected by both (rustc
+# sees the file as the input of a macro, like a future `weft!`).
+if command -v rustc > /dev/null; then
+  mkdir -p "$tmp/lex"; nlex=0; badlex=""
+  while IFS= read -r v; do
+    case "$v" in ''|'#'*) continue ;; esac
+    nlex=$((nlex + 1))
+    printf 'part X = kicad "Device:R" {\n  f = %s;\n  pins 1, 2 : Passive;\n}\nmodule Main() {}\n' "$v" > "$tmp/lex/c.weft"
+    if "$root/tools/rustlex.sh" "$tmp/lex/c.weft" > /dev/null 2>&1; then r=ok; else r=error; fi
+    if "$weft" check "$tmp/lex/c.weft" > /dev/null 2>&1; then w=ok; else w=error; fi
+    [ "$r" = "$w" ] || badlex="$badlex $v(rustc:$r,weft:$w)"
+  done < "$root/tests/lex/cases.txt"
+  if [ -z "$badlex" ]; then ok "lexer agrees with rustc on $nlex values"; else bad "lexer disagrees with rustc:$badlex"; fi
+fi
+
+# Error recovery: every line of tests/lex/broken.weft that ends with
+# `// error` is reported, and no other line.
+want=$(grep -n '// error$' "$root/tests/lex/broken.weft" | cut -d: -f1 | tr '\n' ' ')
+got=$("$weft" check "$root/tests/lex/broken.weft" 2>&1 | sed -n 's/^[^:]*:\([0-9]*\):[0-9]*: error.*/\1/p' | sort -nu | tr '\n' ' ')
+if [ "$got" = "$want" ]; then ok "error recovery: all errors reported"; else echo "want: $want"; echo "got:  $got"; bad "error recovery"; fi
+
+# ---- 5. stock libraries ----
 if [ "$1" = "--libs" ]; then
   libs=$("$weft" lib path)/kicad
   n=0; nfail=0

@@ -1,8 +1,0 @@
-[package]
-name = "tokcheck"
-version = "0.1.0"
-edition = "2021"
-description = "Checks that a .weft file can be tokenized as Rust macro input"
-
-[dependencies]
-proc-macro2 = { version = "1", features = ["span-locations"] }

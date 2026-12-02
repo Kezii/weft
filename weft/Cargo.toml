@@ -2,9 +2,10 @@
 name = "weft"
 version = "0.0.1"
 edition = "2024"
-description = "weft: schemi elettrici come codice, compilati verso KiCad"
+description = "weft: electrical schematics as code, compiled to KiCad"
 
 [dependencies]
-proc-macro2 = { version = "1", features = ["span-locations"] }
+ra-ap-rustc_lexer = "0.186.0"
+rustc-literal-escaper = "0.0.8"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

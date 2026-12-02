@@ -56,8 +56,8 @@ are in `open-questions.md`.
 ## Tooling
 
 - [ ] Parallel `weft lib sync` (today ~2 minutes on one core).
-- [ ] Own lexer that keeps comments (formatter, docs) and gives better errors
-      than `proc_macro2`'s "cannot parse string into token stream".
+- [x] Error-tolerant lexer and parser (`rustc_lexer`, recovery, all errors).
+- [ ] Keep comments in the token stream (formatter, doc comments on parts).
 - [ ] `weft fmt`, LSP, tree-sitter grammar.
 - [ ] `.kicad_sch` → `.weft` import of whole schematics.
 - [ ] Port the Python KiCad I/O to Rust if the python3 dependency becomes a problem.

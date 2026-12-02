@@ -4,6 +4,7 @@ mod bom;
 mod compile;
 mod elab;
 mod home;
+mod lex;
 mod lock;
 mod manifest;
 mod parse;

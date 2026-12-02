@@ -34,7 +34,8 @@ Two ways to use it:
 |------|------|
 | `weft/` | Rust crate: the `weft` binary (cargo-like CLI) |
 | `weft/src/main.rs` | CLI: `new`, `build`, `check`, `ir`, `test`, `diff`, `import`, `lib` |
-| `weft/src/parse.rs` | tokens (`proc_macro2` token trees) and parser → AST |
+| `weft/src/lex.rs` | lexer: Rust's token rules (`rustc_lexer`) → token trees; never gives up, reports every error |
+| `weft/src/parse.rs` | parser → AST, with error recovery (`parse_partial` for a file being edited) |
 | `weft/src/elab.rs` | parts, module flattening, net union-find, designators, IR JSON |
 | `weft/src/compile.rs` | file loading, `use` resolution (incl. `use kicad::Lib`), top module choice |
 | `weft/src/manifest.rs` | `Weft.toml`, project sym-lib-table |
@@ -51,7 +52,7 @@ Two ways to use it:
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |
 | `design/` | full language design (draft: v0 implements a subset), TODO, open questions, notes |
-| `tools/` | dev utilities: `rustlex.sh` (rustc token check), `tokcheck/`, `dump_pins.py` |
+| `tools/` | dev utilities: `rustlex.sh` (rustc token check), `dump_pins.py` |
 
 ## Boundaries
 
@@ -202,5 +203,7 @@ bookkeeping of the USB-C bench; `bom.csv` from footprint-only parts
   `bom.csv` and `weft.lock`, which are project state (`tests/run.sh` checks
   they are up to date).
 - **Syntax**: every `.weft` file must stay tokenizable by `rustc`
-  (`tools/rustlex.sh FILE`), because the same parser will later serve a
+  (`tools/rustlex.sh FILE`). The lexer uses rustc's own crate plus the
+  literal checks rustc makes (`tests/lex/cases.txt` keeps them in agreement),
+  because the same parser will later serve a
   `weft! { ... }` macro.

@@ -1,6 +1,7 @@
 #!/bin/sh
 # rustlex.sh FILE...  — checks that each .weft file is valid input for a Rust
-# macro, using rustc's real lexer (stricter than proc_macro2's).
+# macro, using rustc itself. tests/run.sh uses it to keep weft's lexer in
+# agreement with rustc.
 # It wraps the file in `eat! { ... }` with a macro_rules that accepts any token.
 out=${TMPDIR:-/tmp}/weft-rustlex.$$
 mkdir -p "$out"

@@ -1,0 +1,32 @@
+// Error recovery: every line that ends with the marker comment must be
+// reported, and nothing else. tests/run.sh checks the line numbers.
+use kicad::Device::{R, C};
+
+part R0402 = R {
+  footprint = "Resistor_SMD:R_0402_1005Metric";
+  value = ;                                   // error
+}
+
+interface Pair {
+  p;
+  n : ;                                       // error
+}
+
+module A(x, y) {
+  x -- R(0ohm) -- y;                          // error
+  x -- R(10k) -- y;
+  x ~~ y;                                     // error
+}
+
+part = C {}                                   // error
+
+module B(x, y) {
+  x -- C(100nF) -- y;
+  x -- R("open) -- y;                         // error
+}
+
+module C2(a, b) {
+  a -- C(1nF) -- b;
+  a -- [R(1k) -- b;                           // error
+  a -- R(2k) -- b;
+}
