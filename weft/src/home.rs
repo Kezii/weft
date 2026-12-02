@@ -200,7 +200,7 @@ pub fn kicad_lib(nick: &str, force: bool) -> Result<PathBuf, Error> {
 /// Same as `kicad_lib`, but the progress messages and the converter's output
 /// are returned (in order) instead of printed, so that several libraries can
 /// be converted in parallel and reported one after another. Each library only
-/// writes its own files (`<nick>.weft`, `.weft.tmp`, `.weft.stamp`).
+/// writes its own files (`<nick>.weft`, its `.stamp` and a temporary file).
 pub fn kicad_lib_captured(nick: &str, force: bool) -> (Result<PathBuf, Error>, String) {
     let mut log = String::new();
     let r = convert_kicad_lib(nick, force, &mut log, true);
