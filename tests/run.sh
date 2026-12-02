@@ -213,6 +213,244 @@ bom_case ambiguous \
   '  L(4u7) { LCSC = "C1"; }' \
   'L201 match both `L(4.7uH)` here and `L(4u7)` at line 11'
 
+# Edge cases of bom.weft on scratch projects that need no KiCad library (the
+# symbols are only names). bomx NAME EXIT SOURCE BOM WANT...: `weft bom` must
+# exit with EXIT and its output (messages, then the table) must contain each
+# WANT line, or not contain it when it starts with `!`. $BOMX_TOML adds
+# Weft.toml lines (a `[bom]` table). bom.weft starts on line 1.
+bomx_parts='part R = kicad "Device:R" { prefix = "R"; pins 1, 2 : Passive; }
+part C = kicad "Device:C" { prefix = "C"; pins 1, 2 : Passive; }
+part C0805 = C { footprint = "F0805"; }
+part C0805X = C0805 { }'
+bomx() {
+  local name=$1 want_rc=$2 src=$3 bomtxt=$4; shift 4
+  local work="$tmp/bomx/$name"; rm -rf "$work"; mkdir -p "$work"
+  printf '[package]\nname = "t"\nsource = "t.weft"\ntop = "Top"\n%s\n' "$BOMX_TOML" > "$work/Weft.toml"
+  printf '%s\nmodule Top() {\n  net A, B;\n%s\n}\n' "$bomx_parts" "$src" > "$work/t.weft"
+  printf '%s\n' "$bomtxt" > "$work/${BOMX_FILE:-bom.weft}"
+  (cd "$work" && "$weft" bom -o out.csv; echo "exit=$?"; cat out.csv 2>/dev/null) > "$tmp/log" 2>&1
+  local good=1 w
+  grep -qx "exit=$want_rc" "$tmp/log" || { good=0; echo "want: exit=$want_rc" >> "$tmp/log"; }
+  for w in "$@"; do
+    case $w in
+      '!'*) if grep -qF -- "${w#!}" "$tmp/log"; then good=0; echo "unwanted: ${w#!}" >> "$tmp/log"; fi ;;
+      *) grep -qF -- "$w" "$tmp/log" || { good=0; echo "want: $w" >> "$tmp/log"; } ;;
+    esac
+  done
+  if [ $good = 1 ]; then ok "bom: $name"; else bad "bom: $name" "$tmp/log"; fi
+}
+# no requirement unless a case says so: only the table's content matters
+BOMX_TOML='[bom]
+required = []'
+
+# values compare by magnitude, whatever the spelling, the unit or the case of k
+bomx value_spellings 0 \
+  '  A -- R(4k7) -- B;  A -- C(0.1u) -- B;  A -- R(2.2k) -- B;  A -- C(10u) -- B;' \
+  'use t::{R, C};
+bom {
+  R(4.7kΩ) { footprint = "FA"; }
+  C(100nF) { footprint = "FB"; }
+  R(2200)  { footprint = "FC"; }
+  C(10µF)  { footprint = "FD"; }
+}' \
+  'R,4k7,1,R1,FA' 'C,0.1u,1,C1,FB' 'R,2.2k,1,R2,FC' 'C,10u,1,C2,FD' '!warning'
+bomx value_mismatch 0 \
+  '  A -- R(1M) -- B;  A -- R(4k7) -- B;  A -- C(10U) -- B;' \
+  'use t::{R, C};
+bom {
+  R(1m)  { footprint = "milli"; }
+  R(47k) { footprint = "47k"; }
+  C(10u) { footprint = "lower"; }
+  R      { footprint = "Fr"; }
+}' \
+  'bom.weft:3:3: warning: no component is a `R` with value `1m`' \
+  'bom.weft:4:3: warning: no component is a `R` with value `47k`' \
+  'bom.weft:5:3: warning: no component is a `C` with value `10u`' \
+  'R,1M,1,R1,Fr' 'C,10U,1,C1,' '!milli,'
+# an entry for a part covers the parts derived from it, not the other way round
+bomx lineage 0 \
+  '  A -- C(1u) -- B;  A -- C0805(2u) -- B;  A -- C0805X(3u) -- B;' \
+  'use t::{C, C0805, C0805X};
+bom {
+  C      { MPN = "base"; }
+  C0805  { LCSC = "mid"; }
+}' \
+  'part,value,qty,refs,footprint,LCSC,MPN' 'C,1u,1,C1,,,base' 'C0805,2u,1,C2,F0805,mid,base' 'C0805X,3u,1,C3,F0805,mid,base' '!warning'
+bomx derived_entry_not_on_base 0 \
+  '  A -- C(1u) -- B;' \
+  'use t::{C, C0805};
+bom {
+  C0805  { LCSC = "mid"; }
+}' \
+  'bom.weft:3:3: warning: no component is a `C0805`' 'C,1u,1,C1,' '!mid'
+# the most derived entry first, then the ones it agrees with
+bomx specificity 0 \
+  '  A -- C0805(10u) -- B;  A -- C(10u) -- B;  A -- C(22u) -- B;' \
+  'use t::{C, C0805};
+bom {
+  C(10u)  { LCSC = "val"; }
+  C       { LCSC = "any"; MPN = "m-any"; }
+  C0805   { LCSC = "d0805"; }
+}' \
+  'C0805,10u,1,C1,F0805,d0805,m-any' 'C,10u,1,C2,,val,m-any' 'C,22u,1,C3,,any,m-any' '!warning'
+# two entries equally specific for one component: an error naming both, no table
+bomx ambiguous_value_spelling 1 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  R(1k)    { LCSC = "a"; }
+  R(1000)  { MPN = "b"; }
+}' \
+  'bom.weft:3:3: error: R1 match both `R(1k)` here and `R(1000)` at line 4' '!part,value'
+bomx ambiguity_resolved_by_source_field 0 \
+  '  A -- R(1k, footprint = "F1") -- B;  A -- R(2k, footprint = "F2") -- B;' \
+  'use t::R;
+bom {
+  R { footprint = "F1"; LCSC = "a"; }
+  R { footprint = "F2"; MPN = "b"; }
+}' \
+  'R,1k,1,R1,F1,a,' 'R,2k,1,R2,F2,,b' '!error'
+# an entry whose field contradicts the source does not apply, and the message says which field
+bomx contradiction_names_field 0 \
+  '  A -- C0805(22u) -- B;' \
+  'use t::{C, C0805};
+bom {
+  C(22u)  { footprint = "F0402"; LCSC = "x"; }
+}' \
+  'bom.weft:3:3: warning: `C(22u)` (line 3) does not apply to C1: it sets `footprint` = `F0402`, the source `F0805`' \
+  'C0805,22u,1,C1,F0805' '!LCSC'
+bomx contradiction_on_instance 0 \
+  '  A -- R(1k, footprint = "FX") -- B;' \
+  'use t::R;
+bom {
+  R(1k)  { footprint = "F1"; LCSC = "x"; }
+}' \
+  'it sets `footprint` = `F1`, the source `FX`' 'R,1k,1,R1,FX' '!LCSC'
+# fields from the covering entries, except the ones the part's definition sets
+bomx inheritance 0 \
+  '  A -- C(100n) -- B;  A -- C0805(10u) -- B;' \
+  'use t::{C, C0805};
+bom {
+  C           { footprint = "F0402"; MPN = "base"; }
+  C(100n)     { LCSC = "c100n"; }
+  C0805(10u)  { LCSC = "c10u"; }
+}' \
+  'C,100n,1,C1,F0402,c100n,base' 'C0805,10u,1,C2,F0805,c10u,base' '!warning'
+bomx inheritance_conflict 0 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  R      { footprint = "F1"; LCSC = "a"; }
+  R(1k)  { footprint = "F2"; MPN = "m"; }
+}' \
+  'R,1k,1,R1,F2,a,m' 'bom.weft:3:3: warning: never applies: R1 take a more specific entry'
+# [bom] required: the groups without a field, and the entries that would have given it
+BOMX_TOML='[bom]
+required = ["footprint", "LCSC"]'
+bomx required_missing 1 \
+  '  A -- R(1k) -- B;  A -- R(1k) -- B;  A -- R(2k) -- B;  A -- C(1u) -- B;  A -- C0805(1u) -- B;' \
+  'use t::{R, C};
+bom {
+  R(2k)  { footprint = "F"; LCSC = "x"; }
+  R      { LCSC = "y"; }
+}' \
+  '`C(1u)` (C1): no `footprint`, `LCSC` (required by [bom] in Weft.toml)' \
+  '`C0805(1u)` (C2): no `LCSC` (required by [bom] in Weft.toml)' \
+  '`R(1k)` (R1 R2): no `footprint` (required by [bom] in Weft.toml)' \
+  'error: BOM not exported: 3 group(s) without a required field' '!`R(2k)`' '!part,value'
+bomx required_by_inheritance 0 \
+  '  A -- R(1k) -- B;  A -- R(2k) -- B;' \
+  'use t::R;
+bom {
+  R      { footprint = "F"; }
+  R(1k)  { LCSC = "x"; }
+  R(2k)  { LCSC = "y"; }
+}' \
+  'part,value,qty,refs,footprint,LCSC' 'R,1k,1,R1,F,x' 'R,2k,1,R2,F,y' '!warning'
+bomx required_explained 1 \
+  '  A -- C0805(22u) -- B;' \
+  'use t::C;
+bom {
+  C(22u)  { footprint = "F0402"; LCSC = "x"; }
+}' \
+  'bom.weft:3:3: warning: `C0805(22u)` (C1): no `LCSC` (required by [bom] in Weft.toml); `C(22u)` (line 3) does not apply to C1: it sets `footprint` = `F0402`, the source `F0805`'
+BOMX_TOML='[bom]
+required = []'
+bomx required_none 0 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+}' \
+  'part,value,qty,refs,footprint' 'R,1k,1,R1,' '!warning'
+BOMX_TOML='[bom]
+file = "parts.weft"'
+BOMX_FILE=parts.weft bomx custom_file 0 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  R { footprint = "F"; }
+}' \
+  'R,1k,1,R1,F' '!warning'
+# an empty BOM file: nothing applies, the default requires a footprint
+BOMX_TOML=
+bomx empty_file 1 '  A -- R(1k) -- B;' '' \
+  'warning: `R(1k)` (R1): no `footprint`' 'error: BOM not exported'
+# an empty value (the placeholder of the code action) is still missing
+bomx required_empty_value 1 '  A -- R(1k) -- B;' 'use t::R;
+bom {
+  R { footprint = ""; }
+}' \
+  'warning: `R(1k)` (R1): no `footprint`' 'error: BOM not exported'
+# entries that match nothing are warnings, positioned on the entry
+bomx matches_nothing 0 \
+  '  A -- R(1k) -- B;' \
+  'use t::{R, C};
+bom {
+  C      { footprint = "F"; }
+  R(2k)  { footprint = "F"; }
+  R(1k)  { footprint = "F"; }
+}' \
+  'bom.weft:3:3: warning: no component is a `C`' 'bom.weft:4:3: warning: no component is a `R` with value `2k`' 'R,1k,1,R1,F' '!bom.weft:5'
+# errors in the BOM file, with positions
+bomx parse_errors 1 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  R { footprint = "F" }
+  R(1k { LCSC = "m"; }
+}' \
+  'bom.weft:3:23: error: expected `;`, found the end of the block' 'bom.weft:4:4: error: unclosed `(`' '!part,value'
+bomx parse_errors_values 1 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  R() { LCSC = "a"; }
+  R(1k) { LCSC = "a"; LCSC = "b"; }
+  R(1k, 2) { }
+}' \
+  'bom.weft:3:5: error: expected a value' 'bom.weft:4:23: error: field `LCSC` set twice' 'bom.weft:5:7: error: a BOM entry takes a single value'
+bomx unterminated_string 1 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  R { footprint = "F; }
+}' \
+  'bom.weft:3:19: error: unterminated string'
+bomx unknown_name 1 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  Rx { LCSC = "a"; }
+}' \
+  'bom.weft:3:3: error'
+bomx value_as_field 1 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  R { value = "1"; }
+}' \
+  'bom.weft:3:7: error: the value goes in parentheses'
+
 # weft.lock: designators follow what a component connects, not where it is
 # written. lock_case NAME PROJECT FILE PYTHON_EXPR EXPECTED_LOCK_DIFF
 lock_case() {

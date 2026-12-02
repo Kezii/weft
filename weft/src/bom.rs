@@ -466,7 +466,493 @@ fn csv_line<'a>(cells: impl Iterator<Item = &'a str>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::value_key;
+    use super::*;
+    use crate::compile::{self, Options};
+    use crate::parse::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Parts without a KiCad installation: a symbol is only a name here.
+    const PARTS: &str = r#"part R = kicad "Device:R" { prefix = "R"; pins 1, 2 : Passive; }
+part C = kicad "Device:C" { prefix = "C"; pins 1, 2 : Passive; }
+part C0805 = C { footprint = "F0805"; }
+part C0805X = C0805 { }
+"#;
+
+    /// Compiles a scratch project: `body` goes in the top module, `bom` is
+    /// bom.weft, `required` is `[bom] required`.
+    fn compile_in(body: &str, bom: &str, required: &[&str]) -> Result<Design, Error> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("weft-bom-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = format!("{PARTS}module Top() {{\n  net A, B;\n{body}\n}}\n");
+        std::fs::write(dir.join("t.weft"), src).unwrap();
+        std::fs::write(dir.join("bom.weft"), bom).unwrap();
+        let cfg = Config { path: dir.join("bom.weft"), required: required.iter().map(|s| s.to_string()).collect() };
+        let opts = Options { bom: Some(cfg), ..Default::default() };
+        let r = compile::design(&dir.join("t.weft"), Some("Top"), &opts);
+        std::fs::remove_dir_all(&dir).ok();
+        r
+    }
+
+    fn design(body: &str, bom: &str) -> Design {
+        match compile_in(body, bom, &[]) {
+            Ok(d) => d,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    fn error(body: &str, bom: &str) -> String {
+        match compile_in(body, bom, &[]) {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// A field of the component whose value is `value` (unique in a test).
+    fn get(d: &Design, value: &str, field: &str) -> Option<String> {
+        let c = d.comps.iter().find(|c| c.field("value") == Some(value)).unwrap_or_else(|| panic!("no component with value {value}"));
+        c.field(field).map(str::to_string)
+    }
+
+    /// Warnings as `line:col: message` lines.
+    fn warnings(d: &Design) -> String {
+        let at = |w: &Error| w.loc.as_ref().map_or((0, 0), |l| (l.line, l.col));
+        d.warnings.iter().chain(&d.bom_missing).map(|w| format!("{}:{}: {}", at(w).0, at(w).1, w.msg)).collect::<Vec<_>>().join("\n")
+    }
+
+    fn lone_entry(value: Option<&str>) -> BomEntry {
+        let loc = Loc { file: "bom.weft".into(), line: 1, col: 1 };
+        BomEntry {
+            part: Path { segs: vec!["R".into()], names: Vec::new() },
+            value: value.map(str::to_string),
+            fields: Vec::new(),
+            loc: loc.clone(),
+            head_end: loc,
+        }
+    }
+
+    fn entry_of(e: &BomEntry, fields: Vec<(String, String, Option<usize>)>) -> Entry<'_> {
+        let id: DefId = (0, "R".into());
+        Entry { part: id.clone(), lineage: vec![id], value: e.value.as_deref().map(value_key), e, fields, fixed: Vec::new() }
+    }
+
+    #[test]
+    fn entry_conflict_and_rank() {
+        let valued = lone_entry(Some("1k"));
+        let plain = lone_entry(None);
+        let fields = vec![("footprint".to_string(), "F1".to_string(), None), ("LCSC".to_string(), "C1".to_string(), Some(3))];
+        let entry = entry_of(&valued, fields.clone());
+        assert_eq!(entry.name(), "R(1k)");
+        assert_eq!(entry_of(&plain, fields).name(), "R");
+        // nothing to compare, or the same: no conflict
+        assert!(entry.conflict(&[]).is_none());
+        assert!(entry.conflict(&[("footprint".into(), "F1".into()), ("MPN".into(), "x".into())]).is_none());
+        // a different value: the field is named, with where it comes from
+        let r = entry.conflict(&[("LCSC".into(), "C2".into())]).unwrap();
+        assert_eq!((r.field.as_str(), r.theirs.as_str(), r.ours.as_str(), r.from), ("LCSC", "C1", "C2", Some(3)));
+        let r = entry.conflict(&[("footprint".into(), "F2".into())]).unwrap();
+        assert_eq!((r.field.as_str(), r.from), ("footprint", None));
+        // more derived first, then with a value
+        assert!(entry.rank(1) > entry.rank(0));
+        assert!(entry.rank(0) > entry_of(&plain, Vec::new()).rank(0));
+        assert!(entry_of(&plain, Vec::new()).rank(1) > entry.rank(0));
+    }
+
+    #[test]
+    fn designator_order() {
+        assert!(ref_order("R2") < ref_order("R10"));
+        assert!(ref_order("C99") < ref_order("R1"));
+        assert_eq!(ref_order("R"), ("R".to_string(), 0));
+        let mut v = vec!["R10", "R2", "C1", "R1"];
+        v.sort_by_key(|r| ref_order(r));
+        assert_eq!(v, ["C1", "R1", "R2", "R10"]);
+    }
+
+    #[test]
+    fn csv_quoting() {
+        let line = |cells: &[&str]| csv_line(cells.iter().copied());
+        assert_eq!(line(&["a", "b"]), "a,b\n");
+        assert_eq!(line(&["a,b", "c"]), "\"a,b\",c\n");
+        assert_eq!(line(&["say \"hi\""]), "\"say \"\"hi\"\"\"\n");
+        assert_eq!(line(&[" padded"]), "\" padded\"\n");
+        assert_eq!(line(&["two\nlines"]), "\"two\nlines\"\n");
+        assert_eq!(line(&["", "x"]), ",x\n");
+    }
+
+    #[test]
+    fn values_more() {
+        // SI prefixes are case-sensitive where SI is (m milli, M mega); k and K are one
+        assert_ne!(value_key("1m"), value_key("1M"));
+        assert_eq!(value_key("1k"), value_key("1K"));
+        // an upper-case `U` is not a prefix: as written
+        assert_eq!(value_key("10U"), "10U");
+        assert_ne!(value_key("10U"), value_key("10u"));
+        // units are ignored; unknown ones make it not a number
+        assert_eq!(value_key("5V"), value_key("5"));
+        assert_eq!(value_key("10 uF"), "10 uF");
+        assert_eq!(value_key("10uFarad"), "10uFarad");
+        // surrounding space is not part of the value
+        assert_eq!(value_key("  4k7 "), value_key("4.7k"));
+        // magnitude, not spelling
+        assert_eq!(value_key("0.0100"), value_key("0.01"));
+        assert_eq!(value_key("000"), "0");
+        assert_eq!(value_key("0k"), "0");
+        assert_eq!(value_key("1000000"), value_key("1M"));
+        // empty and prefix-only values stay as they are
+        assert_eq!(value_key(""), "");
+        assert_eq!(value_key("k"), "k");
+        assert_eq!(value_key("Ω"), "Ω");
+    }
+
+    #[test]
+    fn normalization_applies() {
+        let d = design(
+            "  A -- R(4k7) -- B;  A -- C(0.1u) -- B;  A -- R(2.2k) -- B;  A -- C(10u) -- B;",
+            r#"use t::{R, C};
+bom {
+  R(4.7kΩ) { footprint = "FA"; }
+  C(100nF) { footprint = "FB"; }
+  R(2200)  { footprint = "FC"; }
+  C(10µF)  { footprint = "FD"; }
+}
+"#,
+        );
+        assert_eq!(get(&d, "4k7", "footprint").as_deref(), Some("FA"));
+        assert_eq!(get(&d, "0.1u", "footprint").as_deref(), Some("FB"));
+        assert_eq!(get(&d, "2.2k", "footprint").as_deref(), Some("FC"));
+        assert_eq!(get(&d, "10u", "footprint").as_deref(), Some("FD"));
+        assert_eq!(warnings(&d), "");
+    }
+
+    #[test]
+    fn normalization_does_not_apply() {
+        let d = design(
+            "  A -- R(1M) -- B;  A -- C(10U) -- B;  A -- R(4k7) -- B;",
+            r#"use t::{R, C};
+bom {
+  R(1m)   { footprint = "milli"; }
+  C(10u)  { footprint = "lower"; }
+  R(47k)  { footprint = "47k"; }
+  R(4k)   { footprint = "4k"; }
+  R(TPS)  { footprint = "text"; }
+}
+"#,
+        );
+        for v in ["1M", "10U", "4k7"] {
+            assert_eq!(get(&d, v, "footprint"), None, "{v}");
+        }
+        let w = warnings(&d);
+        for (line, v) in [(3, "1m"), (4, "10u"), (5, "47k"), (6, "4k"), (7, "TPS")] {
+            assert!(w.contains(&format!("{line}:3: no component is a")) && w.contains(&format!("with value `{v}`")), "{v}: {w}");
+        }
+    }
+
+    #[test]
+    fn lineage() {
+        // an entry for a base part applies to the derived parts, one for a derived part not to the base
+        let d = design(
+            "  A -- C(1u) -- B;  A -- C0805(2u) -- B;  A -- C0805X(3u) -- B;",
+            r#"use t::{C, C0805};
+bom {
+  C       { MPN = "base"; }
+  C0805   { LCSC = "mid"; }
+}
+"#,
+        );
+        assert_eq!(get(&d, "1u", "MPN").as_deref(), Some("base"));
+        assert_eq!(get(&d, "1u", "LCSC"), None);
+        assert_eq!(get(&d, "2u", "MPN").as_deref(), Some("base"));
+        assert_eq!(get(&d, "2u", "LCSC").as_deref(), Some("mid"));
+        // two levels down, with no entry of its own: both apply
+        assert_eq!(get(&d, "3u", "MPN").as_deref(), Some("base"));
+        assert_eq!(get(&d, "3u", "LCSC").as_deref(), Some("mid"));
+        assert_eq!(warnings(&d), "");
+    }
+
+    #[test]
+    fn derived_entry_alone_leaves_base() {
+        let d = design("  A -- C(1u) -- B;", "use t::{C, C0805};\nbom {\n  C0805 { LCSC = \"x\"; }\n}\n");
+        assert_eq!(get(&d, "1u", "LCSC"), None);
+        assert_eq!(warnings(&d), "3:3: no component is a `C0805`");
+    }
+
+    #[test]
+    fn specificity_order() {
+        // the most derived part wins over a value, a value over none, and what is not set falls through
+        let d = design(
+            "  A -- C0805(10u) -- B;  A -- C(10u) -- B;  A -- C(22u) -- B;",
+            r#"use t::{C, C0805};
+bom {
+  C(10u)   { LCSC = "val"; }
+  C        { LCSC = "any"; MPN = "m-any"; }
+  C0805    { LCSC = "d0805"; }
+}
+"#,
+        );
+        // the 0805 one: its own entry first, then what does not contradict it
+        let c0805 = d.comps.iter().find(|c| c.part == "C0805").unwrap();
+        assert_eq!(c0805.field("LCSC"), Some("d0805"));
+        assert_eq!(c0805.field("MPN"), Some("m-any"));
+        let c = d.comps.iter().find(|c| c.part == "C" && c.field("value") == Some("10u")).unwrap();
+        assert_eq!(c.field("LCSC"), Some("val"));
+        assert_eq!(c.field("MPN"), Some("m-any"));
+        assert_eq!(get(&d, "22u", "LCSC").as_deref(), Some("any"));
+    }
+
+    #[test]
+    fn ambiguity_names_both_entries() {
+        let e = error("  A -- R(1k) -- B;", "use t::R;\nbom {\n  R(1k)    { LCSC = \"a\"; }\n  R(1000)  { MPN = \"b\"; }\n}\n");
+        assert!(e.contains("bom.weft:3:3: error: R1 match both `R(1k)` here and `R(1000)` at line 4"), "{e}");
+        // a field the source sets tells them apart
+        let d = design(
+            "  A -- R(1k, footprint = \"F1\") -- B;",
+            "use t::R;\nbom {\n  R(1k)  { footprint = \"F1\"; LCSC = \"a\"; }\n  R(1k)  { footprint = \"F2\"; MPN = \"b\"; }\n}\n",
+        );
+        assert_eq!(get(&d, "1k", "LCSC").as_deref(), Some("a"));
+        assert_eq!(get(&d, "1k", "MPN"), None);
+    }
+
+    #[test]
+    fn ambiguity_every_group_reported() {
+        let e = error(
+            "  A -- R(1k) -- B;  A -- C(1u) -- B;",
+            "use t::{R, C};\nbom {\n  R { LCSC = \"a\"; }\n  R { MPN = \"b\"; }\n  C { LCSC = \"a\"; }\n  C { MPN = \"b\"; }\n}\n",
+        );
+        assert!(e.contains("R1 match both `R` here and `R` at line 4"), "{e}");
+        assert!(e.contains("C1 match both `C` here and `C` at line 6"), "{e}");
+    }
+
+    #[test]
+    fn contradiction_names_the_field() {
+        // the entry contradicts the source: it does not apply, and the warning says which field
+        let d = design("  A -- C0805(22u) -- B;", "use t::{C, C0805};\nbom {\n  C(22u)  { footprint = \"F0402\"; LCSC = \"x\"; }\n}\n");
+        assert_eq!(get(&d, "22u", "LCSC"), None);
+        assert_eq!(warnings(&d), "3:3: `C(22u)` (line 3) does not apply to C1: it sets `footprint` = `F0402`, the source `F0805`");
+    }
+
+    #[test]
+    fn contradiction_from_a_covering_entry_and_instance() {
+        let d = design(
+            "  A -- C0805(22u) -- B;",
+            "use t::{C, C0805};\nbom {\n  C       { footprint = \"F0402\"; }\n  C(22u)  { LCSC = \"x\"; }\n}\n",
+        );
+        assert_eq!(get(&d, "22u", "LCSC"), None);
+        assert!(
+            warnings(&d)
+                .contains("`C(22u)` (line 4) does not apply to C1: it sets `footprint` = `F0402` (from `C` at line 3), the source `F0805`"),
+            "{}",
+            warnings(&d)
+        );
+        // a field written on the instance counts like one of the definition
+        let d = design("  A -- R(1k, footprint = \"FX\") -- B;", "use t::R;\nbom {\n  R(1k)  { footprint = \"F1\"; LCSC = \"x\"; }\n}\n");
+        assert_eq!(get(&d, "1k", "footprint").as_deref(), Some("FX"));
+        assert_eq!(get(&d, "1k", "LCSC"), None);
+        assert!(warnings(&d).contains("it sets `footprint` = `F1`, the source `FX`"), "{}", warnings(&d));
+    }
+
+    #[test]
+    fn contradiction_is_by_equality() {
+        // the same text is no contradiction, a different spelling is
+        let d = design("  A -- R(1k, footprint = \"Fa\") -- B;", "use t::R;\nbom {\n  R { footprint = \"Fa\"; LCSC = \"x\"; }\n}\n");
+        assert_eq!(get(&d, "1k", "LCSC").as_deref(), Some("x"));
+        let d = design("  A -- R(1k, footprint = \"Fa\") -- B;", "use t::R;\nbom {\n  R { footprint = \"fa\"; LCSC = \"x\"; }\n}\n");
+        assert_eq!(get(&d, "1k", "LCSC"), None);
+        // the source's own value is never overridden
+        assert_eq!(get(&d, "1k", "footprint").as_deref(), Some("Fa"));
+    }
+
+    #[test]
+    fn inheritance_fills_and_stops_at_the_definition() {
+        let d = design(
+            "  A -- C(100n) -- B;  A -- C0805(10u) -- B;",
+            r#"use t::{C, C0805};
+bom {
+  C           { footprint = "F0402"; MPN = "base"; }
+  C(100n)     { LCSC = "c100n"; }
+  C0805(10u)  { LCSC = "c10u"; }
+}
+"#,
+        );
+        // C(100n) is a 0402 with the MPN of C
+        assert_eq!(get(&d, "100n", "footprint").as_deref(), Some("F0402"));
+        assert_eq!(get(&d, "100n", "MPN").as_deref(), Some("base"));
+        assert_eq!(get(&d, "100n", "LCSC").as_deref(), Some("c100n"));
+        // C0805 sets its footprint: it is not the 0402 of C, but takes the rest
+        assert_eq!(get(&d, "10u", "footprint").as_deref(), Some("F0805"));
+        assert_eq!(get(&d, "10u", "MPN").as_deref(), Some("base"));
+        assert_eq!(get(&d, "10u", "LCSC").as_deref(), Some("c10u"));
+        assert_eq!(warnings(&d), "");
+    }
+
+    #[test]
+    fn inheritance_own_field_beats_covering_entry() {
+        let d = design(
+            "  A -- R(1k) -- B;  A -- R(2k) -- B;",
+            "use t::R;\nbom {\n  R      { footprint = \"F1\"; LCSC = \"base\"; }\n  R(1k)  { LCSC = \"own\"; }\n}\n",
+        );
+        assert_eq!(get(&d, "1k", "LCSC").as_deref(), Some("own"));
+        assert_eq!(get(&d, "1k", "footprint").as_deref(), Some("F1"));
+        assert_eq!(get(&d, "2k", "LCSC").as_deref(), Some("base"));
+    }
+
+    #[test]
+    fn inheritance_conflict_between_entries() {
+        // R(1k) sets footprint F2, R sets F1: the covered entry wins, the covering one never applies
+        let d = design(
+            "  A -- R(1k) -- B;",
+            "use t::R;\nbom {\n  R      { footprint = \"F1\"; LCSC = \"a\"; }\n  R(1k)  { footprint = \"F2\"; MPN = \"m\"; }\n}\n",
+        );
+        assert_eq!(get(&d, "1k", "footprint").as_deref(), Some("F2"));
+        assert_eq!(get(&d, "1k", "MPN").as_deref(), Some("m"));
+        // what R(1k) says nothing about it takes from R
+        assert_eq!(get(&d, "1k", "LCSC").as_deref(), Some("a"));
+        assert_eq!(warnings(&d), "3:3: never applies: R1 take a more specific entry");
+    }
+
+    #[test]
+    fn inheritance_not_from_other_values() {
+        // R(2k) does not cover R(1k)
+        let d = design(
+            "  A -- R(1k) -- B;",
+            "use t::R;\nbom {\n  R(2k)  { footprint = \"F2\"; LCSC = \"x\"; }\n  R(1k)  { MPN = \"m\"; }\n}\n",
+        );
+        assert_eq!(get(&d, "1k", "footprint"), None);
+        assert_eq!(get(&d, "1k", "LCSC"), None);
+        assert_eq!(get(&d, "1k", "MPN").as_deref(), Some("m"));
+        assert_eq!(warnings(&d), "3:3: no component is a `R` with value `2k`");
+    }
+
+    #[test]
+    fn unmatched_entries_warn() {
+        let d = design(
+            "  A -- R(1k) -- B;",
+            "use t::{R, C};\nbom {\n  C       { footprint = \"F\"; }\n  R(2k)   { footprint = \"F\"; }\n  R(1k)   { footprint = \"F\"; }\n}\n",
+        );
+        assert_eq!(warnings(&d), "3:3: no component is a `C`\n4:3: no component is a `R` with value `2k`");
+        // the ones that match say what they match: designators, at the end of the head
+        assert_eq!(d.bom_hits.len(), 1);
+        assert_eq!((d.bom_hits[0].0.line, d.bom_hits[0].0.col), (5, 7));
+        assert_eq!(d.bom_hits[0].1, ["R1"]);
+    }
+
+    #[test]
+    fn hits_list_designators_in_order() {
+        let mut body = String::new();
+        for _ in 0..11 {
+            body.push_str("  A -- R(1k) -- B;");
+        }
+        let d = design(&body, "use t::R;\nbom {\n  R(1k) { footprint = \"F\"; }\n}\n");
+        let refs: Vec<String> = (1..=11).map(|i| format!("R{i}")).collect();
+        assert_eq!(d.bom_hits[0].1, refs);
+    }
+
+    #[test]
+    fn empty_bom_file() {
+        // an empty BOM file: no warnings of its own, `[bom] required` still counts
+        let d = compile_in("  A -- R(1k) -- B;", "", &["footprint"]).unwrap();
+        assert!(d.warnings.is_empty());
+        assert_eq!(d.bom_missing.len(), 1);
+        assert!(d.bom_hits.is_empty());
+    }
+
+    #[test]
+    fn required_lists_the_groups() {
+        let d = compile_in(
+            "  A -- R(1k) -- B;  A -- R(1k) -- B;  A -- R(2k) -- B;  A -- C(1u) -- B;  A -- C0805(1u) -- B;",
+            "use t::{R, C};\nbom {\n  R(2k)  { footprint = \"F\"; LCSC = \"x\"; }\n  R      { LCSC = \"y\"; }\n}\n",
+            &["footprint", "LCSC"],
+        )
+        .unwrap();
+        let w: Vec<&str> = d.bom_missing.iter().map(|e| e.msg.as_str()).collect();
+        assert_eq!(
+            w,
+            [
+                "`C(1u)` (C1): no `footprint`, `LCSC` (required by [bom] in Weft.toml)",
+                "`C0805(1u)` (C2): no `LCSC` (required by [bom] in Weft.toml)",
+                "`R(1k)` (R1 R2): no `footprint` (required by [bom] in Weft.toml)",
+            ]
+        );
+    }
+
+    #[test]
+    fn required_filled_by_inheritance() {
+        let d = compile_in(
+            "  A -- R(1k) -- B;  A -- R(2k) -- B;",
+            "use t::R;\nbom {\n  R      { footprint = \"F\"; }\n  R(1k)  { LCSC = \"x\"; }\n  R(2k)  { LCSC = \"y\"; }\n}\n",
+            &["footprint", "LCSC"],
+        )
+        .unwrap();
+        assert!(d.bom_missing.is_empty(), "{}", warnings(&d));
+        assert_eq!(get(&d, "2k", "footprint").as_deref(), Some("F"));
+    }
+
+    #[test]
+    fn required_explains_the_rejected_entry() {
+        let d =
+            compile_in("  A -- C0805(22u) -- B;", "use t::C;\nbom {\n  C(22u)  { footprint = \"F0402\"; LCSC = \"x\"; }\n}\n", &["LCSC"])
+                .unwrap();
+        assert_eq!(d.bom_missing.len(), 1);
+        let m = &d.bom_missing[0];
+        assert!(m.msg.starts_with("`C0805(22u)` (C1): no `LCSC`"), "{}", m.msg);
+        assert!(m.msg.contains("`C(22u)` (line 3) does not apply to C1: it sets `footprint` = `F0402`, the source `F0805`"), "{}", m.msg);
+        // placed on the entry that would have given it
+        assert_eq!(m.loc.as_ref().map(|l| (l.line, l.col)), Some((3, 3)));
+    }
+
+    #[test]
+    fn required_none_and_value_field() {
+        // `value` is the source's, never a required BOM field
+        let d = compile_in("  A -- R(1k) -- B;", "use t::R;\nbom {\n  R { footprint = \"F\"; }\n}\n", &[]).unwrap();
+        assert!(d.bom_missing.is_empty());
+        let t = table(&d, &Config { path: PathBuf::new(), required: vec!["value".into(), "footprint".into()] });
+        assert_eq!(t.lines().next(), Some("part,value,qty,refs,footprint"));
+    }
+
+    #[test]
+    fn table_rows_and_columns() {
+        let d = compile_in(
+            "  A -- R(1k) -- B;  A -- R(1k) -- B;  A -- R(2k, footprint = \"F,x\") -- B;",
+            "use t::R;\nbom {\n  R  { footprint = \"F\"; LCSC = \"C1\"; Manufacturer = \"M \\\"q\\\"\"; }\n}\n",
+            &["footprint", "MPN"],
+        )
+        .unwrap();
+        let t = table(&d, &Config { path: PathBuf::new(), required: vec!["footprint".into(), "MPN".into()] });
+        let mut lines = t.lines();
+        assert_eq!(lines.next(), Some("part,value,qty,refs,footprint,MPN,LCSC,Manufacturer"));
+        assert_eq!(lines.next(), Some("R,1k,2,R1 R2,F,,C1,\"M \"\"q\"\"\""));
+        // the instance's footprint contradicts the entry: no fields from it
+        assert_eq!(lines.next(), Some("R,2k,1,R3,\"F,x\",,,"));
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn parse_errors_have_positions() {
+        let e = error("  A -- R(1k) -- B;", "use t::R;\nbom {\n  R { footprint = \"F\" }\n  R(1k { LCSC = \"m\"; }\n}\n");
+        // all of them, each with file:line:col of the bom file
+        assert!(e.contains("bom.weft:3:23: error: expected `;`, found the end of the block"), "{e}");
+        assert!(e.contains("bom.weft:4:4: error: unclosed `(`"), "{e}");
+        let e = error("  A -- R(1k) -- B;", "use t::R;\nbom {\n  R { footprint = \"F; }\n}\n");
+        assert!(e.contains("bom.weft:3:19: error: unterminated string"), "{e}");
+        let e = error(
+            "  A -- R(1k) -- B;",
+            "use t::R;\nbom {\n  R() { LCSC = \"a\"; }\n  R(1k) { LCSC = \"a\"; LCSC = \"b\"; }\n  R(1k, 2) { }\n}\n",
+        );
+        assert!(e.contains("bom.weft:3:5: error: expected a value: `R { ... }` applies to every value"), "{e}");
+        assert!(e.contains("bom.weft:4:23: error: field `LCSC` set twice"), "{e}");
+        assert!(e.contains("bom.weft:5:7: error: a BOM entry takes a single value"), "{e}");
+    }
+
+    #[test]
+    fn resolution_errors() {
+        let e = error("  A -- R(1k) -- B;", "use t::R;\nbom {\n  Rx { LCSC = \"a\"; }\n}\n");
+        assert!(e.contains("bom.weft:3:3: error"), "{e}");
+        let e = error("  A -- R(1k) -- B;", "use t::R;\nbom {\n  R { value = \"1\"; }\n}\n");
+        assert!(e.contains("bom.weft:3:7: error: the value goes in parentheses"), "{e}");
+        let e = error("  A -- R(1k) -- B;", "use t::{R, Top};\nbom {\n  Top { LCSC = \"a\"; }\n}\n");
+        assert!(e.contains("bom.weft:3:3: error"), "{e}");
+        let e = error("  A -- R(1k) -- B;", "use t::R;\nbom { R { LCSC = \"a\"; } }\npart X = R { }\n");
+        assert!(e.contains("bom.weft:3:1: error: the BOM file holds only `use` and `bom`"), "{e}");
+    }
 
     #[test]
     fn values() {
