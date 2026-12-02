@@ -394,13 +394,30 @@ impl Server {
     }
 
     fn workspace_symbols(&mut self, p: WorkspaceSymbolParams) -> Option<WorkspaceSymbolResponse> {
-        // the project of the workspace folder, else of any open file
-        let start = self.root.iter().map(|r| r.join("Weft.toml")).chain(self.docs.keys().cloned()).find_map(|f| {
-            let (opts, _, main) = self.project(&f);
-            main.map(|(m, _)| (opts, m))
-        });
-        let (opts, main) = start?;
-        let v = nav::workspace_symbols(&main, &opts, &p.query)
+        // the projects of the workspace folder and of the open files
+        let mut mains: Vec<(Options, PathBuf)> = Vec::new();
+        let mut files: Vec<PathBuf> = self.root.iter().map(|r| r.join("Weft.toml")).collect();
+        let mut open: Vec<PathBuf> = self.docs.keys().cloned().collect();
+        open.sort();
+        files.extend(open);
+        for f in files {
+            if let (opts, _, Some((m, _))) = self.project(&f) {
+                if !mains.iter().any(|(_, x)| *x == m) {
+                    mains.push((opts, m));
+                }
+            }
+        }
+        let mut found: Vec<nav::WsSymbol> = Vec::new();
+        for (opts, main) in &mains {
+            for s in nav::workspace_symbols(main, opts, &p.query) {
+                if !found.iter().any(|x| x.place == s.place) {
+                    found.push(s);
+                }
+            }
+        }
+        // the projects' own items first, then the libraries
+        found.sort_by_key(|s| nav::generated(&s.place.path));
+        let v = found
             .into_iter()
             .filter_map(|s| {
                 let text = self.text(&s.place.path);

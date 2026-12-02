@@ -160,9 +160,11 @@ A subset of `design/spec.md`:
 - `bom.csv` (spec §5): footprints and other fields per (part, value)
 - checks: unknown names, pins, signals; ambiguous glob imports; implicit net
   with one connection; chain ending on a component; component port type;
-  interface/width mismatches; a single net joined directly to a bundle
+  interface/width mismatches; a single net joined directly to a bundle;
+  module port declared twice; pin directions per net (spec §9: fighting
+  outputs, `Nc` pins connected, inputs nothing drives)
 
-Not yet: interface directions/roles/topologies, pinmux, requirements checked against the BOM,
+Not yet: interface signal directions/roles/topologies, pinmux, requirements checked against the BOM,
 `+` composition, electrical checks, modules in chains.
 
 The embedded standard library lives in `weft/std/` (`std::iface`), included

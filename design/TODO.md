@@ -39,6 +39,14 @@ are in `open-questions.md`.
 
 ## Checks
 
+- [x] Pin directions on each net (spec §9): outputs fighting, `Nc` connected,
+      inputs nothing drives.
+- [ ] A way to correct a wrong pin direction of a library symbol from a
+      composition (today only by fixing the symbol: compositions cannot touch
+      pins). EasyEDA imports have most pins `Unspecified`/`Io`.
+- [ ] Port directions inferred from the pins inside a module, shown as inlay
+      hints, and used for the sheet pin shapes in KiCad.
+
 - [ ] Voltage propagation through passives (dividers), level shifters, LDOs.
 - [ ] Current budget: sum of `i_max` on a `power` net vs. the source.
 - [ ] SRF warning: an inductor used above a fraction of its self-resonance.

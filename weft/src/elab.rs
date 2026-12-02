@@ -1401,6 +1401,73 @@ impl<'a> Elab<'a> {
         (refs, lock, notes)
     }
 
+    // ------------------------------------------------------------ directions
+
+    /// Pin directions on each net (spec §9). Errors only for what cannot
+    /// work: outputs fighting (`Out`, `PowerOut`, and `Out` against an open
+    /// collector/emitter), a pin marked `Nc` (not connected inside the part)
+    /// wired to something, and inputs that nothing drives. A net reaching a
+    /// port of the top module is driven from outside the sheet. `Unspecified`
+    /// and `Free` pins are not checked and count as possible drivers.
+    fn check_directions(
+        &mut self,
+        members: &BTreeMap<usize, Vec<(usize, String)>>,
+        names: &HashMap<usize, String>,
+        refs: &[String],
+    ) -> Result<()> {
+        let ports = self.top_ports.clone();
+        let external: BTreeSet<usize> = ports.into_iter().map(|n| self.nets.find(n)).collect();
+        let mut errs = Vec::new();
+        for (r, pins) in members {
+            let net = names.get(r).map_or("?".to_string(), |n| format!("`{n}`"));
+            let pins: Vec<(usize, String, String, &str)> = pins
+                .iter()
+                .map(|(ci, num)| {
+                    let p = self.comps[*ci].part.pins.iter().find(|x| x.number == *num);
+                    let label = p.and_then(|x| x.name.clone()).filter(|n| !n.is_empty() && n != "~").unwrap_or(num.clone());
+                    (*ci, format!("{}.{label}", refs[*ci]), num.clone(), p.map_or("Unspecified", |x| x.dir.as_str()))
+                })
+                .collect();
+            let show = |v: &[&(usize, String, String, &str)]| v.iter().map(|(_, n, _, d)| format!("{n} ({d})")).collect::<Vec<_>>().join(", ");
+            let of = |ds: &[&str]| pins.iter().filter(|p| ds.contains(&p.3)).collect::<Vec<_>>();
+            if pins.len() > 1 {
+                // one error per pin name: `NC = 1, 2, 13, 14` is one group
+                let mut groups: Vec<(usize, &str, Vec<&str>)> = Vec::new();
+                for nc in of(&["Nc"]) {
+                    match groups.iter_mut().find(|g| g.0 == nc.0 && g.1 == nc.1) {
+                        Some(g) => g.2.push(&nc.2),
+                        None => groups.push((nc.0, &nc.1, vec![&nc.2])),
+                    }
+                }
+                for (ci, name, mut nums) in groups {
+                    nums.sort_by_key(|n| (n.parse::<u32>().unwrap_or(u32::MAX), n.to_string()));
+                    let which = if nums.len() > 1 { format!("pins {}", nums.join(", ")) } else { format!("pin {}", nums[0]) };
+                    errs.push(Error::at(
+                        &self.comps[ci].loc,
+                        format!("{name} ({which}) is marked not connected (Nc) in its symbol, but it is on net {net}"),
+                    ));
+                }
+            }
+            let push_pull = of(&["Out", "PowerOut"]);
+            let open = of(&["Od", "Oe"]);
+            if push_pull.len() > 1 || (!push_pull.is_empty() && !open.is_empty()) {
+                let all: Vec<_> = push_pull.iter().chain(&open).copied().collect();
+                errs.push(Error::at(&self.comps[all[1].0].loc, format!("net {net} has several outputs driving it: {}", show(&all))));
+            }
+            let inputs = of(&["In", "PowerIn"]);
+            if !inputs.is_empty() && inputs.len() == pins.len() && !external.contains(r) {
+                errs.push(Error::at(
+                    &self.comps[inputs[0].0].loc,
+                    format!("net {net} has only inputs, nothing drives it: {}", show(&inputs)),
+                ));
+            }
+        }
+        match errs.len() {
+            0 => Ok(()),
+            _ => Err(Error::many(errs)),
+        }
+    }
+
     // ------------------------------------------------------------ output
 
     pub fn finish(mut self, top: &str) -> Result<Design> {
@@ -1451,6 +1518,7 @@ impl<'a> Elab<'a> {
         // designators
         let keys = self.identities();
         let (refs, lock, lock_notes) = self.designators(&keys);
+        self.check_directions(&members, &names, &refs)?;
         // output
         let mut ports = Vec::new();
         for n in self.top_ports.clone() {

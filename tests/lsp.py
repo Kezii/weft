@@ -8,7 +8,10 @@ import json, pathlib, signal, subprocess, sys
 weft, root = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
 p = subprocess.Popen([weft, 'lsp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 seq = 0
-signal.alarm(30)  # never hang the test suite
+# never hang the test suite (generous: the first use of a KiCad library
+# converts it, a few seconds each)
+signal.signal(signal.SIGALRM, lambda *_: sys.exit('FAIL  lsp: timed out after 180 s'))
+signal.alarm(180)
 
 
 def send(method, params, request=False):

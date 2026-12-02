@@ -402,7 +402,11 @@ schematic, i.e. sheet pins when it is used as a sheet in KiCad.
 
 All local, no search:
 
-- incompatible directions on one net (`Out`–`Out`, `Nc` connected);
+- incompatible directions on one net (implemented): two push-pull outputs
+  (`Out`, `PowerOut`) or one against an open collector/emitter (`Od`, `Oe`);
+  a pin marked `Nc` connected to anything; a net with only inputs (`In`,
+  `PowerIn`) that does not reach a port of the top module (a port is driven
+  from outside the sheet). `Unspecified` and `Free` pins are not checked;
 - nets with a single connection;
 - interfaces: type, roles, `require`, `unique`;
 - pinmux: pins used twice, non-bonded, `reset_on`, `exclusive`;
