@@ -28,7 +28,7 @@
 //!          | "nc" node ("," node)* ";"
 //!          | IDENT "=" call ";"
 //!          | chain ";"
-//! chain   := elem (("--" | "~") elem)*
+//! chain   := elem (("--" | "~") elem)*   (`~` between nodes, `--` next to a part)
 //! elem    := "[" chain "]" | "(" node ("," node)+ ")" | IDENT ":" call | call | node
 //! call    := path "(" (arg ("," arg)*)? ")"
 //! arg     := IDENT "=" value | value
@@ -962,16 +962,39 @@ fn parse_chain(c: &mut Cursor) -> Result<Chain> {
     let loc = c.loc();
     let mut elems = vec![parse_elem(c)?];
     loop {
-        if c.is_dash2() {
+        let op = c.loc();
+        let tilde = if c.is_dash2() {
             c.pos += 2;
+            false
         } else if c.is_punct('~') {
             c.next();
+            true
         } else {
             break;
-        }
-        elems.push(parse_elem(c)?);
+        };
+        let next = parse_elem(c)?;
+        check_op(tilde, elems.last().unwrap(), &next, &op)?;
+        elems.push(next);
     }
     Ok(Chain { elems, loc })
+}
+
+/// `~` joins nodes on the same net, `--` puts a part in series: each is
+/// checked against its neighbours. Next to a branch either is accepted
+/// (`a -- [C(1pF) -- GND] -- b`).
+fn check_op(tilde: bool, a: &Elem, b: &Elem, op: &Loc) -> Result<()> {
+    let part = |e: &Elem| matches!(e, Elem::Call(..));
+    let branch = |e: &Elem| matches!(e, Elem::Branch(..));
+    if branch(a) || branch(b) {
+        return Ok(());
+    }
+    if tilde && (part(a) || part(b)) {
+        return Err(Error::at(op, "`~` joins nets; a part goes in series with `--`"));
+    }
+    if !tilde && !part(a) && !part(b) {
+        return Err(Error::at(op, "nothing in series here: join nets with `~`, not `--`"));
+    }
+    Ok(())
 }
 
 /// `(a, b, ...)`: a tuple of nodes.

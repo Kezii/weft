@@ -529,6 +529,17 @@ else
   bad "sheets: weft check checks every sheet module" "$tmp/log"
 fi
 
+# ---- 3c. `~` and `--` ----
+f="$root/tests/chain_ops.weft"
+want=$(grep -n '// error$' "$f" | cut -d: -f1 | tr '\n' ' ')
+got=$("$weft" check "$f" 2>&1 | sed -n 's/^[^:]*:\([0-9]*\):[0-9]*: error.*/\1/p' | sort -nu | tr '\n' ' ')
+grep -v '// error$' "$f" > "$tmp/chain_ok.weft"
+if [ "$got" = "$want" ] && "$weft" check "$tmp/chain_ok.weft" > "$tmp/log" 2>&1; then
+  ok "chains: \`~\` only between nets, \`--\` only next to a part"
+else
+  echo "want: $want"; echo "got:  $got"; bad "chains: ~ and --" "$tmp/log"
+fi
+
 # ---- 4. lexer: weft and rustc agree ----
 # Every value in tests/lex/cases.txt is accepted or rejected by both (rustc
 # sees the file as the input of a macro, like a future `weft!`).

@@ -407,8 +407,12 @@ roles. On conflict a *note* lists the alternatives without applying them.
 
 ```
 a -- X -- Y -- b;
+u.VCC33 ~ v3v3 -- C(100nF) -- gnd;
 ```
 
+- `--` puts a part in series, `~` joins nodes on the same net: `--` needs a
+  part on at least one side, `~` a node on both (`a -- b` and `a ~ R(1k)` are
+  errors). Next to a branch either is accepted.
 - An element is a **node** (net, pin, pad, port, single-signal interface) or a
   **two-terminal** (a two-pin part; a module with `ends`, not implemented).
 - Consecutive two-terminals: an anonymous net between them. Consecutive nodes:
