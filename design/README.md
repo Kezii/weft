@@ -7,7 +7,7 @@ repository layout are in `../ARCHITECTURE.md`.
 |------|---------|
 | `spec.md` | language specification, draft 0.3 |
 | `open-questions.md` | design questions raised by real use cases, waiting for a decision |
-| `TODO.md` | deliberately postponed features (solvers, lockfile, allocation) |
+| `TODO.md` | deliberately postponed features (solvers, allocation) |
 | `atopile-notes.md` | what we learned from atopile and from KiCad's symbol data |
 | `examples/usb_c_ideal.weft` | the USB-C bench as it should read with interfaces |
 | `examples/std/core.weft` | `Dir`, `Pin` and pin types, basic abstract parts |
@@ -27,7 +27,7 @@ compiler does not have yet.
 
 1. **v1 is manual: the compiler checks, it does not choose.** Pinmux maps, ADC
    channels and GPIOs are written by the user; the `mpn` comes from the part
-   hierarchy or an explicit `resolve` table. Solvers, lockfile and allocation
+   hierarchy or an explicit `resolve` table. Solvers and allocation
    are in `TODO.md`.
 2. **One definition mechanism: composition** (`part X = A + B { }`). No classes
    or traits: weft describes data, not behaviour.

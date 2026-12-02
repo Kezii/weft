@@ -33,7 +33,7 @@ Two ways to use it:
 | path | what |
 |------|------|
 | `weft/` | Rust crate: the `weft` binary (cargo-like CLI) |
-| `weft/src/main.rs` | CLI: `new`, `build`, `check`, `ir`, `test`, `diff`, `import`, `lib`, `lsp` |
+| `weft/src/main.rs` | CLI: `new`, `build`, `check`, `bom`, `ir`, `test`, `diff`, `import`, `lib`, `lsp` |
 | `weft/src/lex.rs` | lexer: Rust's token rules (`rustc_lexer`) → token trees; never gives up, reports every error |
 | `weft/src/parse.rs` | parser → AST, with error recovery (`parse_partial` for a file being edited); every name keeps where it is written (`Name`), calls and definitions where they end |
 | `weft/src/elab.rs` | parts, module flattening, net union-find, designators, IR JSON |
@@ -188,7 +188,8 @@ working around it with a hack in the code or in the `.weft` source:
    with the code.
 
 Features that came about this way: component ports (`module M(u: Part, ...)`)
-from the USB-C bench; `~?` and `.bonded` from STM32 packages without VBAT;
+from the USB-C bench; `~?` and `.bonded` from STM32 packages without VBAT
+(in the spec, §4.3, not implemented yet);
 `kicad::"74xx"` from library names starting with a digit; namespaces from
 real name clashes between stock libraries; signal bundles from the `_P/_N`
 bookkeeping of the USB-C bench; the BOM file from footprint-only parts
