@@ -121,7 +121,7 @@ Defined in `std/core.weft`, not in the compiler. The compiler recognises only
 `Pin` and the `Dir` enum, which it needs for checks and for KiCad pin types.
 
 ```
-enum Dir { In, Out, Io, Od, Tri, Passive, PowerIn, PowerOut, Nc }
+enum Dir { In, Out, Io, Od, Oe, Tri, Passive, PowerIn, PowerOut, Nc, Free, Unspecified }
 
 pin Pin {
   dir    : Dir;
@@ -167,7 +167,11 @@ In practice most parts come from KiCad: `use kicad::Device;` provides
 project uses them as they are (footprints in `bom.weft`, §5) or refines them
 where the package is a design decision (`part C0805 = C { footprint = "..."; }`).
 
-### 4.2 Chips: die, package
+### 4.2 Chips: die, package (not implemented)
+
+Today a chip is a KiCad symbol (`part X = kicad "Lib:Sym"`), pins and pads
+included; `package`, `periph` and `import kicad` below are the target design.
+
 
 A die is a part whose `package` is declared but not assigned:
 
@@ -196,7 +200,7 @@ part STM32F103C8T6 = STM32F103_MD {
 every symbol pin exists in the die. Die pins missing from the package are
 **not bonded**: using them is an error.
 
-### 4.3 Optional signals and pads
+### 4.3 Optional signals and pads (not implemented)
 
 - `~` to a non-bonded pin is an error; `~?` connects only if bonded;
   `if mcu.VBAT.bonded { ... }`.
@@ -328,7 +332,7 @@ How they connect:
   error: it would short the signals together.
 - Bundles of different interfaces or widths in one chain are an error.
 
-### 6.1 Definition
+### 6.1 Definition (not implemented)
 
 Interface signals have a direction (`Dir`):
 
@@ -342,7 +346,7 @@ interface Uart {
 }
 ```
 
-### 6.2 Topologies and roles
+### 6.2 Topologies and roles (not implemented)
 
 | topology | meaning |
 |----------|---------|
@@ -366,7 +370,7 @@ interface I2c {
 
 `require` and `unique` are checks, not actions.
 
-### 6.3 Peripherals and pinmux
+### 6.3 Peripherals and pinmux (not implemented)
 
 Inside a part:
 
@@ -382,7 +386,9 @@ exclusive USB, CAN;
 
 For chips where each signal picks its pin independently: `tx = PA9 | PB6;`.
 
-### 6.4 Use: everything explicit
+### 6.4 Use: everything explicit (not implemented)
+
+`~` between bundles exists (§6.0); `@`, maps, channels and `off` do not.
 
 ```
 mcu.USART1 ~ gps.uart;              // `default` map
@@ -404,18 +410,19 @@ a -- X -- Y -- b;
 ```
 
 - An element is a **node** (net, pin, pad, port, single-signal interface) or a
-  **two-terminal** (part or module with `ends`).
+  **two-terminal** (a two-pin part; a module with `ends`, not implemented).
 - Consecutive two-terminals: an anonymous net between them. Consecutive nodes:
   the same net.
 - `[ ... ]` is a **branch** from the current node (SMILES-style branches).
-- `A || B` is a parallel pair, itself a two-terminal.
+- `A || B` is a parallel pair, itself a two-terminal (not implemented).
 - A new name in a chain creates a local net; a net with a single connection is
   an error, so typos do not pass.
 - A chain may not end on a two-terminal (its far end would be left floating).
-- `rev X` reverses a polarised two-terminal.
-- `q: Npn(BC847)[c, e]`: a 3+ pin part in a chain, then `q.b ~ ...;`.
+- `rev X` reverses a polarised two-terminal (not implemented).
+- `q: Npn(BC847)[c, e]`: a 3+ pin part in a chain, then `q.b ~ ...;` (not
+  implemented, open-questions Q11).
 - `name: Part(...)` names an instance inside a chain (fixes its designator, §10).
-- `for` inside a chain expands repeated segments.
+- `for` inside a chain expands repeated segments (not implemented).
 
 ```
 in -- [C(1pF) -- GND] -- L(2.7nH) -- [C(1.2pF) -- GND] -- out;

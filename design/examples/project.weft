@@ -1,5 +1,9 @@
 // project.weft — everything that is not circuit: board, resolution of generic
 // parts, outputs. The circuit (main.weft) knows nothing about this file.
+//
+// Superseded in part: manufacturing data (the `resolve` table below, and the
+// `bom` columns of the board) now lives in bom.weft, where `bom { }` means a
+// part entry (spec §5). Kept as design material for `board`.
 
 use main::Main;
 use lib::vendors::*;

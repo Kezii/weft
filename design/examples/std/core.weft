@@ -8,11 +8,14 @@ enum Dir {
   Out,        // output
   Io,         // bidirectional
   Od,         // open_collector
+  Oe,         // open_emitter
   Tri,        // tri_state
   Passive,    // passive
   PowerIn,    // power_in
   PowerOut,   // power_out
   Nc,         // no_connect
+  Free,       // free
+  Unspecified, // unspecified (not checked; most imported symbols)
 }
 
 enum Pull { Up(resistance), Down(resistance), None }
