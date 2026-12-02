@@ -43,6 +43,9 @@ valid input for a Rust macro (§12). `tools/rustlex.sh` checks this with `rustc`
 - Identifiers do not start with a digit: `V3V3`, not `3V3` (§8).
 - A string must be separated by a space from the previous token: `mpn "X"`,
   not `mpn"X"` (reserved prefix in Rust 2021+).
+- A string does not span lines (stricter than Rust, so still a subset): an
+  unclosed `"` is then reported on its own line instead of swallowing the
+  file up to the next `"`, which matters while typing.
 
 ### 0.1 Namespaces and imports (implemented)
 

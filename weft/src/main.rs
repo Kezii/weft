@@ -6,6 +6,7 @@ mod elab;
 mod home;
 mod lex;
 mod lock;
+mod lsp;
 mod manifest;
 mod parse;
 
@@ -32,6 +33,7 @@ USAGE
   weft import LIB:SYMBOL... [-s LIB.kicad_sym]... [-o FILE.weft]
   weft lib sync [LIB...]           convert KiCad libraries into the global directory
   weft lib path                    print the global directory
+  weft lsp                         language server (stdio), for editors: see editors/
 
 In source files, `use kicad::Device;` loads a converted KiCad library and
 converts it on first use. Project-local libraries come from [libs] in
@@ -155,7 +157,7 @@ fn netdiff(a: &Path, b: &Path, extra: &[&str]) -> Result<bool, Error> {
 fn project_opts(p: &Project, write: bool) -> Result<Options, Error> {
     let bom = bom::Config { path: p.path(&p.m.bom.file), columns: p.m.bom.columns.clone(), write };
     let lock = lock::Config { path: p.path("weft.lock"), write };
-    Ok(Options { libs: p.libs()?, ref_base: p.m.package.ref_base, bom: Some(bom), lock: Some(lock) })
+    Ok(Options { libs: p.libs()?, ref_base: p.m.package.ref_base, bom: Some(bom), lock: Some(lock), ..Default::default() })
 }
 
 fn run(mut args: Args) -> Result<bool, Error> {
@@ -352,6 +354,11 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 v.push(o);
             }
             return home::python("kicad2weft.py", &v);
+        }
+
+        "lsp" => {
+            args.done()?;
+            lsp::run()?;
         }
 
         "lib" => match args.pos().as_deref() {

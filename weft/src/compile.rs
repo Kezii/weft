@@ -24,6 +24,9 @@ pub struct Options {
     pub bom: Option<crate::bom::Config>,
     /// The project lock file (designators).
     pub lock: Option<crate::lock::Config>,
+    /// Text that replaces a file on disk (canonical path): the editor's
+    /// unsaved buffers, for the language server.
+    pub overlay: HashMap<PathBuf, String>,
 }
 
 struct Loader<'a> {
@@ -31,6 +34,8 @@ struct Loader<'a> {
     opts: &'a Options,
     files: Vec<SourceFile>,
     by_path: HashMap<PathBuf, usize>,
+    /// Every file it tried to load (canonical), parsed or not.
+    seen: Vec<PathBuf>,
 }
 
 impl Loader<'_> {
@@ -68,7 +73,13 @@ impl Loader<'_> {
         if let Some(&i) = self.by_path.get(&canon) {
             return Ok(i);
         }
-        let src = std::fs::read_to_string(path).map_err(|e| Error::bare(format!("{}: {e}", path.display())))?;
+        if !self.seen.contains(&canon) {
+            self.seen.push(canon.clone());
+        }
+        let src = match self.opts.overlay.get(&canon) {
+            Some(text) => text.clone(),
+            None => std::fs::read_to_string(path).map_err(|e| Error::bare(format!("{}: {e}", path.display())))?,
+        };
         let display = path.display().to_string();
         let items = parse::parse_file(&src, &display)?;
         let idx = self.files.len();
@@ -102,7 +113,7 @@ impl Loader<'_> {
 
 /// Compiles `file` and returns the IR as JSON.
 pub fn compile(file: &Path, top: Option<&str>, opts: &Options) -> Result<String, Error> {
-    let mut d = elaborate(file, top, opts)?;
+    let mut d = elaborate(file, top, opts, &mut Vec::new())?;
     if let Some(cfg) = &opts.lock {
         crate::lock::write(&d, cfg)?;
     }
@@ -112,14 +123,24 @@ pub fn compile(file: &Path, top: Option<&str>, opts: &Options) -> Result<String,
     Ok(d.to_json())
 }
 
-fn elaborate(file: &Path, top: Option<&str>, opts: &Options) -> Result<elab::Design, Error> {
+/// Runs every check without writing anything. Returns the files it loaded
+/// (canonical paths, also when the result is an error) and the result.
+pub fn check(file: &Path, top: Option<&str>, opts: &Options) -> (Vec<PathBuf>, Result<(), Error>) {
+    let mut seen = Vec::new();
+    let r = elaborate(file, top, opts, &mut seen).map(|_| ());
+    (seen, r)
+}
+
+fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<PathBuf>) -> Result<elab::Design, Error> {
     let root = match file.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let mut loader = Loader { root, opts, files: Vec::new(), by_path: HashMap::new() };
+    let mut loader = Loader { root, opts, files: Vec::new(), by_path: HashMap::new(), seen: Vec::new() };
     let label = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    loader.load(file, label)?;
+    let loaded = loader.load(file, label);
+    *seen = std::mem::take(&mut loader.seen);
+    loaded?;
     let files = loader.files;
     let defs = elab::collect(&files)?;
     let top = match top {

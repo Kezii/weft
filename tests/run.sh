@@ -9,7 +9,8 @@
 # 3. bom.csv and weft.lock: the committed files are up to date, merging keeps
 #    hand-written data, designators survive reordering.
 # 4. The lexer accepts and rejects exactly what rustc does (tests/lex/cases.txt).
-# 5. With --libs: every converted stock KiCad library must load (weft lib sync first).
+# 5. The language server and the tree-sitter grammar (editors/).
+# 6. With --libs: every converted stock KiCad library must load (weft lib sync first).
 #
 # Usage: tests/run.sh [--libs]
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -176,7 +177,25 @@ want=$(grep -n '// error$' "$root/tests/lex/broken.weft" | cut -d: -f1 | tr '\n'
 got=$("$weft" check "$root/tests/lex/broken.weft" 2>&1 | sed -n 's/^[^:]*:\([0-9]*\):[0-9]*: error.*/\1/p' | sort -nu | tr '\n' ' ')
 if [ "$got" = "$want" ]; then ok "error recovery: all errors reported"; else echo "want: $want"; echo "got:  $got"; bad "error recovery"; fi
 
-# ---- 5. stock libraries ----
+# ---- 5. editors ----
+# The language server reports errors like an editor needs them.
+if python3 "$root/tests/lsp.py" "$weft" "$root" > "$tmp/log" 2>&1; then
+  ok "language server ($(grep -c '^ok' "$tmp/log") checks)"
+else
+  bad "language server" "$tmp/log"
+fi
+# The tree-sitter grammar parses every source in the repository (only when
+# the tree-sitter CLI is installed; it is a development tool).
+if command -v tree-sitter > /dev/null; then
+  ls "$root"/examples/*/*.weft "$root"/examples/*/*/*.weft "$root"/weft/std/*.weft > "$tmp/ts-files"
+  if (cd "$root/editors/tree-sitter-weft" && tree-sitter parse --quiet --paths "$tmp/ts-files") > "$tmp/log" 2>&1; then
+    ok "tree-sitter grammar parses every source"
+  else
+    bad "tree-sitter grammar" "$tmp/log"
+  fi
+fi
+
+# ---- 6. stock libraries ----
 if [ "$1" = "--libs" ]; then
   libs=$("$weft" lib path)/kicad
   n=0; nfail=0

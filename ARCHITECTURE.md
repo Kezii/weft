@@ -33,7 +33,7 @@ Two ways to use it:
 | path | what |
 |------|------|
 | `weft/` | Rust crate: the `weft` binary (cargo-like CLI) |
-| `weft/src/main.rs` | CLI: `new`, `build`, `check`, `ir`, `test`, `diff`, `import`, `lib` |
+| `weft/src/main.rs` | CLI: `new`, `build`, `check`, `ir`, `test`, `diff`, `import`, `lib`, `lsp` |
 | `weft/src/lex.rs` | lexer: Rust's token rules (`rustc_lexer`) → token trees; never gives up, reports every error |
 | `weft/src/parse.rs` | parser → AST, with error recovery (`parse_partial` for a file being edited) |
 | `weft/src/elab.rs` | parts, module flattening, net union-find, designators, IR JSON |
@@ -49,6 +49,8 @@ Two ways to use it:
 | `weft/py/ir2sch.py` | IR → `.kicad_sch` (labels, hierarchical labels, instances for a root) |
 | `weft/py/netlist.py` | reads a `kicadsexpr` netlist |
 | `weft/py/netdiff.py` | netlist comparison up to designators and net names |
+| `weft/src/lsp.rs` | `weft lsp`: language server (diagnostics on unsaved buffers) |
+| `editors/` | editor support: tree-sitter grammar, Zed extension (see `editors/README.md`) |
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |
 | `design/` | full language design (draft: v0 implements a subset), TODO, open questions, notes |
@@ -202,6 +204,9 @@ bookkeeping of the USB-C bench; `bom.csv` from footprint-only parts
   `examples/dcdc_sheet/board/dcdc.kicad_sch`), which the KiCad project needs;
   `bom.csv` and `weft.lock`, which are project state (`tests/run.sh` checks
   they are up to date).
+- **Grammar changes** touch three places: `parse.rs` (the reference), the
+  tree-sitter grammar in `editors/tree-sitter-weft/` (regenerate, then
+  `editors/zed/update-grammar.sh`), and the spec.
 - **Syntax**: every `.weft` file must stay tokenizable by `rustc`
   (`tools/rustlex.sh FILE`). The lexer uses rustc's own crate plus the
   literal checks rustc makes (`tests/lex/cases.txt` keeps them in agreement),

@@ -1,0 +1,1 @@
+../../../tree-sitter-weft/queries/indents.scm

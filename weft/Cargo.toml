@@ -5,7 +5,10 @@ edition = "2024"
 description = "weft: electrical schematics as code, compiled to KiCad"
 
 [dependencies]
+lsp-server = "0.7"
+lsp-types = "0.95"
 ra-ap-rustc_lexer = "0.186.0"
 rustc-literal-escaper = "0.0.8"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
 toml = "0.8"

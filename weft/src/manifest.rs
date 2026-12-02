@@ -110,7 +110,11 @@ pub struct Project {
 impl Project {
     /// Looks for Weft.toml in the current directory and its parents.
     pub fn find() -> Result<Project, Error> {
-        let mut d = std::env::current_dir().map_err(|e| Error::bare(e.to_string()))?;
+        Project::find_from(std::env::current_dir().map_err(|e| Error::bare(e.to_string()))?)
+    }
+
+    /// Looks for Weft.toml in `d` and its parents.
+    pub fn find_from(mut d: PathBuf) -> Result<Project, Error> {
         let path = loop {
             if d.join("Weft.toml").exists() {
                 break d.join("Weft.toml");

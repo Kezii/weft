@@ -1,0 +1,12 @@
+[package]
+name = "zed-weft"
+version = "0.0.1"
+edition = "2021"
+description = "Zed extension for weft: grammar and language server"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"

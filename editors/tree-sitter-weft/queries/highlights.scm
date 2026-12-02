@@ -1,0 +1,49 @@
+; Capture names common to Zed, Neovim and Helix (dotted names fall back to
+; their prefix when a theme lacks them). Patterns do not overlap, so the
+; result does not depend on the editor's precedence rules.
+
+["use" "as" "part" "kicad" "pin" "pins" "iface" "interface" "module" "net" "nc"] @keyword
+
+["--" "~"] @operator
+(glob) @operator
+["=" ":" "::" "." "-"] @punctuation.delimiter
+["," ";"] @punctuation.delimiter
+["(" ")" "[" "]" "{" "}"] @punctuation.bracket
+
+(line_comment) @comment
+(block_comment) @comment
+(string) @string
+(escape_sequence) @string.escape
+(number) @number
+
+; namespaces and the item at the end of a path
+(path (identifier) @module . "::")
+(use_declaration (identifier) @module)
+(use_item name: (identifier) @type)
+
+; definitions
+(part_definition name: (identifier) @type)
+(part_definition base: (path (identifier) @type .))
+(interface_definition name: (identifier) @type)
+(module_definition name: (identifier) @function)
+(port name: (identifier) @variable.parameter)
+(port type: (path (identifier) @type .))
+
+; part bodies
+(direction) @constant
+(field_assignment name: (identifier) @property)
+(iface_declaration name: (identifier) @property)
+(iface_declaration type: (path (identifier) @type .))
+(signal_mapping signal: (identifier) @property)
+(signal_declaration name: (identifier) @property)
+(pin_name) @property
+
+; statements
+(net_declaration name: (identifier) @variable)
+(net_declaration type: (path (identifier) @type .))
+(binding name: (identifier) @variable)
+(named_call name: (identifier) @variable)
+(call callee: (path (identifier) @constructor .))
+(named_argument name: (identifier) @property)
+(node base: (identifier) @variable)
+(node member: (identifier) @property)

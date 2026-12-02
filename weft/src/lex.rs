@@ -169,17 +169,22 @@ pub fn lex(src: &str, file: &str) -> Lexed {
     let mut off = 0;
     let mut flat: Vec<Flat> = Vec::new();
     let mut prev_kept = false;
-    // An unterminated string would swallow the rest of the file: it is cut
-    // at the end of its line and lexing restarts on the next one.
+    // An unterminated string would swallow the rest of the file (up to the
+    // next `"`): it is cut at the end of its line and lexing restarts on the
+    // next one.
     let mut restart = true;
     while std::mem::take(&mut restart) {
         let base = off;
         for t in rl::tokenize(&src[base..], rl::FrontmatterAllowed::No) {
             let mut len = t.len as usize;
-            if let TokenKind::Literal { kind: LiteralKind::Str { terminated: false }, .. } = t.kind {
+            let mut kind = t.kind;
+            // A weft string never spans lines (stricter than Rust): one that
+            // does is really unterminated, so it is cut at the end of its line.
+            if let TokenKind::Literal { kind: LiteralKind::Str { .. }, .. } = t.kind {
                 if let Some(nl) = src[off..off + len].find('\n') {
                     len = nl;
                     restart = true;
+                    kind = TokenKind::Literal { kind: LiteralKind::Str { terminated: false }, suffix_start: nl as u32 };
                 }
             }
             let text = &src[off..off + len];
@@ -193,7 +198,7 @@ pub fn lex(src: &str, file: &str) -> Lexed {
                     col += 1;
                 }
             }
-            let keep = match t.kind {
+            let keep = match kind {
                 TokenKind::Whitespace | TokenKind::LineComment { .. } => false,
                 TokenKind::BlockComment { terminated, .. } => {
                     if !terminated {
@@ -252,7 +257,7 @@ pub fn lex(src: &str, file: &str) -> Lexed {
                 last.adjacent = prev_kept && keep;
             }
             if keep {
-                flat.push(Flat { kind: t.kind, text, loc, adjacent: false });
+                flat.push(Flat { kind: kind, text, loc, adjacent: false });
             }
             prev_kept = keep;
             if restart {

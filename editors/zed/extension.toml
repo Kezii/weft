@@ -1,0 +1,16 @@
+id = "weft"
+name = "Weft"
+description = "weft: electrical schematics as code, compiled to KiCad. Grammar and language server."
+version = "0.0.1"
+schema_version = 1
+authors = ["weft contributors"]
+
+# Set by update-grammar.sh: this repository, at the last commit of the grammar.
+[grammars.weft]
+repository = "file://REPO"
+rev = "REV"
+path = "editors/tree-sitter-weft"
+
+[language_servers.weft]
+name = "weft"
+languages = ["Weft"]
