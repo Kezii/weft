@@ -75,7 +75,7 @@ expect('an unsaved typo is reported on its line', diagnostics(usb), [line])
 send('textDocument/didChange', {'textDocument': {'uri': usb.as_uri(), 'version': 3}, 'contentChanges': [{'text': text}]})
 expect('fixing it clears the error', diagnostics(usb), [])
 
-flat = root / 'examples/dcdc_sheet/dcdc/flat.weft'
+flat = root / 'examples/kicad_project_integration/dcdc/flat.weft'
 ftext = flat.read_text()
 send('textDocument/didOpen', {'textDocument': {'uri': flat.as_uri(), 'languageId': 'weft', 'version': 1, 'text': ftext}})
 expect('a file outside the main source is checked on its own', diagnostics(flat), [])

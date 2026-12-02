@@ -185,7 +185,11 @@ fn run(mut args: Args) -> Result<bool, Error> {
             write(
                 &dir.join("Weft.toml"),
                 &format!(
-                    "[package]\nname = \"{name}\"\nsource = \"main.weft\"\n\n\
+                    "[package]\nname = \"{name}\"\nsource = \"main.weft\"\n\
+                     # Inside a KiCad project: write the sheet there and use it from the root.\n\
+                     # out      = \"../{name}.kicad_sch\"\n\
+                     # root     = \"../board.kicad_sch\"\n\
+                     # ref_base = 100                    # designators from R101, C101, ...\n\n\
                      # Footprints and other manufacturing fields go in bom.weft; `weft bom`\n\
                      # exports the table and fails if a component lacks a required field.\n\
                      # [bom]\n# required = [\"footprint\", \"LCSC\"]\n\n\

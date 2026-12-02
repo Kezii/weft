@@ -26,7 +26,7 @@ Two ways to use it:
   hand-drawn root schematic: its ports become hierarchical labels (sheet pins
   in KiCad), and `root` in Weft.toml makes weft write symbol instances for the
   sheet path(s) found in the root, so designators survive. See
-  `examples/dcdc_sheet/`.
+  `examples/kicad_project_integration/`.
 
 ## Layout
 
@@ -217,7 +217,7 @@ bookkeeping of the USB-C bench; the BOM file from footprint-only parts
 - **Build outputs** go to `$WEFT_HOME/target/<name>-<fingerprint>/`, never into
   the repository. Generated files that are committed: a sheet that a KiCad
   project includes (`out` in Weft.toml, e.g.
-  `examples/dcdc_sheet/board/dcdc.kicad_sch`), which the KiCad project needs;
+  `examples/kicad_project_integration/board/dcdc.kicad_sch`), which the KiCad project needs;
   `weft.lock`, which is project state (`tests/run.sh` checks it is up to
   date). The BOM table (`weft bom`) is an output like the others.
 - **Grammar changes** touch three places: `parse.rs` (the reference), the

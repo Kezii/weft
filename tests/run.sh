@@ -123,7 +123,7 @@ mutate "$usb" usb_c.weft usb_c.bom_in_source  compile_error '$a bom { R { MPN = 
 mutate "$usb" usb_c.weft usb_c.bom_one_override differ      's/a -- C(100nF) -- b;/a -- C(100nF, footprint = "Capacitor_SMD:C_0603_1608Metric") -- b;/'
 mutate "$usb" usb_c.weft usb_c.bom_new_group  differ        's/R(910k)/R(1M)/'
 
-dcdc="$root/examples/dcdc_sheet/dcdc"
+dcdc="$root/examples/kicad_project_integration/dcdc"
 mutate "$dcdc" dcdc.weft dcdc.wrong_divider   differ        's/R(33k)/R(30k)/'
 mutate "$dcdc" dcdc.weft dcdc.missing_boot    differ        's/u.VBST -- C(100nF) -- u.SW;//'
 mutate "$dcdc" dcdc.weft dcdc.inputs_only     compile_error 's/  VIN -- R(100k) -- u.EN;//; s/Feedback(VOUT, u.VFB, GND);/u.VFB ~ u.EN;/'
@@ -183,7 +183,7 @@ fi
 bom_case() {
   local name=$1 entries=$2 want=$3
   local work="$tmp/bomcase/$name"; rm -rf "$work"; mkdir -p "$work"
-  cp -r "$root/examples/dcdc_sheet"/. "$work/"
+  cp -r "$root/examples/kicad_project_integration"/. "$work/"
   local d="$work/dcdc"
   python3 -c "import sys; p=sys.argv[1]; s=open(p).read(); open(p,'w').write(s.replace('\n}\n', '\n' + sys.argv[2] + '\n}\n') + 'use dcdc::C0805;\n')" "$d/bom.weft" "$entries"
   (cd "$d" && "$weft" bom -o out.csv; cat out.csv) > "$tmp/log" 2>&1

@@ -33,7 +33,7 @@ becomes an output, `weft bom`. `[bom] required` in Weft.toml lists the fields
 every component needs: a warning while designing, an error for the export
 (spec §5). Tables pasted from spreadsheets are given up for editor support.
 
-## From examples/dcdc_sheet (manufacturing data)
+## From examples/kicad_project_integration (manufacturing data)
 
 **Q13. Manufacturing data in the source. [resolved, revised by Q15]** The DC-DC source started
 with four parts that only set a footprint (`R0402`, `C0402`, `C0805`, `L4x4`),
@@ -107,7 +107,7 @@ name of the innermost module (`Esd2Pairs#2.x_p`), while KiCad users expect
 `J1_TX1_P`-style names. Options: prefer the pin name of the "biggest" component
 on the net, or of a connector; let a part declare which of its pins name nets.
 
-## From examples/dcdc_sheet (weft sheet in a KiCad root)
+## From examples/kicad_project_integration (weft sheet in a KiCad root)
 
 **Q8. Designator ranges per sheet.** `ref_base = 200` gives R201, C201… It works,
 but two weft sheets with overlapping ranges are not detected. weft could read
