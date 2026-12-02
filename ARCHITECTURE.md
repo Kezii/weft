@@ -52,6 +52,7 @@ Two ways to use it:
 | `weft/src/lsp.rs` | `weft lsp`: language server protocol (diagnostics on unsaved buffers, requests) |
 | `weft/src/ide.rs` | completion (context from the text before the cursor); the names of the AST with their role, what each refers to and where it is declared; hover, go to definition. Meaning from `elab`'s name resolution |
 | `weft/src/nav.rs` | project-wide LSP features on `ide`'s names: references, checked rename (with weft.lock), signature help, symbols, inlay hints (designators, pin types, what each BOM entry matches) |
+| `weft/src/fixes.rs` | LSP code actions: the text edits behind quick fixes (a `use` for an undefined name, `bom.weft` entries for groups lacking a required field), from `parse::Fix` data that the errors carry |
 | `editors/` | editor support: tree-sitter grammar, Zed extension (see `editors/README.md`) |
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |

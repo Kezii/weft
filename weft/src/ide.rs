@@ -453,7 +453,7 @@ fn stock_symbols(lib: &str) -> Vec<String> {
 }
 
 /// Definitions in a .weft file, by a line scan: (keyword, name).
-fn file_items(path: &Path) -> Vec<(String, String)> {
+pub(crate) fn file_items(path: &Path) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let mut v = Vec::new();
     for l in text.lines() {

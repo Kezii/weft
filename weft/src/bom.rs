@@ -37,7 +37,7 @@
 //! shown by the language server.
 
 use crate::elab::{DefId, Defs, Design, Kind, SourceFile};
-use crate::parse::{BomEntry, Error, Item, Loc, show};
+use crate::parse::{BomEntry, Error, Fix, Item, Loc, show};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -337,7 +337,8 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
         d.warnings.push(Error::at(&e.e.loc, msg));
     }
 
-    // required fields, per group (part, value)
+    // required fields, per group (part, value); an empty value counts as
+    // missing (the code action writes `field = "";` for the user to fill)
     let bom_block: Option<Loc> = fi.and_then(|fi| {
         files[fi].items.iter().find_map(|it| match it {
             Item::Bom(b) => Some(b.loc.clone()),
@@ -349,12 +350,17 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
         groups.entry((c.part_id.clone(), value_key(c.field("value").unwrap_or("")))).or_default().push(i);
     }
     for ((id, _), members) in groups {
-        let missing: Vec<&str> =
-            cfg.required.iter().filter(|r| members.iter().any(|&i| d.comps[i].field(r).is_none())).map(String::as_str).collect();
+        let missing: Vec<&str> = cfg
+            .required
+            .iter()
+            .filter(|r| members.iter().any(|&i| d.comps[i].field(r).is_none_or(str::is_empty)))
+            .map(String::as_str)
+            .collect();
         if missing.is_empty() {
             continue;
         }
-        let lacking: Vec<usize> = members.iter().copied().filter(|&i| missing.iter().any(|r| d.comps[i].field(r).is_none())).collect();
+        let lacking: Vec<usize> =
+            members.iter().copied().filter(|&i| missing.iter().any(|r| d.comps[i].field(r).is_none_or(str::is_empty))).collect();
         let mut refs: Vec<String> = lacking.iter().map(|&i| d.comps[i].ref_.clone()).collect();
         refs.sort_by_key(|r| ref_order(r));
         let fields: Vec<String> = missing.iter().map(|m| format!("`{m}`")).collect();
@@ -373,7 +379,13 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
             }
         }
         let at = at.or_else(|| bom_block.clone()).unwrap_or_else(|| d.comps[members[0]].end.clone());
-        d.bom_missing.push(Error::at(&at, msg));
+        let fix = Fix::BomEntry {
+            part: id.1.clone(),
+            file: files[id.0].label.clone(),
+            value: (!value.is_empty()).then(|| value.to_string()),
+            missing: missing.iter().map(|m| m.to_string()).collect(),
+        };
+        d.bom_missing.push(Error::at(&at, msg).fixable(fix));
     }
     Ok(())
 }

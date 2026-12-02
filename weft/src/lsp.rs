@@ -6,6 +6,9 @@
 //! depend on how it is used show up too; any other file is checked on its own.
 //! Warnings (BOM) are shown too. Nothing is written (no weft.lock).
 //!
+//! Code actions (a missing `use`, BOM entries for parts that lack a required
+//! field): see `fixes.rs`; the diagnostics carry what to fix as `data`.
+//!
 //! Completion, hover, go to definition, signature help: see `ide.rs` and
 //! `nav.rs`. References, highlights and rename work on the project's own
 //! files (not on the standard library nor on converted KiCad libraries, which
@@ -14,27 +17,30 @@
 //! part call and after each entry of the BOM file.
 
 use crate::compile::{self, Options};
+use crate::fixes;
 use crate::ide;
 use crate::manifest::Project;
 use crate::nav;
-use crate::parse::Error;
+use crate::parse::{Error, Fix};
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _, PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest,
-    References, Rename, Request as _, SignatureHelpRequest, WorkspaceSymbolRequest,
+    CodeActionRequest, Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest,
+    PrepareRenameRequest, References, Rename, Request as _, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionList, CompletionOptions, CompletionParams, CompletionResponse, CompletionTextEdit,
-    Diagnostic, DiagnosticSeverity, DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams, DocumentSymbol,
-    DocumentSymbolParams, DocumentSymbolResponse, Documentation, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
-    HoverParams, HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind, InlayHintLabel, InlayHintParams, InlayHintTooltip,
-    Location, MarkupContent, MarkupKind, OneOf, ParameterInformation, ParameterLabel, Position, PrepareRenameResponse,
-    PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions, RenameParams, ServerCapabilities, SignatureHelp, SignatureHelpOptions,
-    SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind, TextDocumentPositionParams, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
+    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, CodeActionProviderCapability, CodeActionResponse, CompletionItem,
+    CompletionItemKind, CompletionList, CompletionOptions, CompletionParams, CompletionResponse, CompletionTextEdit, CreateFile,
+    CreateFileOptions, Diagnostic, DiagnosticSeverity, DocumentChangeOperation, DocumentChanges, DocumentHighlight, DocumentHighlightKind,
+    DocumentHighlightParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, Documentation, GotoDefinitionParams,
+    GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind,
+    InlayHintLabel, InlayHintParams, InlayHintTooltip, Location, MarkupContent, MarkupKind, OneOf, OptionalVersionedTextDocumentIdentifier,
+    ParameterInformation, ParameterLabel, Position, PrepareRenameResponse, PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions,
+    RenameParams, ResourceOp, ServerCapabilities, SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation,
+    SymbolInformation, SymbolKind, TextDocumentEdit, TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextEdit, Url, WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -56,6 +62,10 @@ struct Server {
     /// for one generation.
     generation: u64,
     hints: Option<(u64, PathBuf, HashMap<PathBuf, Vec<nav::Hint>>)>,
+    /// The BOM fixes of the last check (every group that lacks a required
+    /// field), with the BOM file they belong to: for the action that adds
+    /// them all.
+    bom_fixes: (PathBuf, Vec<Fix>),
 }
 
 /// A project's main source and top module.
@@ -86,6 +96,7 @@ pub fn run() -> Result<(), Error> {
         document_symbol_provider: Some(OneOf::Left(true)),
         workspace_symbol_provider: Some(OneOf::Left(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
+        code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
         ..Default::default()
     };
     let params = conn.initialize(serde_json::to_value(caps).unwrap()).map_err(|e| err(&e))?;
@@ -101,6 +112,7 @@ pub fn run() -> Result<(), Error> {
         root,
         generation: 0,
         hints: None,
+        bom_fixes: (PathBuf::new(), Vec::new()),
     };
     s.main_loop().map_err(|e| err(&e))?;
     drop(s); // closes the connection, so that the I/O threads can end
@@ -153,6 +165,7 @@ impl Server {
             DocumentSymbolRequest::METHOD => call(params, |p| Ok(self.document_symbols(p))),
             WorkspaceSymbolRequest::METHOD => call(params, |p| Ok(self.workspace_symbols(p))),
             InlayHintRequest::METHOD => call(params, |p| Ok(self.inlay_hints(p))),
+            CodeActionRequest::METHOD => call(params, |p| Ok(self.code_actions(p))),
             m => {
                 return Response::new_err(id, lsp_server::ErrorCode::MethodNotFound as i32, format!("not supported: {m}"));
             }
@@ -447,6 +460,105 @@ impl Server {
         Some(v)
     }
 
+    /// Quick fixes for the diagnostics of the request, from the data they
+    /// carry: a `use` for a name that is not defined, entries in the BOM file
+    /// for parts that lack a required field.
+    fn code_actions(&mut self, p: CodeActionParams) -> Option<CodeActionResponse> {
+        let uri = p.text_document.uri;
+        let path = path_of(&uri)?;
+        let (opts, bom, main) = self.project(&path);
+        let root = main.as_ref().map_or(path.clone(), |(m, _)| m.clone()).parent()?.to_path_buf();
+        let bom = bom.map(|b| b.canonicalize().unwrap_or(b));
+        let mut except: Vec<PathBuf> = vec![path.clone()];
+        except.extend(bom.clone());
+        let except: Vec<&Path> = except.iter().map(PathBuf::as_path).collect();
+        let text = self.text(&path);
+        let mut out: Vec<CodeActionOrCommand> = Vec::new();
+        let mut bom_here: Vec<(Diagnostic, Fix)> = Vec::new();
+        let action = |title: String, d: Option<&Diagnostic>, edit: WorkspaceEdit| {
+            CodeActionOrCommand::CodeAction(CodeAction {
+                title,
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: d.map(|d| vec![d.clone()]),
+                edit: Some(edit),
+                ..Default::default()
+            })
+        };
+        for d in &p.context.diagnostics {
+            let Some(fix) = d.data.clone().and_then(|v| serde_json::from_value::<Fix>(v).ok()) else { continue };
+            let (mods, item) = match &fix {
+                Fix::Use { name } => (fixes::defining(&root, &except, &opts, name), Some(name.as_str())),
+                Fix::Namespace { name } => (fixes::named(&root, &except, &opts, name), None),
+                Fix::BomEntry { .. } => {
+                    bom_here.push((d.clone(), fix.clone()));
+                    continue;
+                }
+            };
+            for m in mods {
+                let ins = fixes::add_use(&text, &path, &m, item);
+                let title = match item {
+                    Some(i) => format!("Import `{i}` from `{}`", m.join("::")),
+                    None => format!("Add `{}`", fixes::use_line(&m, None)),
+                };
+                let edit =
+                    WorkspaceEdit { changes: Some(HashMap::from([(uri.clone(), vec![self.insert(&text, &ins)])])), ..Default::default() };
+                out.push(action(title, Some(d), edit));
+            }
+        }
+        if let Some(bom) = bom.filter(|_| !bom_here.is_empty()) {
+            let exists = bom.exists() || self.docs.contains_key(&bom);
+            let one = |title: String, d: Option<&Diagnostic>, fixes: &[Fix], this: &Self| {
+                let bom_text = if exists { this.text(&bom) } else { String::new() };
+                let edits: Vec<TextEdit> = fixes::bom_edits(&bom_text, &bom, fixes).iter().map(|i| this.insert(&bom_text, i)).collect();
+                let uri = Url::from_file_path(&bom).ok()?;
+                let edit = if exists {
+                    WorkspaceEdit { changes: Some(HashMap::from([(uri, edits)])), ..Default::default() }
+                } else {
+                    let create = CreateFile {
+                        uri: uri.clone(),
+                        options: Some(CreateFileOptions { overwrite: Some(false), ignore_if_exists: Some(true) }),
+                        annotation_id: None,
+                    };
+                    let fill = TextDocumentEdit {
+                        text_document: OptionalVersionedTextDocumentIdentifier { uri, version: None },
+                        edits: edits.into_iter().map(OneOf::Left).collect(),
+                    };
+                    WorkspaceEdit {
+                        document_changes: Some(DocumentChanges::Operations(vec![
+                            DocumentChangeOperation::Op(ResourceOp::Create(create)),
+                            DocumentChangeOperation::Edit(fill),
+                        ])),
+                        ..Default::default()
+                    }
+                };
+                Some(action(title, d, edit))
+            };
+            for (d, fix) in &bom_here {
+                let Fix::BomEntry { part, value, .. } = fix else { continue };
+                let name = value.as_ref().map_or(part.clone(), |v| format!("{part}({v})"));
+                let file = bom.file_name().map_or("bom.weft".into(), |f| f.to_string_lossy().into_owned());
+                out.extend(one(format!("Add `{name}` to {file}"), Some(d), std::slice::from_ref(fix), self));
+            }
+            let all = &self.bom_fixes;
+            if all.0 == bom && all.1.len() > 1 {
+                out.extend(one(
+                    format!("Add the {} entries lacking required fields to the BOM file", all.1.len()),
+                    None,
+                    &all.1.clone(),
+                    self,
+                ));
+            }
+        }
+        Some(out)
+    }
+
+    /// An insertion as an LSP edit, for the document `text`.
+    fn insert(&self, text: &str, i: &fixes::Ins) -> TextEdit {
+        let col = utf16_col(text.split('\n').nth(i.line).unwrap_or(""), i.col);
+        let at = Position::new(i.line as u32, col);
+        TextEdit { range: Range { start: at, end: at }, new_text: i.text.clone() }
+    }
+
     /// Whether `main` loads `path` (so the file is checked through it).
     fn reaches(&self, main: &Path, path: &Path, opts: &Options) -> bool {
         main == path
@@ -499,7 +611,7 @@ impl Server {
     /// Checks `path` (through its project when it is part of it) and publishes
     /// the diagnostics of every file involved.
     fn diagnose(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
-        let (opts, _, main) = self.project(path);
+        let (opts, bom, main) = self.project(path);
         let mut result = None;
         if let Some((main, top)) = &main {
             let (seen, r) = compile::check(main, top.as_deref(), &opts);
@@ -527,6 +639,10 @@ impl Server {
                 (std::iter::once(e).chain(also).collect(), DiagnosticSeverity::ERROR)
             }
         };
+        self.bom_fixes = (
+            bom.map(|b| b.canonicalize().unwrap_or(b)).unwrap_or_default(),
+            list.iter().filter_map(|e| e.fix.as_deref().cloned()).filter(|f| matches!(f, Fix::BomEntry { .. })).collect(),
+        );
         for e in &list {
             let (file, range) = match &e.loc {
                 Some(l) => {
@@ -543,6 +659,7 @@ impl Server {
                 severity: Some(severity),
                 source: Some("weft".into()),
                 message: e.msg.clone(),
+                data: e.fix.as_ref().and_then(|f| serde_json::to_value(f).ok()),
                 ..Default::default()
             });
         }

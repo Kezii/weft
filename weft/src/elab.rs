@@ -154,7 +154,7 @@ impl<'a> Defs<'a> {
                 }
                 match found.len() {
                     1 => Ok(found.pop().unwrap()),
-                    0 => Err(Error::at(loc, format!("`{name}` is not defined"))),
+                    0 => Err(Error::at(loc, format!("`{name}` is not defined")).fixable(Fix::Use { name: name.clone() })),
                     _ => Err(Error::at(
                         loc,
                         format!(
@@ -172,7 +172,7 @@ impl<'a> Defs<'a> {
                         return local(*f, name).ok_or_else(|| Error::at(loc, format!("`{}` has no `{name}`", self.files[*f].label)));
                     }
                 }
-                Err(Error::at(loc, format!("unknown namespace `{ns}` (add `use ...::{ns};`)")))
+                Err(Error::at(loc, format!("unknown namespace `{ns}` (add `use ...::{ns};`)")).fixable(Fix::Namespace { name: ns.clone() }))
             }
             _ => Err(Error::at(loc, format!("`{}`: only `Name` or `Namespace::Name` (import the namespace with `use`)", show(path)))),
         }

@@ -32,7 +32,7 @@ are in `open-questions.md`.
 - [ ] Vendor CPL export (JLCPCB format; needs board positions). The BOM is done:
       `weft bom --format jlcpcb`.
 - [ ] Parts not assembled (DNP, hand-soldered): exempt from `[bom] required`.
-- [ ] LSP code action: add the `bom.weft` entries of the groups that lack a
+- [x] LSP code action: add the `bom.weft` entries of the groups that lack a
       required field.
 
 - [ ] **Parametric selection**: `TvsDiode(c_j <= 0.3pF)` picks a part from a
@@ -77,8 +77,8 @@ are in `open-questions.md`.
 - [x] LSP: references, highlight, rename (checked by elaboration; weft.lock and
       bom.weft follow), signature help, document/workspace symbols, inlay hints
       (designators, pin directions, interface types).
-- [ ] LSP: code actions (add a missing `use`, declare an implicit net),
-      formatting (after `weft fmt`).
+- [x] LSP code action: add a missing `use`.
+- [ ] LSP: code action to declare an implicit net; formatting (after `weft fmt`).
 - [ ] `weft fmt`.
 - [ ] `.kicad_sch` → `.weft` import of whole schematics.
 - [ ] Port the Python KiCad I/O to Rust if the python3 dependency becomes a problem.

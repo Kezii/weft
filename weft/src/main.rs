@@ -3,6 +3,7 @@
 mod bom;
 mod compile;
 mod elab;
+mod fixes;
 mod home;
 mod ide;
 mod lex;

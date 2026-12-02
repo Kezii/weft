@@ -51,6 +51,16 @@ The language server is part of the `weft` binary (`weft lsp`, stdio):
   a `"languages": { "Weft": ... }` entry is rejected by Zed's settings schema
   for a dev extension and does not take effect. `show_type_hints` and
   `show_other_hints` turn the two kinds on and off separately.
+- **code actions** (quick fixes on a diagnostic): a name that is not defined
+  gets `Import X from kicad::Lib` (one action per project file, standard
+  library file, project library or already converted KiCad library that
+  defines it; the `use` goes into the braces of a `use` of the same file, else
+  after the last `use`), an unknown namespace `Add use kicad::Lib;`, and parts
+  that lack a field `[bom] required` asks for get `Add R(10k) to bom.weft`
+  (and one action for all of them): an entry with the missing fields empty
+  for you to fill in, before the closing `}` of the `bom` block, plus the
+  `use` of the part; `bom.weft` is created when it does not exist. The
+  actions work from data attached to the diagnostics, not from the messages.
 
 While the line being typed does not parse, the server resolves names on the
 buffer without that line, or on the last version of the file that loaded.

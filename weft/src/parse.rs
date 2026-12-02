@@ -52,20 +52,41 @@ impl fmt::Display for Loc {
     }
 }
 
+/// What an editor can do about an error, as data (the language server's code
+/// actions work from it, not from the message).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "fix", rename_all = "snake_case")]
+pub enum Fix {
+    /// `name` is not defined: a `use` that brings it in.
+    Use { name: String },
+    /// Unknown namespace `name`: a `use` of a file called that.
+    Namespace { name: String },
+    /// Components of one part and value lack required BOM fields: an entry
+    /// for the BOM file. `file` is the label of the part's file (`kicad::Device`,
+    /// `usb_c`, `std::iface`): its `use` path.
+    BomEntry { part: String, file: String, value: Option<String>, missing: Vec<String> },
+}
+
 #[derive(Debug)]
 pub struct Error {
     pub loc: Option<Loc>,
     pub msg: String,
     /// Further errors reported together with this one.
     pub also: Vec<Error>,
+    pub fix: Option<Box<Fix>>,
 }
 
 impl Error {
     pub fn at(loc: &Loc, msg: impl Into<String>) -> Self {
-        Error { loc: Some(loc.clone()), msg: msg.into(), also: Vec::new() }
+        Error { loc: Some(loc.clone()), msg: msg.into(), also: Vec::new(), fix: None }
+    }
+    /// With the fix an editor can offer.
+    pub fn fixable(mut self, fix: Fix) -> Self {
+        self.fix = Some(Box::new(fix));
+        self
     }
     pub fn bare(msg: impl Into<String>) -> Self {
-        Error { loc: None, msg: msg.into(), also: Vec::new() }
+        Error { loc: None, msg: msg.into(), also: Vec::new(), fix: None }
     }
     /// One error carrying all of them (`errs` must not be empty).
     pub fn many(mut errs: Vec<Error>) -> Self {

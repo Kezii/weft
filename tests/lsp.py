@@ -372,7 +372,136 @@ m = rename('u = Tpd4e05();', 'Tpd4e05', 'Tvs4')
 check('rename a part: bom.weft follows', len(edits(m, 'bom.weft')) == 2 and len(edits(m, 'usb_c.weft')) == 2, m)
 send('textDocument/didClose', {'textDocument': {'uri': bomf.as_uri()}})
 
+
+# ---- code actions: quick fixes computed from data the diagnostics carry
+import shutil, tempfile
+
+proj = pathlib.Path(tempfile.mkdtemp(prefix='weft-lsp-')).resolve()
+(proj / 'Weft.toml').write_text('[package]\nname = "t"\nsource = "t.weft"\ntop = "Main"\n')
+main = proj / 't.weft'
+bomp = proj / 'bom.weft'
+version = 100
+
+
+def apply_edit(edit, files):
+    """Applies a WorkspaceEdit to `files` (path -> text); a created file starts empty."""
+    ops = [(u, es) for u, es in (edit.get('changes') or {}).items()]
+    for c in edit.get('documentChanges') or []:
+        if c.get('kind') == 'create':
+            files.setdefault(pathlib.Path(c['uri'][len('file://'):]), '')
+        else:
+            ops.append((c['textDocument']['uri'], c['edits']))
+    for uri, es in ops:
+        path = pathlib.Path(uri[len('file://'):])
+        t = files[path]
+        starts = [0]
+        for l in t.split('\n'):
+            starts.append(starts[-1] + len(l) + 1)
+        off = lambda p: min(starts[p['line']] + p['character'], len(t))
+        # later edits first; at one position, the one listed first ends up first
+        for e in sorted(reversed(es), key=lambda e: off(e['range']['start']), reverse=True):
+            a, b = off(e['range']['start']), off(e['range']['end'])
+            t = t[:a] + e['newText'] + t[b:]
+        files[path] = t
+    return files
+
+
+def recheck(path, content, at=None):
+    """Writes `path` and has the server re-read it: its diagnostics (or those
+    of `at`, another file it reports in), and the code actions at them."""
+    global version
+    version += 1
+    path.write_text(content)
+    send('textDocument/didChange', {'textDocument': {'uri': path.as_uri(), 'version': version}, 'contentChanges': [{'text': content}]})
+    want = {path.as_uri(), (at or path).as_uri()}
+    got = {}
+    while want - set(got):
+        m = recv()
+        if m.get('method') == 'textDocument/publishDiagnostics':
+            got[m['params']['uri']] = m['params']['diagnostics']
+    uri = (at or path).as_uri()
+    ds = got[uri]
+    rng = ds[0]['range'] if ds else {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 0}}
+    send('textDocument/codeAction', {'textDocument': {'uri': uri}, 'range': rng, 'context': {'diagnostics': ds}}, request=True)
+    return ds, response() or []
+
+
+main.write_text('')
+send('textDocument/didOpen', {'textDocument': {'uri': main.as_uri(), 'languageId': 'weft', 'version': 1, 'text': ''}})
+diagnostics(main)
+
+# A: a project without a BOM file: the fix creates bom.weft
+src = 'use kicad::Device::{R, C};\n\nmodule Main() {\n  a -- R(10k) -- b;\n  b -- C(100nF) -- c;\n  c -- R(10k) -- a;\n}\n'
+ds, acts = recheck(main, src)
+miss = [d for d in ds if 'required' in d['message']]
+check('code action: groups without a required field are reported with data', len(miss) == 2 and all('data' in d for d in miss), ds)
+titles = [a['title'] for a in acts]
+check('code action: one fix per group and one for all of them', 'Add `R(10k)` to bom.weft' in titles and 'Add `C(100nF)` to bom.weft' in titles
+      and any(t.startswith('Add the 2 entries') for t in titles), titles)
+every = next(a for a in acts if a['title'].startswith('Add the 2 entries'))
+files = apply_edit(every['edit'], {})
+check('code action: bom.weft is created', set(files) == {bomp} and 'use kicad::Device::R;' in files[bomp]
+      and 'R(10k) { footprint = ""; }' in files[bomp] and 'C(100nF) { footprint = ""; }' in files[bomp], files)
+bomp.write_text(files[bomp])
+ds, _ = recheck(main, src, bomp)
+check('code action: the added entries are flagged until their fields are filled',
+      len([d for d in ds if 'no `footprint`' in d['message']]) == 2, ds)
+filled = files[bomp].replace('footprint = ""', 'footprint = "x:y"')
+bomp.write_text(filled)
+ds, _ = recheck(main, src, bomp)
+check('code action: once filled, no group lacks a field', not [d for d in ds if 'required' in d['message']], ds)
+bomp.unlink()
+
+# A: a BOM file with a block and a use that takes more names: merge into both
+bomp.write_text('// manufacturing data\nuse kicad::Device::{C};\n\nbom {\n  C { footprint = "Capacitor_SMD:C_0402_1005Metric"; }\n}\n')
+ds, acts = recheck(main, src, bomp)
+miss = [d for d in ds if 'required' in d['message']]
+check('code action: with a C entry only R(10k) lacks a footprint', len(miss) == 1 and 'R(10k)' in miss[0]['message'], ds)
+files = apply_edit(acts[0]['edit'], {bomp: bomp.read_text()})
+want = '// manufacturing data\nuse kicad::Device::{C, R};\n\nbom {\n  C { footprint = "Capacitor_SMD:C_0402_1005Metric"; }\n  R(10k) { footprint = ""; }\n}\n'
+check('code action: the entry goes into the bom block and the part into the use', files[bomp] == want, files[bomp])
+bomp.write_text(files[bomp])
+ds, _ = recheck(main, src, bomp)
+check('code action: the new entry is flagged until filled, the C entry is not',
+      [d['message'].split(':')[0] for d in ds if 'required' in d['message']] == ['`R(10k)` (R1 R2)'], ds)
+bomp.unlink()
+
+# B: a name that is not defined: one action per file that defines it
+src = '// a design\n\nmodule Main() {\n  a -- R(10k) -- b;\n}\n'
+ds, acts = recheck(main, src)
+check('code action: an undefined name carries data', len(ds) == 1 and 'is not defined' in ds[0]['message'] and 'data' in ds[0], ds)
+fix = next((a for a in acts if a['title'] == 'Import `R` from `kicad::Device`'), None)
+check('code action: import from a converted library', fix is not None, [a['title'] for a in acts])
+files = apply_edit(fix['edit'], {main: src})
+check('code action: the use goes after the leading comment', files[main].startswith('// a design\n\nuse kicad::Device::R;\n\nmodule Main()'), files[main])
+ds, _ = recheck(main, files[main])
+check('code action: the name is defined after the fix', not any('is not defined' in d['message'] for d in ds), ds)
+
+# B: after existing uses; a project file, the standard library, a namespace
+(proj / 'lib.weft').write_text('part Cap = kicad "Device:C";\n')
+src = 'use kicad::Device::R;\nuse std::iface;\n\nmodule Main() {\n  a -- R(10k) -- b;\n  b -- Cap(100nF) -- c;\n}\n'
+ds, acts = recheck(main, src)
+titles = {a['title']: a for a in acts}
+check('code action: a part of another project file', 'Import `Cap` from `lib`' in titles, list(titles))
+files = apply_edit(titles['Import `Cap` from `lib`']['edit'], {main: src})
+check('code action: a new use follows the last one', files[main].startswith('use kicad::Device::R;\nuse std::iface;\nuse lib::Cap;\n\nmodule'), files[main])
+src = 'use kicad::Device::R;\n\nmodule Main(x: DiffPair) {\n  a -- R(10k) -- b;\n}\n'
+ds, acts = recheck(main, src)
+fix = next((a for a in acts if a['title'] == 'Import `DiffPair` from `std::iface`'), None)
+check('code action: an item of the standard library', fix is not None, [a['title'] for a in acts])
+files = apply_edit(fix['edit'], {main: src})
+check('code action: a new use after the last one', files[main].startswith('use kicad::Device::R;\nuse std::iface::DiffPair;\n\nmodule'), files[main])
+src = 'use kicad::Device::{R};\n\nmodule Main() {\n  a -- R(10k) -- b;\n  c = Device::C(1u);\n}\n'
+ds, acts = recheck(main, src)
+fix = next((a for a in acts if a['title'] == 'Add `use kicad::Device;`'), None)
+check('code action: an unknown namespace', fix is not None, [(d['message'], [a['title'] for a in acts]) for d in ds])
+files = apply_edit(fix['edit'], {main: src})
+ds, _ = recheck(main, files[main])
+check('code action: the namespace is known after the fix', not any('namespace' in d['message'] for d in ds), ds)
+send('textDocument/didClose', {'textDocument': {'uri': main.as_uri()}})
+
 send('shutdown', None, request=True)
 recv()
 send('exit', None)
 p.wait(timeout=5)
+shutil.rmtree(proj, ignore_errors=True)
