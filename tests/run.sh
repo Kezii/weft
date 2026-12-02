@@ -88,9 +88,9 @@ mutate "$usb" usb_c.weft usb_c.wrong_value    differ        's/R(910k)/R(1M)/'
 mutate "$usb" bom.weft   usb_c.wrong_fp       differ        's/^}$/  R(910k) { footprint = "Resistor_SMD:R_0603_1608Metric"; }\n}/'
 mutate "$usb" usb_c.weft usb_c.extra_part     differ        's/^  nc j.SBU1, j.SBU2;/  j.SBU1 -- R(0R) -- j.SBU2;/'
 mutate "$usb" usb_c.weft usb_c.extra_pullup   differ        's/v1v8 -- R(4.7k) -- u.i2c;/v1v8 -- R(4.7k) -- u.i2c;\n  v1v8 -- R(4.7k) -- u.i2c.sda;/'
-mutate "$usb" usb_c.weft usb_c.gnd_strap      differ        's/ ~ u.PORT;/;/'
+mutate "$usb" usb_c.weft usb_c.gnd_strap      compile_error 's/ ~ u.PORT;/;/'
 mutate "$usb" usb_c.weft usb_c.cap_flipped    equal         's/a -- C(100nF) -- b;/b -- C(100nF) -- a;/'
-mutate "$usb" usb_c.weft usb_c.no_nc          equal         's/^  nc j.SBU1, j.SBU2;//'
+mutate "$usb" usb_c.weft usb_c.no_nc          compile_error 's/^  nc j.SBU1, j.SBU2;//'
 mutate "$usb" usb_c.weft usb_c.typo           compile_error 's/u.VDD5 ~ vbus;/u.VDD5 ~ vbuss;/'
 mutate "$usb" usb_c.weft usb_c.bad_pin        compile_error 's/u.DIR;/u.DIRR;/'
 mutate "$usb" usb_c.weft usb_c.dangling       compile_error 's/v3v3 -- C(100nF) -- gnd;/v3v3 -- C(100nF);/'
@@ -136,7 +136,7 @@ else
   bad "dcdc: the copy where weft is the schematic builds and passes its test" "$tmp/log"
 fi
 mutate "$dcdc" dcdc.weft dcdc.wrong_divider   differ        's/R(33k)/R(30k)/'
-mutate "$dcdc" dcdc.weft dcdc.missing_boot    differ        's/u.VBST -- C(100nF) -- u.SW;//'
+mutate "$dcdc" dcdc.weft dcdc.missing_boot    compile_error 's/u.VBST -- C(100nF) -- u.SW;//'
 mutate "$dcdc" dcdc.weft dcdc.inputs_only     compile_error 's/  VIN -- R(100k) -- u.EN;//; s/Feedback(VOUT, u.VFB, GND);/u.VFB ~ u.EN;/'
 mutate "$dcdc" dcdc.weft dcdc.two_outputs     compile_error 's/  u.SW -- L(4.7uH) -- VOUT;/  u.SW -- L(4.7uH) -- VOUT;\n  u2 = TPS563200();\n  u2.SW ~ u.SW;/'
 mutate "$dcdc" dcdc.weft dcdc.nc_connected    compile_error 's/^use kicad::Regulator_Switching::TPS563200;/&\nuse kicad::Comparator::LM319;/; s/^  u.GND ~ GND;/&\n  cmp = LM319();\n  cmp.NC ~ GND;/'
@@ -480,7 +480,7 @@ lock_case reorder_modules "$usb" usb_c.weft \
 lock_case reorder_parts "$usb" usb_c.weft \
   's.replace("  v3v3 -- R(200k) -- u.DIR;\n  v3v3 -- R(200k) -- u[\"INT_N/OUT3\"];", "  v3v3 -- R(200k) -- u[\"INT_N/OUT3\"];\n  v3v3 -- R(200k) -- u.DIR;")' ''
 lock_case new_value "$usb" usb_c.weft 's.replace("R(910k)", "R(1M)")' ''
-lock_case removed "$usb" usb_c.weft 's.replace("  u.ADDR -- R(0R) -- gnd;", "")' \
+lock_case removed "$usb" usb_c.weft 's.replace("  u.ADDR -- R(0R) -- gnd;", "  u.ADDR ~ gnd;")' \
   '< R1 Hd3ss3220Config/R(gnd,u.ADDR);'
 lock_case insert_first "$dcdc" dcdc.weft \
   's.replace("  vout -- R(33k)", "  net sense;\n  vout -- R(0R) -- sense -- C(1nF) -- gnd;\n  vout -- R(33k)")' \
@@ -541,7 +541,20 @@ else
   echo "want: $want"; echo "got:  $got"; bad "chains: ~ and --" "$tmp/log"
 fi
 
-# ---- 3d. automatic net names ----
+# ---- 3d. every pin is used ----
+f="$root/tests/unconnected.weft"
+want=$(grep -n '// error$' "$f" | cut -d: -f1 | tr '\n' ' ')
+"$weft" check "$f" > "$tmp/log" 2>&1
+got=$(sed -n 's/^[^:]*:\([0-9]*\):[0-9]*: error.*/\1/p' "$tmp/log" | sort -n | tr '\n' ' ')
+grep -v '// error$' "$f" > "$tmp/unconnected_ok.weft"
+if [ "$got" = "$want" ] && grep -qF '`u3` (U): unconnected pins B, D+; connect them or mark them `nc u3.B, u3["D+"];`' "$tmp/log" \
+   && "$weft" check "$tmp/unconnected_ok.weft" >> "$tmp/log" 2>&1; then
+  ok "pins: an unconnected pin is an error unless marked nc"
+else
+  echo "want: $want"; echo "got:  $got"; bad "pins: unconnected" "$tmp/log"
+fi
+
+# ---- 3e. automatic net names ----
 # usb_c: nets without a declared name are named after the outermost pin
 # reference (`j.tx1` -> j.tx1_p, j.tx1_n), also through a component port
 # (`u` in Hd3ss3220Config is `mux`); never after a submodule's port.

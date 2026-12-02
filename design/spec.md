@@ -478,6 +478,9 @@ All local, no search:
   `PowerIn`) that does not reach a port of the top module (a port is driven
   from outside the sheet). `Unspecified` and `Free` pins are not checked;
 - nets with a single connection;
+- every pin is used, like every variant in a Rust `match` (implemented):
+  connected, or marked `nc u.X;` (drawn as a no-connect flag). Pins marked
+  `Nc` or `Free` in the symbol are exempt; pins sharing a name count once;
 - interfaces: type, roles, `require`, `unique`;
 - pinmux: pins used twice, non-bonded, `reset_on`, `exclusive`;
 - pin voltages: a pin on a `power` net checks `v`/`v_abs`; a signal driven by

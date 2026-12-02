@@ -1478,6 +1478,50 @@ impl<'a> Elab<'a> {
         }
     }
 
+    /// Every pin is used, like every variant in a Rust `match`: connected to
+    /// something, marked `nc`, or `Nc`/`Free` in its symbol (a net with a
+    /// single connection is checked apart). Pins sharing a name count once; a module
+    /// instantiated several times reports its components once.
+    fn check_unconnected(&self) -> Result<()> {
+        let mut errs = Vec::new();
+        let mut seen = BTreeSet::new();
+        for c in &self.comps {
+            let mut missing: Vec<String> = Vec::new();
+            for p in &c.part.pins {
+                let used = p.dir == "Nc" || p.dir == "Free" || c.nc.contains(&p.number) || c.pin_net.contains_key(&p.number);
+                let label = p.name.clone().filter(|n| !n.is_empty() && n != "~").unwrap_or(p.number.clone());
+                if !used && !missing.contains(&label) {
+                    missing.push(label);
+                }
+            }
+            if missing.is_empty() {
+                continue;
+            }
+            let who = match &c.name {
+                Some(n) => format!("`{n}` ({})", c.part.name),
+                None => format!("`{}`", c.part.name),
+            };
+            let node = |pin: &String| {
+                let pin = if crate::ide::is_ident(pin) { format!(".{pin}") } else { format!("[{pin:?}]") };
+                format!("{}{pin}", c.name.as_deref().unwrap_or("_"))
+            };
+            let (s, them) = if missing.len() > 1 { ("s", "them") } else { ("", "it") };
+            let hint = match &c.name {
+                Some(_) => format!("; connect {them} or mark {them} `nc {};`", missing.iter().map(node).collect::<Vec<_>>().join(", ")),
+                None => String::new(),
+            };
+            let msg = format!("{who}: unconnected pin{s} {}{hint}", missing.join(", "));
+            if !seen.insert(format!("{:?} {msg}", c.loc)) {
+                continue;
+            }
+            errs.push(Error::at(&c.loc, msg));
+        }
+        match errs.len() {
+            0 => Ok(()),
+            _ => Err(Error::many(errs)),
+        }
+    }
+
     // ------------------------------------------------------------ output
 
     pub fn finish(mut self, top: &str) -> Result<Design> {
@@ -1503,6 +1547,7 @@ impl<'a> Elab<'a> {
                 }
             }
         }
+        self.check_unconnected()?;
         // names
         let mut names: HashMap<usize, String> = HashMap::new();
         let mut used: BTreeSet<String> = BTreeSet::new();

@@ -1,0 +1,27 @@
+// Every pin is used, like every variant in a Rust `match`: tests/run.sh checks
+// that the lines ending in `// error` are rejected (once each, also inside a
+// module used twice), and that the rest compiles alone.
+part U = kicad "Lib:U" {
+  prefix = "U";
+  pin A    = 1 : Passive;
+  pin B    = 2 : Passive;
+  pin GND  = 3, 4 : Passive;   // one name, two pads: connected together
+  pin NC   = 5 : Nc;           // not connected in the symbol: exempt
+  pin F    = 6 : Free;         // free in the symbol: exempt
+  pin "D+" = 7 : Passive;
+}
+
+module Sub(x, gnd) {
+  v = U(); v.A ~ x; v.B ~ x; v.GND ~ gnd; nc v["D+"];
+  w = U(); w.A ~ x; w.GND ~ gnd;                       // error
+}
+
+module Main() {
+  net a, b, gnd;
+  u1 = U(); u1.A ~ a; u1.B ~ b; u1.GND ~ gnd; u1["D+"] ~ a;
+  u2 = U(); u2.A ~ a; u2.B ~ b; u2.GND ~ gnd; nc u2["D+"];
+  u3 = U(); u3.A ~ a; u3.GND ~ gnd;                    // error
+  u4 = U(); nc u4.A, u4.B, u4.GND, u4["D+"];
+  Sub(a, gnd);
+  Sub(b, gnd);
+}
