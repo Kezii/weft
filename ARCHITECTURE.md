@@ -38,6 +38,7 @@ Two ways to use it:
 | `weft/src/elab.rs` | parts, module flattening, net union-find, designators, IR JSON |
 | `weft/src/compile.rs` | file loading, `use` resolution (incl. `use kicad::Lib`), top module choice |
 | `weft/src/manifest.rs` | `Weft.toml`, project sym-lib-table |
+| `weft/src/lock.rs` | `weft.lock`: designators kept stable across builds |
 | `weft/src/bom.rs` | `bom.csv`: manufacturing data per (part, value), merged at every build |
 | `weft/src/home.rs` | global directory, embedded Python scripts, library conversion, `kicad-cli` |
 | `weft/py/` | all KiCad I/O, in Python (standard library only), embedded in the binary with `include_str!` |
@@ -72,7 +73,7 @@ rebuilding `weft`.
   "version": 0, "top": "UsbCPort",
   "ports": ["V3V3", "GND"],
   "components": [
-    {"ref": "R1", "path": "cfg/R0402#1", "part": "R0402", "lib_id": "Device:R",
+    {"ref": "R1", "path": "Hd3ss3220Config/R(gnd,u.ADDR)", "part": "R", "lib_id": "Device:R",
      "value": "4.7k", "footprint": "...", "fields": {"datasheet": "..."},
      "symbol_pins": [["1", "", "Passive"], ["2", "", "Passive"]],
      "pins": {"1": "V1V8", "2": "_N4"}, "nc": []}
@@ -83,8 +84,9 @@ rebuilding `weft`.
 
 - `pins`: connected pins only; `nc`: pins marked `nc`.
 - `ports`: nets that are ports of the top module → hierarchical labels.
-- `path` identifies the instance in the source; KiCad UUIDs are its hash
-  (same source → byte-identical schematic).
+- `path` is the component's identity (spec §10), the key of `weft.lock`;
+  KiCad UUIDs are a hash of `ref` (same source and lock → byte-identical
+  schematic, and the PCB link follows the locked designator).
 - `symbol_pins`: the pins the weft part declares; `ir2sch` checks them against
   the KiCad symbol and fails if they differ (stale conversion).
 
@@ -105,6 +107,14 @@ rebuilding `weft`.
 See the doc comment in `weft/src/manifest.rs`. Keys: `[package]` name,
 source, top, symbols, out, root, ref_base; `[libs]`; `[bom]` file, columns;
 `[[test]]` name, reference, source, top, names, strict_pins, footprints.
+
+## weft.lock
+
+Designators keyed by identity (spec §10, `weft/src/lock.rs`, identities in
+`Elab::identities`): what a component connects inside its module, not where
+it is written. `weft build` and `weft check` append new components and drop
+removed ones, with a warning for each; `weft test` and `weft ir` only read it.
+Commit it; delete it to renumber.
 
 ## bom.csv
 
@@ -186,9 +196,11 @@ bookkeeping of the USB-C bench; `bom.csv` from footprint-only parts
 - **Do not edit** reference schematics under `examples/*/tests/`: they are
   hand-drawn references provided by the user.
 - **Build outputs** go to `$WEFT_HOME/target/<name>-<fingerprint>/`, never into
-  the repository. The only generated file that is committed is a sheet that a
-  KiCad project includes (`out` in Weft.toml, e.g.
-  `examples/dcdc_sheet/board/dcdc.kicad_sch`): the KiCad project needs it.
+  the repository. Generated files that are committed: a sheet that a KiCad
+  project includes (`out` in Weft.toml, e.g.
+  `examples/dcdc_sheet/board/dcdc.kicad_sch`), which the KiCad project needs;
+  `bom.csv` and `weft.lock`, which are project state (`tests/run.sh` checks
+  they are up to date).
 - **Syntax**: every `.weft` file must stay tokenizable by `rustc`
   (`tools/rustlex.sh FILE`), because the same parser will later serve a
   `weft! { ... }` macro.

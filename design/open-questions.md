@@ -14,7 +14,7 @@ plus its design decisions; the rest goes in `bom.csv`, one row per
 (part, value), merged by the compiler, source wins (spec §5). A footprint that
 is a design decision (`C0805` for DC bias) stays in the source.
 
-**Q14. Stable identity of unnamed components.** An unnamed instance is
+**Q14. Stable identity of unnamed components. [resolved]** An unnamed instance was
 `<module>/<Part>#<n>`: inserting one before others renumbers them, and
 renaming a part (`R0402` -> `R`) changes every path, so every KiCad UUID
 changes (seen when converting the DC-DC sheet). bom.csv is immune (it is per
@@ -22,7 +22,12 @@ group), but designators and the PCB link are not. Options: identify an
 unnamed component by part + the nets it touches, falling back to the ordinal
 for parallel twins; then a `weft.lock` (TODO.md) mapping identity ->
 designator, so a new component takes the next free number and nothing moves.
-Supersedes Q8 and part of Q9.
+**Decision:** identity = module path + prefix + the nets the component
+touches (named as the module sees them), `[value]` and `#n` only for twins;
+unnamed module instances add their arguments when repeated. `weft.lock` maps
+identity -> designator: kept, appended, dropped, each change reported. UUIDs
+follow the designator. Kept simple on purpose: no fuzzy re-matching, so a
+renamed net renumbers what touches it (reported). Spec §10.
 
 ## From the stock library conversion (223 libraries, 22 808 symbols)
 
@@ -78,7 +83,9 @@ on the net, or of a connector; let a part declare which of its pins name nets.
 
 **Q8. Designator ranges per sheet.** `ref_base = 200` gives R201, C201… It works,
 but two weft sheets with overlapping ranges are not detected. weft could read
-the root and the other sheets' designators and refuse overlaps.
+the root and the other sheets' designators and refuse overlaps; with
+`weft.lock` the designators are known without building, which makes the check
+cheap.
 
 **Q9. Reusing one weft sheet several times in KiCad.** If the root uses the
 same file for two sheets, both get the same designators (KiCad stores one

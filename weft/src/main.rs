@@ -4,6 +4,7 @@ mod bom;
 mod compile;
 mod elab;
 mod home;
+mod lock;
 mod manifest;
 mod parse;
 
@@ -37,6 +38,8 @@ Weft.toml and from the project's sym-lib-table.
 Manufacturing data (footprint, LCSC, MPN, ...) can stay out of the source: the
 project's bom.csv has one row per (part, value); build and check add the
 missing rows with empty cells and keep what you wrote.
+Designators are kept in weft.lock, keyed by what each component connects, so
+reordering the source does not renumber anything; delete it to renumber.
 Global directory: $WEFT_HOME, default /tmp/weft. Requires python3 and kicad-cli.
 ";
 
@@ -150,7 +153,8 @@ fn netdiff(a: &Path, b: &Path, extra: &[&str]) -> Result<bool, Error> {
 /// `write`: merge and rewrite the BOM file (build, check) or only read it.
 fn project_opts(p: &Project, write: bool) -> Result<Options, Error> {
     let bom = bom::Config { path: p.path(&p.m.bom.file), columns: p.m.bom.columns.clone(), write };
-    Ok(Options { libs: p.libs()?, ref_base: p.m.package.ref_base, bom: Some(bom) })
+    let lock = lock::Config { path: p.path("weft.lock"), write };
+    Ok(Options { libs: p.libs()?, ref_base: p.m.package.ref_base, bom: Some(bom), lock: Some(lock) })
 }
 
 fn run(mut args: Args) -> Result<bool, Error> {

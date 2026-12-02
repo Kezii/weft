@@ -6,7 +6,8 @@
 # 2. Mutations: a copy of a project gets one source change that must be noticed,
 #    either as a netlist difference or as a compile error. Without these, a test
 #    that passes proves nothing.
-# 3. bom.csv: the committed files are up to date and merging keeps hand-written data.
+# 3. bom.csv and weft.lock: the committed files are up to date, merging keeps
+#    hand-written data, designators survive reordering.
 # 4. With --libs: every converted stock KiCad library must load (weft lib sync first).
 #
 # Usage: tests/run.sh [--libs]
@@ -99,19 +100,21 @@ dcdc="$root/examples/dcdc_sheet/dcdc"
 mutate "$dcdc" dcdc.weft dcdc.wrong_divider   differ        's/R(33k)/R(30k)/'
 mutate "$dcdc" dcdc.weft dcdc.missing_boot    differ        's/u.VBST -- C(100nF) -- u.SW;//'
 
-# ---- 3. bom.csv merge ----
-# The committed bom.csv files are up to date; merging keeps hand-written cells
-# and columns, keeps rows of removed groups that hold something, and is stable.
+# ---- 3. bom.csv and weft.lock ----
+# The committed files are up to date; merging keeps hand-written cells and
+# columns, keeps rows of removed groups that hold something, and is stable.
 for manifest in $(find "$root/examples" -name Weft.toml | sort); do
   dir=$(dirname "$manifest"); name=${dir#"$root"/}
-  [ -f "$dir/bom.csv" ] || continue
   rm -rf "$tmp/fresh"; cp -r "$(dirname "$dir")" "$tmp/fresh"
   copy="$tmp/fresh/$(basename "$dir")"
-  if (cd "$copy" && "$weft" check) > "$tmp/log" 2>&1 && cmp -s "$dir/bom.csv" "$copy/bom.csv"; then
-    ok "$name: bom.csv up to date"
-  else
-    diff "$dir/bom.csv" "$copy/bom.csv" >> "$tmp/log"; bad "$name: bom.csv is stale (run weft check)" "$tmp/log"
-  fi
+  (cd "$copy" && "$weft" check) > "$tmp/log" 2>&1
+  for f in bom.csv weft.lock; do
+    if [ -f "$dir/$f" ] && cmp -s "$dir/$f" "$copy/$f"; then
+      ok "$name: $f up to date"
+    else
+      diff "$dir/$f" "$copy/$f" >> "$tmp/log"; bad "$name: $f is missing or stale (run weft check)" "$tmp/log"
+    fi
+  done
 done
 work="$tmp/merge"; rm -rf "$work"; cp -r "$root/examples/usb_c" "$work"
 sed -i 's/^part,value,qty,refs,footprint$/part,value,qty,refs,footprint,note/; /^R,910k/s/$/,check divider/; $a R,1M,1,R99,Resistor_SMD:R_0402_1005Metric,old value' "$work/bom.csv"
@@ -126,6 +129,29 @@ if grep -q '^R,910k,1,R6,Resistor_SMD:R_0402_1005Metric,check divider$' "$work/b
 else
   cat "$work/bom.csv" >> "$tmp/log"; bad "bom.csv merge" "$tmp/log"
 fi
+
+# weft.lock: designators follow what a component connects, not where it is
+# written. lock_case NAME PROJECT FILE PYTHON_EXPR EXPECTED_LOCK_DIFF
+lock_case() {
+  local name=$1 proj=$2 file=$3 expr=$4 want=$5
+  local work="$tmp/lock/$name"; rm -rf "$work"; mkdir -p "$work"
+  cp -r "$(dirname "$proj")"/. "$work/"
+  local copy="$work/$(basename "$proj")"
+  python3 -c "import sys; p=sys.argv[1]; s=open(p).read(); t=$expr; assert t != s, 'no change'; open(p,'w').write(t)" "$copy/$file" || { bad "lock: $name: the edit did not apply"; return; }
+  (cd "$copy" && "$weft" check) > "$tmp/log" 2>&1
+  local got; got=$(diff "$proj/weft.lock" "$copy/weft.lock" | grep '^[<>]' | tr '\n' ';')
+  if [ "$got" = "$want" ]; then ok "lock: $name"; else echo "got:  $got" >> "$tmp/log"; echo "want: $want" >> "$tmp/log"; bad "lock: $name" "$tmp/log"; fi
+}
+lock_case reorder_modules "$usb" usb_c.weft \
+  's.replace("  AcCouple(mux.tx1, j.tx1);\n  AcCouple(mux.tx2, j.tx2);", "  AcCouple(mux.tx2, j.tx2);\n  AcCouple(mux.tx1, j.tx1);")' ''
+lock_case reorder_parts "$usb" usb_c.weft \
+  's.replace("  v3v3 -- R(200k) -- u.DIR;\n  v3v3 -- R(200k) -- u[\"INT_N/OUT3\"];", "  v3v3 -- R(200k) -- u[\"INT_N/OUT3\"];\n  v3v3 -- R(200k) -- u.DIR;")' ''
+lock_case new_value "$usb" usb_c.weft 's.replace("R(910k)", "R(1M)")' ''
+lock_case removed "$usb" usb_c.weft 's.replace("  u.ADDR -- R(0R) -- gnd;", "")' \
+  '< R1 Hd3ss3220Config/R(gnd,u.ADDR);'
+lock_case insert_first "$dcdc" dcdc.weft \
+  's.replace("  vout -- R(33k)", "  net sense;\n  vout -- R(0R) -- sense -- C(1nF) -- gnd;\n  vout -- R(33k)")' \
+  '> R204 Feedback/R(sense,vout);> C207 Feedback/C(gnd,sense);'
 
 # ---- 4. stock libraries ----
 if [ "$1" = "--libs" ]; then

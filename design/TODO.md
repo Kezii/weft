@@ -7,10 +7,11 @@ are in `open-questions.md`.
 
 ## Identity
 
-- [ ] **Lockfile** (`weft.lock`): UUIDs, designators and choices fixed across
-      builds. Matching by name, then by part type + connectivity signature,
-      then by position. Fixes renumbering when an unnamed component is
-      inserted (spec §10). Needs Q14 (identity) first.
+- [x] **Lockfile** (`weft.lock`): designators (and UUIDs, derived from them)
+      fixed across builds, keyed by connectivity identity (spec §10).
+- [ ] Re-matching after a rename (net, port, module instance): pair the
+      removed and added entries of one module 1:1 when unambiguous.
+- [ ] Choices (pinmux, resolved parts) in the lock, once there are any.
 
 ## Pinmux
 

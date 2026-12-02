@@ -22,6 +22,8 @@ pub struct Options {
     pub ref_base: usize,
     /// The project BOM file, merged after elaboration.
     pub bom: Option<crate::bom::Config>,
+    /// The project lock file (designators).
+    pub lock: Option<crate::lock::Config>,
 }
 
 struct Loader<'a> {
@@ -101,6 +103,9 @@ impl Loader<'_> {
 /// Compiles `file` and returns the IR as JSON.
 pub fn compile(file: &Path, top: Option<&str>, opts: &Options) -> Result<String, Error> {
     let mut d = elaborate(file, top, opts)?;
+    if let Some(cfg) = &opts.lock {
+        crate::lock::write(&d, cfg)?;
+    }
     if let Some(cfg) = &opts.bom {
         crate::bom::apply(&mut d, cfg)?;
     }
@@ -133,6 +138,9 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options) -> Result<elab::Des
     let top_id = defs.top(&top)?;
     let mut e = elab::Elab::new(&defs);
     e.ref_base = opts.ref_base;
+    if let Some(cfg) = &opts.lock {
+        e.lock = crate::lock::read(cfg)?;
+    }
     e.top(&top_id)?;
     e.finish(&top)
 }

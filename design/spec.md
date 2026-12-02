@@ -410,17 +410,40 @@ All local, no search:
   checked against the part's limit (`voltage` for C, etc.; the part names the
   field with `v_rating = voltage;`);
 
-## 10. Identity and designators (no lockfile)
+## 10. Identity and designators: `weft.lock` (implemented)
 
-- Path: explicit name if any, otherwise `<module>/<Part>#<n>`.
-- KiCad UUID = hash of the path. Designators in path order, starting at
-  `ref_base + 1`.
-- Known limit: inserting an unnamed component before others with the same
-  prefix renumbers them, and renaming a part changes every path (Q14).
-  Remedy for now: name what you care about. `bom.csv` is per group, so it
-  does not depend on designators.
-- Undeclared nets: interface signal, then local net, then the innermost port
-  name (see open question Q7).
+A component's identity does not depend on where it is written:
+
+- named component: `<module path>/<name>` (`u`, `Esd2Pairs(...)/u`);
+- unnamed: `<module path>/<prefix>(<nets it touches>)`, the nets as the
+  module sees them: port, then local net, then `u.PIN` of a named component
+  or component port, else `_`. `Feedback/R(fb,vout)`.
+- twins (same prefix and nets) get `[value]`, then `#n` in source order:
+  `C(GND,VIN)[10uF]#1`. Twins are interchangeable, so the order is harmless.
+- module path: an instance's name, or the module name; when a module is
+  instantiated several times in one module, its arguments are added:
+  `AcCouple(mux.TX1p,j.TX1+)/`.
+
+The value and the part name are not part of the identity: `33k -> 30k` or
+`R0402 -> R` keeps the designator.
+
+`weft.lock` (project root, committed) holds one line per component,
+`<designator> <identity>`. `weft build` and `weft check` update it: locked
+components keep their designator, new ones are appended with the next free
+number (above everything in the lock, so a number is not reused at once),
+removed ones are dropped. Every addition or removal is a warning, so a
+designator never changes silently. An explicit `ref = "R5"` wins. Deleting the
+file renumbers everything in source order from `ref_base + 1`.
+
+KiCad UUIDs are a hash of the designator, so the PCB stays linked as long as
+the designator does.
+
+What still changes a designator: rewiring a component (it is a different
+component), renaming a net or port it touches, renaming the module instance
+it lives in. Each is reported.
+
+Undeclared nets: interface signal, then local net, then the innermost port
+name (see open question Q7).
 
 ## 11. Project and board
 

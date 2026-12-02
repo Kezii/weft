@@ -419,7 +419,10 @@ impl Nets {
 // ---------------------------------------------------------------- flattening
 
 struct Comp {
-    path: String,
+    /// The scope it was created in (index into Elab::scopes).
+    scope: usize,
+    /// Its name in that scope, if it has one.
+    name: Option<String>,
     part: Part,
     ref_: Option<String>,
     pin_net: BTreeMap<String, usize>,
@@ -450,7 +453,33 @@ enum R<'c> {
     Branch(Vec<R<'c>>, Loc),
 }
 
+/// What a module instance can see, kept after elaboration to name the
+/// components' nets in their lock identity.
+struct ScopeInfo {
+    parent: Option<usize>,
+    inst: Inst,
+    /// (rank, order, net, label): ports rank 0, local nets 1.
+    labels: Vec<(usize, usize, usize, String)>,
+    /// Components visible by name: named instances and component ports.
+    comps: Vec<(String, usize)>,
+}
+
+enum Inst {
+    Top,
+    Named(String),
+    /// An unnamed module instance: module name and, per port, a net (the
+    /// first signal of a bundle) or a component, as seen by the parent.
+    Anon(String, Vec<Arg0>),
+}
+
+#[derive(Clone, Copy)]
+enum Arg0 {
+    Net(usize),
+    Comp(usize),
+}
+
 struct Scope {
+    id: usize,
     file: usize,
     prefix: String, // net name prefix: "" at the top, "usb." inside
     path: String,   // component path prefix: "", "usb/"
@@ -466,8 +495,11 @@ pub struct Elab<'a> {
     order: usize,
     depth_guard: usize,
     top_ports: Vec<usize>,
+    scopes: Vec<ScopeInfo>,
     /// Designators start at ref_base + 1 (R301, C301, ... with 300).
     pub ref_base: usize,
+    /// weft.lock entries (designator, identity), in file order.
+    pub lock: Vec<(String, String)>,
 }
 
 impl<'a> Elab<'a> {
@@ -479,8 +511,20 @@ impl<'a> Elab<'a> {
             order: 0,
             depth_guard: 0,
             top_ports: Vec::new(),
+            scopes: Vec::new(),
             ref_base: 0,
+            lock: Vec::new(),
         }
+    }
+
+    fn new_scope(&mut self, parent: Option<usize>, inst: Inst) -> usize {
+        self.scopes.push(ScopeInfo { parent, inst, labels: Vec::new(), comps: Vec::new() });
+        self.scopes.len() - 1
+    }
+
+    fn label(&mut self, scope: usize, rank: usize, net: usize, label: String) {
+        let o = self.tick();
+        self.scopes[scope].labels.push((rank, o, net, label));
     }
 
     fn tick(&mut self) -> usize {
@@ -536,8 +580,16 @@ impl<'a> Elab<'a> {
                 },
             }
         }
-        let mut scope =
-            Scope { file: id.0, prefix: String::new(), path: String::new(), depth: 0, binds: HashMap::new(), anon: HashMap::new() };
+        let sid = self.new_scope(None, Inst::Top);
+        let mut scope = Scope {
+            id: sid,
+            file: id.0,
+            prefix: String::new(),
+            path: String::new(),
+            depth: 0,
+            binds: HashMap::new(),
+            anon: HashMap::new(),
+        };
         self.instantiate(def, &mut scope, ports)
     }
 
@@ -552,6 +604,7 @@ impl<'a> Elab<'a> {
                     let o = self.tick();
                     self.nets.name(*n, scope.depth, o, format!("{}{p}", scope.prefix));
                     self.nets.mark_explicit(*n);
+                    self.label(scope.id, 0, *n, p.clone());
                 }
                 Bind::Bundle(iid, nets) => {
                     let sigs = self.defs.ifaces[iid].signals.clone();
@@ -559,8 +612,10 @@ impl<'a> Elab<'a> {
                         let o = self.tick();
                         self.nets.name(*n, scope.depth, o, format!("{}{p}_{s}", scope.prefix));
                         self.nets.mark_explicit(*n);
+                        self.label(scope.id, 0, *n, format!("{p}.{s}"));
                     }
                 }
+                Bind::Comp(ci) => self.scopes[scope.id].comps.push((p.clone(), *ci)),
                 _ => {}
             }
             scope.binds.insert(p.clone(), b);
@@ -592,10 +647,15 @@ impl<'a> Elab<'a> {
                             self.nets.mark_explicit(id);
                             let o = self.tick();
                             self.nets.name(id, scope.depth, o, format!("{}{n}", scope.prefix));
+                            self.label(scope.id, 1, id, n.clone());
                             Bind::Net(id)
                         }
                         Some(iid) => {
                             let nets = self.new_bundle(iid, scope.depth, &format!("{}{n}", scope.prefix));
+                            let sigs = self.defs.ifaces[iid].signals.clone();
+                            for (s, &id) in sigs.iter().zip(&nets) {
+                                self.label(scope.id, 1, id, format!("{n}.{s}"));
+                            }
                             Bind::Bundle(iid.clone(), nets)
                         }
                     };
@@ -678,15 +738,17 @@ impl<'a> Elab<'a> {
                 part.set_field(&k, &text);
             }
         }
-        let path = match name {
-            Some(n) => format!("{}{n}", scope.path),
-            None => {
-                let c = scope.anon.entry(part.name.clone()).or_insert(0);
-                *c += 1;
-                format!("{}{}#{}", scope.path, part.name, c)
-            }
-        };
-        self.comps.push(Comp { path, part, ref_, pin_net: BTreeMap::new(), nc: BTreeSet::new() });
+        if let Some(n) = name {
+            self.scopes[scope.id].comps.push((n.to_string(), self.comps.len()));
+        }
+        self.comps.push(Comp {
+            scope: scope.id,
+            name: name.map(str::to_string),
+            part,
+            ref_,
+            pin_net: BTreeMap::new(),
+            nc: BTreeSet::new(),
+        });
         Ok(Bind::Comp(self.comps.len() - 1))
     }
 
@@ -728,7 +790,24 @@ impl<'a> Elab<'a> {
                 format!("{}#{}", def.name, c)
             }
         };
+        let si = match name {
+            Some(n) => Inst::Named(n.to_string()),
+            None => Inst::Anon(
+                def.name.clone(),
+                ports
+                    .iter()
+                    .filter_map(|b| match b {
+                        Bind::Net(n) => Some(Arg0::Net(*n)),
+                        Bind::Bundle(_, nets) => nets.first().map(|n| Arg0::Net(*n)),
+                        Bind::Comp(ci) => Some(Arg0::Comp(*ci)),
+                        Bind::Mod(..) => None,
+                    })
+                    .collect(),
+            ),
+        };
+        let sid = self.new_scope(Some(scope.id), si);
         let mut sub = Scope {
+            id: sid,
             file: id.0,
             prefix: format!("{}{inst}.", scope.prefix),
             path: format!("{}{inst}/", scope.path),
@@ -919,6 +998,7 @@ impl<'a> Elab<'a> {
                 let o = self.tick();
                 self.nets.name(id, scope.depth, o, format!("{}{}", scope.prefix, node.base));
                 self.nets.implicit_loc[id] = Some((node.base.clone(), node.loc.clone()));
+                self.label(scope.id, 1, id, node.base.clone());
                 scope.binds.insert(node.base.clone(), Bind::Net(id));
                 Ok(Conn::Net(id))
             }
@@ -1074,6 +1154,170 @@ impl<'a> Elab<'a> {
         Ok(())
     }
 
+    // ------------------------------------------------------------ identity
+
+    /// A stable identity per component, independent of source order:
+    /// `<module path>/<name>` for named components, otherwise
+    /// `<module path>/<prefix>(<nets it touches>)`, the nets named as the
+    /// module sees them (port, then local net, then `u.PIN` of a named
+    /// component, else `_`). Twins get `[value]`, then `#n` in source order.
+    fn identities(&mut self) -> Vec<String> {
+        let mut labels: HashMap<(usize, usize), String> = HashMap::new();
+        for sid in 0..self.scopes.len() {
+            let mut l = self.scopes[sid].labels.clone();
+            l.sort();
+            for (_, _, net, label) in l {
+                let r = self.nets.find(net);
+                labels.entry((sid, r)).or_insert(label);
+            }
+        }
+        for sid in 0..self.scopes.len() {
+            for (name, ci) in self.scopes[sid].comps.clone() {
+                let pins: Vec<(String, usize)> = self.comps[ci].pin_net.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                for (num, net) in pins {
+                    let r = self.nets.find(net);
+                    let p = &self.comps[ci].part;
+                    let pin = p.pins.iter().find(|x| x.number == num).and_then(|x| x.name.clone()).unwrap_or(num);
+                    labels.entry((sid, r)).or_insert(format!("{name}.{pin}"));
+                }
+            }
+        }
+        let paths = self.scope_paths(&labels);
+        let mut keys = Vec::new();
+        for ci in 0..self.comps.len() {
+            let sid = self.comps[ci].scope;
+            let path = paths[sid].clone();
+            if let Some(name) = &self.comps[ci].name {
+                keys.push(format!("{path}{name}"));
+                continue;
+            }
+            let nets: Vec<usize> = self.comps[ci].pin_net.values().copied().collect();
+            let mut l: Vec<String> = nets
+                .into_iter()
+                .map(|n| {
+                    let r = self.nets.find(n);
+                    labels.get(&(sid, r)).cloned().unwrap_or_else(|| "_".into())
+                })
+                .collect();
+            l.sort();
+            let prefix = self.comps[ci].part.field("prefix").unwrap_or("U");
+            keys.push(format!("{path}{prefix}({})", l.join(",")));
+        }
+        let values: Vec<String> = self.comps.iter().map(|c| c.part.field("value").unwrap_or("").to_string()).collect();
+        untwin(&mut keys, |i| format!("[{}]", values[i]));
+        keys
+    }
+
+    /// `<parent path><instance>/` per scope. An unnamed module instance is its
+    /// module name, plus its arguments when the parent has several of them.
+    fn scope_paths(&mut self, labels: &HashMap<(usize, usize), String>) -> Vec<String> {
+        let n = self.scopes.len();
+        // local segment, made unique among the instances of the same parent
+        let mut seg: Vec<String> = Vec::with_capacity(n);
+        let mut args: Vec<String> = Vec::with_capacity(n);
+        for sid in 0..n {
+            let parent = self.scopes[sid].parent.unwrap_or(0);
+            let (s, a) = match &self.scopes[sid].inst {
+                Inst::Top => (String::new(), String::new()),
+                Inst::Named(name) => (name.clone(), String::new()),
+                Inst::Anon(m, a) => {
+                    let a = a.clone();
+                    let l: Vec<String> = a
+                        .iter()
+                        .map(|x| match *x {
+                            Arg0::Net(net) => {
+                                let r = self.nets.find(net);
+                                labels.get(&(parent, r)).cloned().unwrap_or_else(|| "_".into())
+                            }
+                            Arg0::Comp(ci) => self.scopes[parent]
+                                .comps
+                                .iter()
+                                .find(|(_, c)| *c == ci)
+                                .map_or_else(|| "_".into(), |(name, _)| name.clone()),
+                        })
+                        .collect();
+                    (m.clone(), format!("({})", l.join(",")))
+                }
+            };
+            // the parent index keeps siblings of different parents apart
+            seg.push(format!("{}\u{0}{s}", self.scopes[sid].parent.map_or(usize::MAX, |p| p)));
+            args.push(a);
+        }
+        untwin(&mut seg, |i| args[i].clone());
+        let mut paths: Vec<String> = Vec::with_capacity(n);
+        for sid in 0..n {
+            let own = seg[sid].split_once('\u{0}').map_or("", |(_, s)| s);
+            paths.push(match self.scopes[sid].parent {
+                None => String::new(),
+                Some(p) => format!("{}{own}/", paths[p]),
+            });
+        }
+        paths
+    }
+
+    /// Designators: explicit `ref`, then the lock, then the next free number
+    /// (above everything in the lock, so a removed number is not reused at
+    /// once). Returns the designators and the new lock.
+    fn designators(&self, keys: &[String]) -> (Vec<String>, Vec<(String, String)>, Vec<String>) {
+        let prefix = |ci: usize| self.comps[ci].part.field("prefix").unwrap_or("U").to_string();
+        let mut taken: BTreeSet<String> = self.comps.iter().filter_map(|c| c.ref_.clone()).collect();
+        let locked: HashMap<&str, &str> = self.lock.iter().map(|(r, k)| (k.as_str(), r.as_str())).collect();
+        let mut refs: Vec<Option<String>> = self.comps.iter().map(|c| c.ref_.clone()).collect();
+        for ci in 0..self.comps.len() {
+            if refs[ci].is_some() {
+                continue;
+            }
+            if let Some(&r) = locked.get(keys[ci].as_str()) {
+                if split_ref(r).0 == prefix(ci) && taken.insert(r.to_string()) {
+                    refs[ci] = Some(r.to_string());
+                }
+            }
+        }
+        let mut next: HashMap<String, usize> = HashMap::new();
+        for r in self.lock.iter().map(|(r, _)| r).chain(&taken) {
+            let (p, n) = split_ref(r);
+            let e = next.entry(p.to_string()).or_insert(self.ref_base);
+            *e = (*e).max(n);
+        }
+        let mut fresh = Vec::new();
+        for ci in 0..self.comps.len() {
+            if refs[ci].is_some() {
+                continue;
+            }
+            let p = prefix(ci);
+            let n = next.entry(p.clone()).or_insert(self.ref_base);
+            loop {
+                *n += 1;
+                let r = format!("{p}{n}");
+                if taken.insert(r.clone()) {
+                    refs[ci] = Some(r);
+                    break;
+                }
+            }
+            fresh.push(ci);
+        }
+        let refs: Vec<String> = refs.into_iter().map(Option::unwrap).collect();
+        // the new lock: kept entries in their order, new ones appended
+        let current: BTreeSet<(&str, &str)> =
+            (0..keys.len()).filter(|&ci| self.comps[ci].ref_.is_none()).map(|ci| (refs[ci].as_str(), keys[ci].as_str())).collect();
+        let mut lock = Vec::new();
+        let mut notes = Vec::new();
+        for (r, k) in &self.lock {
+            if current.contains(&(r.as_str(), k.as_str())) {
+                lock.push((r.clone(), k.clone()));
+            } else {
+                notes.push(format!("{r} removed ({k})"));
+            }
+        }
+        for &ci in &fresh {
+            lock.push((refs[ci].clone(), keys[ci].clone()));
+            if !self.lock.is_empty() {
+                notes.push(format!("{} new ({})", refs[ci], keys[ci]));
+            }
+        }
+        (refs, lock, notes)
+    }
+
     // ------------------------------------------------------------ output
 
     pub fn finish(mut self, top: &str) -> Result<Design> {
@@ -1122,25 +1366,8 @@ impl<'a> Elab<'a> {
             names.insert(r, unique);
         }
         // designators
-        let mut taken: BTreeSet<String> = self.comps.iter().filter_map(|c| c.ref_.clone()).collect();
-        let mut counters: HashMap<String, usize> = HashMap::new();
-        let mut refs = Vec::new();
-        for c in &self.comps {
-            if let Some(r) = &c.ref_ {
-                refs.push(r.clone());
-                continue;
-            }
-            let prefix = c.part.field("prefix").unwrap_or("U").to_string();
-            let n = counters.entry(prefix.clone()).or_insert(self.ref_base);
-            loop {
-                *n += 1;
-                let r = format!("{prefix}{n}");
-                if taken.insert(r.clone()) {
-                    refs.push(r);
-                    break;
-                }
-            }
-        }
+        let keys = self.identities();
+        let (refs, lock, lock_notes) = self.designators(&keys);
         // output
         let mut ports = Vec::new();
         for n in self.top_ports.clone() {
@@ -1162,7 +1389,7 @@ impl<'a> Elab<'a> {
             }
             comps.push(OutComp {
                 ref_: refs[i].clone(),
-                path: c.path.clone(),
+                path: keys[i].clone(),
                 part: c.part.name.clone(),
                 lib_id: c.part.lib_id.clone(),
                 fields: c.part.fields.iter().filter(|(k, v)| k != "prefix" && !v.is_empty()).cloned().collect(),
@@ -1180,7 +1407,7 @@ impl<'a> Elab<'a> {
                 ((*name).clone(), nodes)
             })
             .collect();
-        Ok(Design { top: top.to_string(), ports, comps, nets })
+        Ok(Design { top: top.to_string(), ports, comps, nets, lock, lock_notes })
     }
 }
 
@@ -1193,6 +1420,10 @@ pub struct Design {
     pub ports: Vec<String>,
     pub comps: Vec<OutComp>,
     pub nets: Vec<(String, Vec<(String, String)>)>,
+    /// The new weft.lock: (designator, identity).
+    pub lock: Vec<(String, String)>,
+    /// Designators added or removed with respect to the old lock.
+    pub lock_notes: Vec<String>,
 }
 
 pub struct OutComp {
@@ -1269,6 +1500,39 @@ impl Design {
         out.push_str("  ]\n}\n");
         out
     }
+}
+
+/// Makes keys unique: twins get `extra(i)`, then `#n` in order.
+fn untwin(keys: &mut [String], extra: impl Fn(usize) -> String) {
+    let count = |keys: &[String]| {
+        let mut c: HashMap<String, usize> = HashMap::new();
+        for k in keys {
+            *c.entry(k.clone()).or_default() += 1;
+        }
+        c
+    };
+    let c = count(keys);
+    for i in 0..keys.len() {
+        if c[&keys[i]] > 1 {
+            keys[i] = format!("{}{}", keys[i], extra(i));
+        }
+    }
+    let c = count(keys);
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for k in keys.iter_mut() {
+        if c[k] > 1 {
+            let n = seen.entry(k.clone()).or_default();
+            *n += 1;
+            *k = format!("{k}#{n}");
+        }
+    }
+}
+
+/// "R12" -> ("R", 12)
+fn split_ref(r: &str) -> (&str, usize) {
+    let digits = r.len() - r.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (p, n) = r.split_at(r.len() - digits);
+    (p, n.parse().unwrap_or(0))
 }
 
 fn js(s: &str) -> String {

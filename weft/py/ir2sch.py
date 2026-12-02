@@ -158,7 +158,9 @@ def main():
             x0 += w
             row_h = max(row_h, h)
 
-            key = f"{c['path']}#{unit}"
+            # UUIDs follow the designator: weft.lock keeps it stable, so the
+            # PCB stays linked when the source is reordered.
+            key = f"{c['ref']}#{unit}"
             props = [
                 ('Reference', c['ref'], False),
                 ('Value', c['value'] or symlib.prop(sym, 'Value'), False),
