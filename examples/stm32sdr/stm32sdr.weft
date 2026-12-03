@@ -1,0 +1,42 @@
+// stm32sdr.weft — the whole board: USB-C 3.x device port, CH32H417 MCU,
+// STM32WL33 sub-GHz radio, 3.3 V LDO from VBUS.
+
+use kicad::Device::{R, C, LED};
+use kicad::Regulator_Linear::AMS1117_3_3;
+use usb_c::UsbCPort;
+use mcu::{Ch32h417, McuCore};
+use rf::{Stm32wl33, RadioCore, UflPort};
+
+module Board() {
+  net VBUS, V3V3, GND;
+
+  // power: LDO from VBUS, an LED on each rail
+  ldo = AMS1117_3_3();
+  ldo.VI ~ VBUS;
+  ldo.VO ~ V3V3;
+  ldo.GND ~ GND;
+  VBUS -- C(1uF) -- GND;
+  V3V3 -- C(22uF) -- GND;
+  vbus_led = LED("GREEN");
+  VBUS -- R(1k) -- vbus_led.A;
+  vbus_led.K ~ GND;
+  v3v3_led = LED("YELLOW");
+  V3V3 -- R(1k) -- v3v3_led.A;
+  v3v3_led.K ~ GND;
+
+  mcu = Ch32h417();
+  McuCore(mcu, V3V3, GND);
+  UflPort(mcu["PC2/ADC12/HSADC2/OP3_P0"], GND);
+
+  UsbCPort(VBUS, V3V3, GND, mcu.usb2, mcu.ss_tx, mcu.ss_rx, mcu.i2c2, mcu["PA0/ADC0/OP3_O0"]);
+
+  // MCU <-> radio
+  radio = Stm32wl33();
+  RadioCore(radio, V3V3, GND, mcu["PB0/ADC8/OP1_P0/CMP_P0"]);   // 48 MHz clock out
+  mcu.usart1.tx ~ radio.PA8;
+  mcu.usart1.rx ~ radio.PA9;
+  mcu.PB13 ~ radio.PA2;                   // SPI3 SCK
+  mcu.PB14 ~ radio.PA11;                  // SPI3 MOSI
+  mcu["PA5/ADC5/OP1_O1/DAC2"] ~ radio.PA13;  // SPI1 SCK
+  mcu.PF3 ~ radio.PA15;                   // SPI1 MOSI
+}

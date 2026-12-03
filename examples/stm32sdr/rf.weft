@@ -1,0 +1,71 @@
+// rf.weft — STM32WL33 (VQFN-48) sub-GHz radio: supplies, clock from the
+// MCU, RF ports on U.FL, SWD on a Tag-Connect footprint.
+
+use kicad::Device::{R, C};
+use kicad::Connector::{TestPoint, Conn_Coaxial};
+use kicad::Connector_Generic::Conn_02x03_Odd_Even;
+use kicad::easyeda2kicad::{STM32WL33CCV6, BWU_FL_IPEX1};
+use kicad::"PCM_JLCPCB-Capacitors"::{_0603_3pF as C3p, _0402_6_8pF as C6p8};
+use kicad::"PCM_JLCPCB-Inductors"::{_10nH_300mA as L10n, _15nH_300mA as L15n, _68nH_300mA as L68n};
+use kicad::"PCM_JLCPCB-Resistors"::{_0402_330_ as R330, _0402_200_ as R200};
+use std::iface::Swd;
+
+part Stm32wl33 = STM32WL33CCV6 {
+  iface swd : Swd = (swdio = PB1, swclk = PB2);
+}
+
+// U.FL receptacle: pin 1 signal, 2 and 3 ground.
+part Ufl = BWU_FL_IPEX1 {}
+
+module UflPort(sig, gnd) {
+  u = Ufl();
+  u.1 ~ sig;
+  gnd ~ u.2 ~ u.3;
+}
+
+// Tag-Connect TC2030 pads (no part fitted): SWD and power.
+module SwdPads(swd: Swd, v3v3, gnd) {
+  j = Conn_02x03_Odd_Even(value = "TAG-CONNECT TC2030-MCP-NL-10");
+  j.Pin_1 ~ swd.swclk;
+  j.Pin_2 ~ gnd;
+  j.Pin_3 ~ v3v3;
+  j.Pin_4 ~ swd.swdio;
+  nc j.Pin_5, j.Pin_6;
+}
+
+// RX path to the SMA (J2, not fitted in the reference; U.FL on the RX pin
+// is the fitted path).
+module RxMatch(rx, gnd) {
+  net RX_NA, RX_NB, ANT;
+  rx -- L15n(15nH) -- L10n(10nH) -- L10n(10nH) -- RX_NA;
+  RX_NA -- L15n(15nH) -- L15n(15nH) -- L68n(68nH) -- gnd;
+  RX_NA -- C6p8() -- RX_NB -- [C3p() -- gnd] -- L15n(15nH) -- ANT;
+  sma = Conn_Coaxial();
+  sma.In ~ ANT;
+  sma.Ext ~ gnd;
+}
+
+module RadioCore(u: Stm32wl33, v3v3, gnd, clk_in) {
+  v3v3 ~ u.VDD_1 ~ u.VDD2 ~ u.VDDRF ~ u.VDDSD ~ u.VFBSD;
+  gnd ~ u.EXTGND ~ u.VSSSD ~ u.EP;
+  nc u.VLXSD;                          // SMPS not used
+  v3v3 -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- [C(100nF) -- gnd]
+       -- [C(100nF) -- gnd] -- C(10uF) -- gnd;
+  u.VCAP -- [C(100nF) -- gnd] -- C(10uF) -- gnd;
+
+  // 48 MHz from the MCU into OSCIN (bypass), through a 330/200 divider.
+  clk_in -- R330() -- u.OSCIN -- R200() -- gnd;
+  nc u.OSCOUT;
+
+  tp = TestPoint();
+  tp.1 ~ u.NRST;
+
+  UflPort(u.RX, gnd);
+  UflPort(u.TX, gnd);
+  UflPort(u.TX_HP, gnd);
+  RxMatch(u.RX, gnd);
+  SwdPads(u.swd, v3v3, gnd);
+
+  nc u.LPAWUR, u.PA0, u.PA1, u.PA3, u.PA4, u.PA5, u.PA6, u.PA7, u.PA10, u.PA12, u.PA14;
+  nc u.PB0, u.PB3, u.PB4, u.PB5, u.PB6, u.PB7, u.PB8, u.PB9, u.PB10, u.PB11, u.PB12, u.PB13, u.PB14, u.PB15;
+}

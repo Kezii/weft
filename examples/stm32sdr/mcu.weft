@@ -1,0 +1,60 @@
+// mcu.weft — CH32H417 (QFN-88) minimal system, after the WCH CH32H417MEU6-R0
+// reference design and datasheet V1.9.
+//
+// Supplies: VDD33, VDD33A and VDDIO in; VDDK (core) and VDD12A (USB 3) are
+// outputs of internal regulators: capacitors only. VIO18 supplies the
+// high-speed I/O (PC0-PC3, PB0-PB1, PB10-PB14, PF0-PF5, ...): tied to VDDIO,
+// so they run at 3.3 V like the rest of the board. Firmware turns the VIO18
+// regulator off after power-up (PWR_CTLR.VSEL_VIO18 = 111b, reference manual).
+
+use kicad::Device::{C, Crystal_GND24};
+use kicad::Connector::TestPoint;
+use kicad::easyeda2kicad::CH32H417MEU6_C54973456;
+use std::iface::{DiffPair, I2c, Uart};
+
+part Ch32h417 = CH32H417MEU6_C54973456 {
+  iface usb2   : DiffPair = ("PB8/USB2DP/SWCLK", "PB9/USB2DM/SWDIO");   // also the SDI debug port
+  iface ss_tx  : DiffPair = (SSTXA, SSTXB);
+  iface ss_rx  : DiffPair = (SSRXA, SSRXB);
+  iface i2c2   : I2c      = (scl = "PC1/ADC11/HSADC1", sda = "PC0/ADC10/HSADC0");
+  iface usart1 : Uart     = (tx = "PA9/OTG_VBUS", rx = "PA10/OTG_ID");
+}
+
+// 100 nF per supply pin, each next to its pin; bulk 10 uF on VDD33 (near
+// VDDK) and VDDIO; 2.2 uF on each regulator output and on the main VIO18 pin.
+module McuSupply(u: Ch32h417, v3v3, gnd) {
+  v3v3 ~ u.VDD33 ~ u.VDD33A ~ u.VDDIO ~ u.VIO18;
+  gnd ~ u.EP;
+  v3v3 -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- [C(100nF) -- gnd]
+       -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- [C(100nF) -- gnd]
+       -- [C(10uF) -- gnd] -- C(10uF) -- gnd;
+  u.VDDK -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- C(2.2uF) -- gnd;
+  u.VIO18 -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- C(2.2uF) -- gnd;
+  u.VDD12A -- [C(100nF) -- gnd] -- C(2.2uF) -- gnd;
+}
+
+// HSE: 25 MHz, ESR <= 80R, +-30 ppm, CL ~12 pF -> 18 pF load capacitors.
+module Hse(u: Ch32h417, gnd) {
+  y = Crystal_GND24(25MHz);
+  y.G ~ gnd;
+  u.XI ~ y.1 -- C(18pF) -- gnd;
+  u.XO ~ y.3 -- C(18pF) -- gnd;
+}
+
+module McuCore(u: Ch32h417, v3v3, gnd) {
+  McuSupply(u, v3v3, gnd);
+  Hse(u, gnd);
+  tp = TestPoint();
+  tp.1 ~ u.NRST;            // internal ~40k pull-up; no BOOT pin on QFN-88
+
+  // Unused. The pins the radio uses are wired in Board.
+  nc u["PA4/ADC4/DAC1"], u["PB1/ADC9/CMP_N0/OP1_N0"], u["PC3/ADC13/HSADC3/OP3_N0"];
+  nc u.PB10, u.PB11, u.PB12, u.PD10, u.PD11, u.PD12, u.PD13, u.PD14, u.PD15;
+  nc u.PE10, u.PE11, u.PE12, u.PE13, u.PE14, u.PE15;
+  nc u.PF0, u.PF1, u.PF2, u.PF4, u.PF5, u.PF14;
+  nc u.PA13, u.PA14, u.PA15, u.PC6, u.PC7, u.PC8, u.PC9, u.PC10, u.PC11, u.PC12;
+  nc u.PD0, u.PD1, u.PD2, u.PD3, u.PD4, u.PD5, u.PD6, u.PD7, u.PE0, u.PE1;
+  nc u.MDIRN, u.MDIRP, u.MDITN, u.MDITP;
+  nc u["PE3/SERDES_TXP"], u["PE4/SERDES_TXN"], u["PE5/SERDES_RXP"], u["PE6/SERDES_RXN"];
+  nc u["PA11/OTG_DM"], u["PA12/OTG_DP"], u["PB3/CC1"], u["PB4/CC2"];
+}

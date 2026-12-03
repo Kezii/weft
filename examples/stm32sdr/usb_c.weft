@@ -1,0 +1,104 @@
+// usb_c.weft — USB-C 3.x device port: receptacle, ESD, HD3SS3220 mux.
+// HD3SS3220 as UFP standalone (PORT = ENn_CC = ENn_MUX = GND), I2C mode
+// (ADDR = GND, 7-bit address 0x47). AC coupling on the connector-side TX
+// pairs only (datasheet fig. 7-3).
+
+use kicad::Device::{R, C, D_TVS};
+use kicad::Connector::USB_C_Receptacle;
+use kicad::Jumper::SolderJumper_2_Bridged;
+use kicad::Power_Protection::TPD4E05U06DQA;
+use kicad::easyeda2kicad::HD3SS3220RNHR;
+use std::iface::{DiffPair, I2c};
+
+part Smf5v0a = D_TVS { value = "SMF5.0A"; }
+
+part UsbC = USB_C_Receptacle {
+  iface usb2 : DiffPair = ("D+", "D-");
+  iface tx1  : DiffPair = ("TX1+", "TX1-");
+  iface rx1  : DiffPair = ("RX1+", "RX1-");
+  iface tx2  : DiffPair = ("TX2+", "TX2-");
+  iface rx2  : DiffPair = ("RX2+", "RX2-");
+}
+
+// Two protected lines per pair, flow-through.
+part Tpd4e05 = TPD4E05U06DQA {
+  value = "TPD4E05U06";
+  iface ch1 : DiffPair = ("D1+", "D1-");
+  iface ch2 : DiffPair = ("D2+", "D2-");
+}
+
+part Hd3ss3220 = HD3SS3220RNHR {
+  iface tx1     : DiffPair = (TX1p, TX1n);
+  iface rx1     : DiffPair = (RX1p, RX1n);
+  iface tx2     : DiffPair = (TX2p, TX2n);
+  iface rx2     : DiffPair = (RX2p, RX2n);
+  iface host_tx : DiffPair = (TXp, TXn);
+  iface host_rx : DiffPair = (RXp, RXn);
+  iface i2c     : I2c      = (scl = "SCL/OUT2", sda = "SDA/OUT1");
+}
+
+module Esd2Pairs(x: DiffPair, y: DiffPair, gnd) {
+  u = Tpd4e05();
+  u.ch1 ~ x;
+  u.ch2 ~ y;
+  u.GND ~ gnd;
+  // flow-through: each NC pad across from an IO pad carries its net, so the
+  // trace runs under the chip. By pad number: the four pads are all named NC.
+  u["D1+"] ~ u.10;
+  u["D1-"] ~ u.9;
+  u["D2+"] ~ u.7;
+  u["D2-"] ~ u.6;
+}
+
+module AcCouple(a: DiffPair, b: DiffPair) {
+  a -- C(100nF) -- b;
+}
+
+// Supplies, straps, pull-ups (I2C at 3.3 V, like the MCU side).
+module Hd3ss3220Config(u: Hd3ss3220, vbus, v3v3, gnd) {
+  u.VDD5 ~ vbus;
+  u.VCC33 ~ v3v3;
+  v3v3 -- C(100nF) -- gnd;
+
+  gnd ~ u.GND ~ u.EP ~ u.ENn_MUX ~ u.ENn_CC ~ u.PORT;
+  gnd -- SolderJumper_2_Bridged() -- u.ADDR;   // bridged: I2C mode; cut: GPIO mode
+  v3v3 -- R(200k) -- u.DIR;
+  v3v3 -- R(200k) -- u["INT_N/OUT3"];
+  v3v3 -- R(4.7k) -- u.i2c;                     // one pull-up per line
+
+  nc u.CURRENT_MODE, u.ID, u.VCONN_FAULT_N;
+}
+
+// The sheet: VBUS leaves it (the 3.3 V regulator runs from it), the host
+// side goes to the MCU: USB 2 pair, SuperSpeed pairs after the mux, I2C,
+// interrupt.
+module UsbCPort(VBUS, V3V3, GND, usb2: DiffPair, host_tx: DiffPair, host_rx: DiffPair, i2c: I2c, int_n) {
+  j = UsbC();
+  mux = Hd3ss3220();
+  Hd3ss3220Config(mux, VBUS, V3V3, GND);
+  mux.i2c ~ i2c;
+  mux["INT_N/OUT3"] ~ int_n;
+
+  j.VBUS ~ VBUS;
+  GND ~ j.GND ~ j.SHIELD;
+  VBUS -- [Smf5v0a() -- GND] -- [C(100nF) -- GND] -- R(910k) -- mux.VBUS_DET;
+  nc j.SBU1, j.SBU2;
+
+  // CC and USB 2 (straight to the MCU)
+  (j.CC1, j.CC2) ~ (mux.CC1, mux.CC2);
+  j.usb2 ~ usb2;
+  Esd2Pairs(j.usb2, (j.CC1, j.CC2), GND);
+
+  // SuperSpeed, connector side: ESD, TX AC-coupled. The ESD pads follow the
+  // layout: the second chip takes the lane-2 pairs N line first.
+  Esd2Pairs(j.rx1, j.tx1, GND);
+  Esd2Pairs((j["RX2-"], j["RX2+"]), (j["TX2-"], j["TX2+"]), GND);
+  AcCouple(mux.tx1, j.tx1);
+  AcCouple(mux.tx2, j.tx2);
+  j.rx1 ~ mux.rx1;
+  j.rx2 ~ mux.rx2;
+
+  // SuperSpeed, host side
+  mux.host_tx ~ host_tx;
+  mux.host_rx ~ host_rx;
+}

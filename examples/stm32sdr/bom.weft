@@ -1,0 +1,59 @@
+// Manufacturing data: footprints and LCSC codes, from the original project's
+// JLCPCB BOM. Chips take the footprint of their symbol; the CDFER JLCPCB
+// parts (rf.weft) carry their footprint too.
+
+use kicad::Device::{R, C, LED, Crystal_GND24};
+use kicad::Regulator_Linear::AMS1117_3_3;
+use kicad::Connector::{TestPoint, Conn_Coaxial};
+use kicad::Connector_Generic::Conn_02x03_Odd_Even;
+use kicad::Jumper::SolderJumper_2_Bridged;
+use usb_c::{Smf5v0a, UsbC, Tpd4e05, Hd3ss3220};
+use mcu::Ch32h417;
+use rf::{Ufl, Stm32wl33};
+use kicad::"PCM_JLCPCB-Capacitors"::{_0603_3pF as C3p, _0402_6_8pF as C6p8};
+use kicad::"PCM_JLCPCB-Inductors"::{_10nH_300mA as L10n, _15nH_300mA as L15n, _68nH_300mA as L68n};
+use kicad::"PCM_JLCPCB-Resistors"::{_0402_330_ as R330, _0402_200_ as R200};
+
+bom {
+  R           { footprint = "Resistor_SMD:R_0402_1005Metric"; }
+  R(1k)       { LCSC = "C11702"; }
+  R(4.7k)     { LCSC = "C25900"; }
+  R(200k)     { LCSC = "C25764"; }
+  R(910k)     { LCSC = "C25800"; }
+
+  C           { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+  C(18pF)     { LCSC = "C1549"; }
+  C(100nF)    { LCSC = "C1525"; }
+  C(1uF)      { LCSC = "C52923"; }
+  C(2.2uF)    { footprint = "Capacitor_SMD:C_0603_1608Metric"; LCSC = "C23630"; }
+  C(10uF)     { footprint = "Capacitor_SMD:C_0805_2012Metric"; LCSC = "C15850"; }
+  C(22uF)     { footprint = "Capacitor_SMD:C_0603_1608Metric"; LCSC = "C59461"; }
+
+  LED         { footprint = "LED_SMD:LED_0805_2012Metric"; }
+  LED("GREEN")  { LCSC = "C2297"; }
+  LED("YELLOW") { LCSC = "C2296"; }
+
+  C3p  { LCSC = "C46219"; }
+  C6p8 { LCSC = "C1576"; }
+  L10n { LCSC = "C27147"; }
+  L15n { LCSC = "C27143"; }
+  L68n { LCSC = "C13415"; }
+  R330 { LCSC = "C25104"; }
+  R200 { LCSC = "C25087"; }
+
+  Crystal_GND24(25MHz) { footprint = "Crystal:Crystal_SMD_3225-4Pin_3.2x2.5mm"; LCSC = "C9006"; }
+  AMS1117_3_3 { LCSC = "C6186"; }
+  Smf5v0a     { footprint = "Diode_SMD:D_SOD-123F"; LCSC = "C19077497"; }
+  UsbC        { footprint = "Connector_USB:USB_C_Receptacle_Molex_105450-0101"; LCSC = "C134092"; }
+  Tpd4e05     { LCSC = "C138714"; }
+  Hd3ss3220   { LCSC = "C165155"; }
+  Ch32h417    { LCSC = "C54973456"; }
+  Stm32wl33   { LCSC = "C22808559"; }
+  Ufl         { LCSC = "C5137195"; }
+
+  // Not fitted in the reference (DNP): footprints only.
+  SolderJumper_2_Bridged { footprint = "Jumper:SolderJumper-2_P1.3mm_Bridged_RoundedPad1.0x1.5mm"; }
+  TestPoint              { footprint = "TestPoint:TestPoint_Pad_D1.5mm"; }
+  Conn_Coaxial           { footprint = "Connector_Coaxial:SMA_Amphenol_132134-16_Vertical"; }
+  Conn_02x03_Odd_Even    { footprint = "Connector:Tag-Connect_TC2030-IDC-NL_2x03_P1.27mm_Vertical"; }
+}
