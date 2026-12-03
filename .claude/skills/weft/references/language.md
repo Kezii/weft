@@ -1,0 +1,173 @@
+# weft v0 — language reference
+
+Verified against `weft/src/parse.rs` (the grammar) and `weft/src/elab.rs`
+(semantics), plus runs of the compiler. When this disagrees with
+`design/spec.md`, this file describes what compiles today.
+
+## Grammar
+
+```text
+file    := item*
+item    := use | part | interface | module | bom
+use     := "use" seg ("::" seg)* ("::" "*" | "::" "{" name ("," name)* "}")? ("as" IDENT)? ";"
+           // name := seg ("as" IDENT)?     seg := IDENT | STRING
+part    := "part" IDENT "=" ("kicad" STRING | path) "{" pbody* "}"
+pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ":" Dir ";"     // PTOK: ident, number or string
+         | "pins" PTOK ("," PTOK)* ":" Dir ";"
+         | "iface" IDENT ":" path "=" "(" positional-or-named ")" ";"
+         | IDENT "=" value ";"                              // a field
+interface := "interface" IDENT "{" (IDENT (":" Dir)? ";")* "}"
+module  := "module" IDENT "(" (IDENT (":" path)? ",")* ")" "{" stmt* "}"
+stmt    := "net" IDENT ("," IDENT)* (":" path)? ";"
+         | "nc" node ("," node)* ";"
+         | IDENT "=" call ";"                               // instance
+         | chain ";"
+chain   := elem (("--" | "~") elem)*
+elem    := "[" chain "]" | "(" node ("," node)+ ")" | IDENT ":" call | call | node
+call    := path "(" (value | IDENT "=" value) ,* ")"
+node    := IDENT ("." (IDENT | INT) | "[" STRING "]")*
+```
+
+`bom { Part(value)? { field = value; ... } ... }` is accepted **only in the BOM file**.
+A standalone call used as a statement (`Sub(a, b);`) is a chain of one element.
+
+## Items
+
+### use / namespaces
+Every file is a namespace. `kicad::<Lib>` (converted KiCad library, project-local or stock),
+`std::iface` (embedded), `a::b` → `a/b.weft` next to the main file.
+Lookup: own definitions, then names imported by name, then globs. Two globs providing
+the same name are an error only when that name is used (qualify or import explicitly).
+`Ns::X` needs `Ns` imported; paths longer than `Ns::X` are not allowed in expressions.
+
+### part
+- `part X = kicad "Lib:Sym" { ... }` — normally generated into the library files
+  (prefix, value, pins with types). Hand-written only for tests/small fakes
+  (see `tests/unconnected.weft`).
+- `part Y = X { field = v; iface ...; }` — refinement of **one** base. May set/add
+  fields and add `iface` groupings. **Cannot add pins** ("a composition cannot add pins")
+  and **`A + B` is not implemented**.
+- Fields are free-form text (`prefix`, `value`, `footprint`, `datasheet`, any name).
+  A refinement may introduce a new field; instances can then set it by name.
+- Dir (pin type): `In Out Io Od Oe Tri Passive PowerIn PowerOut Nc Free Unspecified`.
+- `iface name : Iface = (...)`: positional `("TX+", "TX-")` follows the interface's signal
+  order; named `(scl = "SCL/OUT2", sda = "SDA/OUT1")`. Pin tokens may be pin names or numbers.
+  Use as `u.name` (whole bundle) or `u.name.signal`.
+
+### interface
+A named ordered list of signals: `interface DiffPair { p; n; }`. Directions are
+documentation only (not checked). `std::iface` provides `DiffPair, I2c(scl,sda),
+Uart(tx,rx), Spi(sck,mosi,miso,cs), Swd(swdio,swclk), Usb2(dp,dm)`.
+
+### module
+`module M(a, b, u: Part, x: Iface) { ... }`. Untyped port = net. `u: Part` = a component
+(its pins are reached as `u.PIN`, so straps/decoupling for a chip live in one module with
+one port). `x: Iface` = bundle. Top module: from `[package] top`, else `Main`, else the last
+module in the file; its ports become hierarchical labels (interface ports: `<port>_<signal>`).
+
+Instantiation: `M(a, b)` or `inst = M(port = a, ...)`; positional or by port name, every port
+must be connected exactly once. A module instantiated several times is fine; its components
+are reported once in diagnostics. Modules cannot appear inside a chain.
+
+## Statements and chains
+
+| form | meaning |
+|---|---|
+| `net a, b;` | declare nets (exempt from the single-connection check) |
+| `net x : Iface;` | local bundle (one net per signal; reach one as `x.sig`) |
+| `nc u.P, v["X"];` | mark pins not connected (drawn as no-connect flags); pins only |
+| `u = Part(args);` | named instance |
+| `a ~ b ~ c;` | nodes on the same net |
+| `a -- R(1k) -- b;` | parts in series; consecutive parts get an anonymous net (`_N1`) |
+| `a -- [C(1pF) -- GND] -- b;` | branch from the current node |
+| `a -- x: R(1k) -- b;` | named part inside a chain (`x.1` etc. usable afterwards) |
+| `(a, b) ~ iface;` | tuple of nets matched by position to a bundle |
+
+- Elements of `~`/`--` are nodes: net, port, `u.PIN`, `u.3`, `u["D+"]`, single signal
+  `u.i2c.scl`, bundle `u.i2c`.
+- `--`/`~` legality: `--` needs a part on one side (branches count as either); `~` rejects parts.
+  Chains cannot end on a part. Parts in a chain must be 2-pin (`Q_NPN` → "has 3 pins: a chain needs a
+  two-terminal part"): instantiate others by name and wire pins with `~`.
+- Bundles: a chain containing bundles runs once per signal; parts are instantiated per copy,
+  single nets are shared. Mixed interfaces or widths in one chain = error. A single net directly
+  joined to a bundle = error.
+- Net naming: a declared net / port name (prefixed by instance path in submodules), else a pin of
+  a named component (`j.CC1`, `j.tx1_p`), else `_N<k>`.
+
+## Part arguments
+
+`Part(positional?, name = value, ...)`: the positional is the **value** (second positional is an
+error). `name` must be a field of the part, or one of `value, footprint, datasheet, ref`.
+`ref = "R5"` forces a designator. Values are not typed or unit-checked: `R(4.7k)`, `C(100nF)`,
+`Crystal(25MHz)`, `LED("GREEN")`, `C0805(1uF)` all just store text (compared by
+magnitude only when matching BOM entries).
+
+## Checks (all in `weft check`/`build`)
+
+Errors:
+- unknown name / pin / signal / field; ambiguous glob import; unknown direction;
+- net with one connection (implicit nets only); chain ending on a part; bad `--`/`~` use;
+- component-port type mismatch; interface type or width mismatch; single net joined to a bundle;
+- module port connected twice or missing; module port declared twice;
+- **unconnected pin** (must be connected or `nc`; `Nc`/`Free` pins exempt; same-name pins once);
+- pin-direction rules per net: two push-pull outputs (`Out`, `PowerOut`), or one against an
+  open-drain/emitter (`Od`, `Oe`); a pin typed `Nc` that is connected; a net with only inputs
+  (`In`, `PowerIn`) that does not reach a port of the top module. `Unspecified`/`Free` unchecked.
+- bom.weft: unknown name, not a part, `value` as a field, two equally specific entries.
+
+Warnings: component missing a `[bom] required` field; BOM entry applying to nothing; `weft.lock`
+additions/removals (designator changes).
+
+If a check is wrong for a real design, do not hack the netlist: fix the symbol's pin type via a
+local library, or report it (the language is meant to evolve: ARCHITECTURE.md, "language design is
+always open").
+
+## Designators
+
+`weft.lock` maps `<designator> <identity>`; identity = what the component connects inside its
+module (not source position), so reordering source keeps designators. Rewiring, renaming a touched
+net/port, or renaming a module instance changes it (each reported as a warning). Delete the file
+to renumber. `[package] ref_base` offsets numbering. `[sheets]` mode: unannotated, KiCad numbers.
+
+## Weft.toml
+
+```toml
+[package]
+name = "board"
+source = "board.weft"                    # default main.weft
+top = "Board"                            # default Main, else last module
+out = "../x.kicad_sch"                   # default under $WEFT_HOME/target
+ref_base = 300
+[libs]                                   # project-local KiCad symbol libraries
+easyeda2kicad = "lib/easyeda2kicad.kicad_sym"
+[sheets]                                 # weft inside a KiCad project
+Buck = "../board/dcdc.kicad_sch"
+[bom]
+file = "bom.weft"
+required = ["footprint", "LCSC"]
+out = "x.bom.csv"
+[[test]]                                 # `weft test`
+name = "matches-reference"
+reference = "ref.kicad_sch"
+```
+(Unknown keys are rejected.)
+
+## CLI
+
+```
+weft new NAME | build [FILE -o OUT [-s SYM]... [--top M]] | check [FILE] | ir [FILE]
+weft bom [-o OUT.csv] [--format generic|jlcpcb]      # error if a required field is missing
+weft test | diff A B [--names] [--strict-pins] [--no-footprint]
+weft import SCH.kicad_sch | LIB:SYM... [-s LIB.kicad_sym] [-o FILE.weft]
+weft lib sync [LIB...] | lib path | lsp
+```
+`$WEFT_HOME` (default `/tmp/weft`, provisional) holds converted libraries (`kicad/`), extracted
+scripts and build outputs (`target/<name>-<fingerprint>/`).
+
+## Not implemented (in the draft spec only)
+
+`A + B` composition, field types / `?` optional / ranges / tolerances, `||` parallel, `rev`,
+modules or 3+-pin parts in chains, `for`/`if`, `pub`, `net N "name" : power(..)`, `die/package`,
+`periph` / pinmux / `@` maps, `~?` and `.bonded`, interface roles/topologies/`require`,
+voltage and rating checks, `board { }`, `weft!` Rust macro, DNP marking. If a design needs one
+of these, say so and propose the language change instead of working around it.
