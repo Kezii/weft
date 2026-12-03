@@ -46,6 +46,12 @@ module Esd2Pairs(x: DiffPair, y: DiffPair, gnd) {
   u.ch1 ~ x;
   u.ch2 ~ y;
   u.GND ~ gnd;
+  // flow-through: each NC pad across from an IO pad carries its net, so the trace runs over
+  // the chip. By pad number: the four pads are all named NC.
+  u["D1+"] ~ u.10;
+  u["D1-"] ~ u.9;
+  u["D2+"] ~ u.7;
+  u["D2-"] ~ u.6;
 }
 
 // AC coupling: the chain runs once per signal, so this is two capacitors.

@@ -3145,72 +3145,24 @@
 		(uuid "5027bee8-5968-4527-9b67-597a5c538c19")
 	)
 	(no_connect
-		(at 154.94 152.4)
-		(uuid "0007ac24-6086-4dc5-b292-32391000485b")
-	)
-	(no_connect
-		(at 129.54 152.4)
-		(uuid "10d6b701-f180-4789-aa93-92103ecf9cd3")
-	)
-	(no_connect
-		(at 53.34 167.64)
-		(uuid "2c08c93f-08a0-41eb-8736-937447397a42")
-	)
-	(no_connect
 		(at 66.04 134.62)
 		(uuid "3af1f717-6e28-49c4-b558-05a4b911e0bb")
-	)
-	(no_connect
-		(at 53.34 152.4)
-		(uuid "43fd1c23-8f9f-41d7-a3fe-da0be319711e")
 	)
 	(no_connect
 		(at 177.8 63.5)
 		(uuid "448db021-0e31-4d96-920f-8a7b6a05c89b")
 	)
 	(no_connect
-		(at 129.54 167.64)
-		(uuid "4aa155a0-fc62-42c3-a59e-6382b85863e7")
-	)
-	(no_connect
-		(at 78.74 152.4)
-		(uuid "531f2e5a-2fa6-4ce1-aed7-ea97dde257fb")
-	)
-	(no_connect
-		(at 104.14 167.64)
-		(uuid "69bda8e8-3f88-40a1-a23e-3e781cbb4108")
-	)
-	(no_connect
-		(at 104.14 152.4)
-		(uuid "79a5c279-6c9b-47ca-a76a-81b21b0f7be0")
-	)
-	(no_connect
 		(at 149.86 40.64)
 		(uuid "9d7d1d48-643b-4bfe-a0a9-96e960961e3e")
-	)
-	(no_connect
-		(at 78.74 167.64)
-		(uuid "b35972b9-cd3f-4791-b75a-9f9c926cda2b")
 	)
 	(no_connect
 		(at 124.46 60.96)
 		(uuid "dbfe8517-1a3a-4030-accb-fdde443adb34")
 	)
 	(no_connect
-		(at 154.94 167.64)
-		(uuid "e7d82bdf-72f5-45c6-a8b8-b4ce0e116e09")
-	)
-	(no_connect
-		(at 27.94 167.64)
-		(uuid "f5adfb2f-fab9-49ec-a413-224f07a7d2b5")
-	)
-	(no_connect
 		(at 66.04 132.08)
 		(uuid "faa3e6ca-f70e-4e6a-a0f1-af2161db43d6")
-	)
-	(no_connect
-		(at 27.94 152.4)
-		(uuid "fcbcb895-34c5-4b4e-9ce6-580bb801b0e9")
 	)
 	(wire
 		(pts
@@ -3221,6 +3173,16 @@
 			(type default)
 		)
 		(uuid "04b584cd-f629-4cbf-bb5f-8bc85bf8bc8c")
+	)
+	(wire
+		(pts
+			(xy 129.54 152.4) (xy 129.54 157.48)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "0b32d46e-c1da-4672-aa40-419449655b14")
 	)
 	(wire
 		(pts
@@ -3244,6 +3206,16 @@
 	)
 	(wire
 		(pts
+			(xy 154.94 152.4) (xy 154.94 157.48)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "1018ed01-7256-41eb-94d5-9a6dadab87a6")
+	)
+	(wire
+		(pts
 			(xy 91.44 114.3) (xy 96.52 114.3)
 		)
 		(stroke
@@ -3251,6 +3223,16 @@
 			(type default)
 		)
 		(uuid "112a0a2d-3585-4072-b9f5-57aa79d72322")
+	)
+	(wire
+		(pts
+			(xy 104.14 162.56) (xy 104.14 167.64)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "164db3c4-5e55-4cd1-be8c-8f811426e33c")
 	)
 	(wire
 		(pts
@@ -3324,6 +3306,16 @@
 	)
 	(wire
 		(pts
+			(xy 53.34 162.56) (xy 53.34 167.64)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "343553f8-e7b0-494f-ab95-93c119e7fa91")
+	)
+	(wire
+		(pts
 			(xy 177.8 76.2) (xy 182.88 76.2)
 		)
 		(stroke
@@ -3344,6 +3336,46 @@
 	)
 	(wire
 		(pts
+			(xy 27.94 152.4) (xy 27.94 157.48)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "39475080-851f-42dc-b587-4547af784b72")
+	)
+	(wire
+		(pts
+			(xy 104.14 152.4) (xy 104.14 157.48)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "3a6fa212-3ec4-41c8-be39-347110701a1e")
+	)
+	(wire
+		(pts
+			(xy 154.94 162.56) (xy 154.94 167.64)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "4cc205a5-1aae-4b89-9639-0a5240d74be2")
+	)
+	(wire
+		(pts
+			(xy 78.74 162.56) (xy 78.74 167.64)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "54cd749d-5fe2-4f4b-ba2c-fdee0e5ee605")
+	)
+	(wire
+		(pts
 			(xy 91.44 114.3) (xy 91.44 111.76)
 		)
 		(stroke
@@ -3351,6 +3383,16 @@
 			(type default)
 		)
 		(uuid "5a201d20-3d00-4cce-b4bd-cae44af61008")
+	)
+	(wire
+		(pts
+			(xy 53.34 152.4) (xy 53.34 157.48)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "5c4d5940-0206-43a1-a089-2ffde3c26831")
 	)
 	(wire
 		(pts
@@ -3371,6 +3413,16 @@
 			(type default)
 		)
 		(uuid "5ece238e-a3e0-4a0d-9a04-eef26adcba93")
+	)
+	(wire
+		(pts
+			(xy 78.74 152.4) (xy 78.74 157.48)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "66e120ca-d691-4cf0-8b4c-8218c550564e")
 	)
 	(wire
 		(pts
@@ -3444,6 +3496,16 @@
 	)
 	(wire
 		(pts
+			(xy 27.94 162.56) (xy 27.94 167.64)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "84196828-cbc6-42c2-a7e5-739b97b773dc")
+	)
+	(wire
+		(pts
 			(xy 66.04 101.6) (xy 149.86 101.6)
 		)
 		(stroke
@@ -3471,6 +3533,16 @@
 			(type default)
 		)
 		(uuid "9e70dbf7-019b-48a2-8aeb-450f8d929beb")
+	)
+	(wire
+		(pts
+			(xy 129.54 162.56) (xy 129.54 167.64)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "a1207568-34c7-4734-aaa9-a1c52e1a1d14")
 	)
 	(wire
 		(pts
@@ -4455,6 +4527,12 @@
 					(unit 1)
 				)
 			)
+			(project "usb_c"
+				(path "/55ae1de2-3bcd-4fff-816c-360b3817fca5"
+					(reference "U313")
+					(unit 1)
+				)
+			)
 		)
 	)
 	(symbol
@@ -5160,6 +5238,12 @@
 		(instances
 			(project "ramdisk"
 				(path "/278b5fae-5f3b-46f4-a233-31e13e542d6b/65fc585f-ecb8-4005-af2a-6086a7fe15f5"
+					(reference "U315")
+					(unit 1)
+				)
+			)
+			(project "usb_c"
+				(path "/55ae1de2-3bcd-4fff-816c-360b3817fca5"
 					(reference "U315")
 					(unit 1)
 				)
@@ -5881,6 +5965,12 @@
 					(unit 1)
 				)
 			)
+			(project "usb_c"
+				(path "/55ae1de2-3bcd-4fff-816c-360b3817fca5"
+					(reference "U314")
+					(unit 1)
+				)
+			)
 		)
 	)
 	(symbol
@@ -6553,6 +6643,12 @@
 					(unit 1)
 				)
 			)
+			(project "usb_c"
+				(path "/55ae1de2-3bcd-4fff-816c-360b3817fca5"
+					(reference "#PWR1003")
+					(unit 1)
+				)
+			)
 		)
 	)
 	(symbol
@@ -6914,6 +7010,12 @@
 					(unit 1)
 				)
 			)
+			(project "usb_c"
+				(path "/55ae1de2-3bcd-4fff-816c-360b3817fca5"
+					(reference "#PWR1004")
+					(unit 1)
+				)
+			)
 		)
 	)
 	(symbol
@@ -7193,6 +7295,12 @@
 					(unit 1)
 				)
 			)
+			(project "usb_c"
+				(path "/55ae1de2-3bcd-4fff-816c-360b3817fca5"
+					(reference "#PWR1001")
+					(unit 1)
+				)
+			)
 		)
 	)
 	(symbol
@@ -7421,6 +7529,12 @@
 		(instances
 			(project "ramdisk"
 				(path "/278b5fae-5f3b-46f4-a233-31e13e542d6b/65fc585f-ecb8-4005-af2a-6086a7fe15f5"
+					(reference "D302")
+					(unit 1)
+				)
+			)
+			(project "usb_c"
+				(path "/55ae1de2-3bcd-4fff-816c-360b3817fca5"
 					(reference "D302")
 					(unit 1)
 				)
@@ -7802,6 +7916,12 @@
 					(unit 1)
 				)
 			)
+			(project "usb_c"
+				(path "/55ae1de2-3bcd-4fff-816c-360b3817fca5"
+					(reference "#PWR1002")
+					(unit 1)
+				)
+			)
 		)
 	)
 	(sheet_instances
@@ -7809,4 +7929,5 @@
 			(page "1")
 		)
 	)
+	(embedded_fonts no)
 )
