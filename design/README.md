@@ -6,8 +6,6 @@ repository layout are in `../ARCHITECTURE.md`.
 | file | content |
 |------|---------|
 | `spec.md` | language specification, draft 0.3 |
-| `open-questions.md` | design questions raised by real use cases, waiting for a decision |
-| `TODO.md` | deliberately postponed features (solvers, allocation) |
 | `atopile-notes.md` | what we learned from atopile and from KiCad's symbol data |
 | `examples/usb_c_ideal.weft` | the USB-C bench as it should read with interfaces |
 | `examples/std/core.weft` | `Dir`, `Pin` and pin types, basic abstract parts |
@@ -27,7 +25,7 @@ compiler does not have yet.
 
 1. **v1 is manual: the compiler checks, it does not choose.** Pinmux maps, ADC
    channels and GPIOs are written by the user; footprints and part codes are
-   written in `bom.weft`. Solvers and allocation are in `TODO.md`.
+   written in `bom.weft`. Solvers and allocation come later.
 2. **One definition mechanism: composition** (`part X = A + B { }`). No classes
    or traits: weft describes data, not behaviour.
 3. **Pins are defined in the library** (`std/core.weft`). The direction is an
@@ -45,8 +43,7 @@ compiler does not have yet.
 8. **Rust tokens**: the lexer accepts a subset of Rust tokens, so every file is
    also valid input for `weft! { }`. The compiler is in Rust; KiCad I/O is in
    Python, embedded in the binary.
-9. **The design stays open**: real use cases that do not fit reopen it
-   (`open-questions.md`).
+9. **The design stays open**: real use cases that do not fit reopen it.
 
 ## Lexical constraints (checked with rustc)
 

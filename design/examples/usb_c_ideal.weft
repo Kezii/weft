@@ -2,9 +2,8 @@
 //
 // Most of this is now real: examples/usb_c/usb_c.weft uses namespaces, part
 // interfaces, bundle ports, tuples and per-signal chains, and matches the KiCad
-// schematic. Still not implemented here, numbered as in design/open-questions.md:
-//   (4) `~` and `--` with different meanings in one chain   (spec §7)
-//   (5) fan-out to several targets in one chain              (Q5)
+// schematic. Still not implemented here:
+//   (5) fan-out to several targets in one chain
 //   `use kicad::{Device, Connector, ...}` grouping several namespaces
 // The rest is kept as written, as a record of the target.
 

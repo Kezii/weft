@@ -2,7 +2,8 @@
 
 File extension `.weft`. This is the design of the full language; the compiler
 implements a subset (v0), listed in `ARCHITECTURE.md`. Nothing here is frozen:
-real use cases that do not fit reopen the design (`design/open-questions.md`).
+real use cases that do not fit reopen the design. Open questions and
+unimplemented parts are tracked as project issues.
 
 **Changes since 0.2:**
 - One mechanism for definitions: **composition** (`=`, `+`). No classes, no
@@ -17,7 +18,7 @@ Principles:
 1. **Everything is a set of fields**, combined by composition.
 2. **The pin is the basic object**, defined in the library like everything else.
 3. **The protocol mechanism is in the language, the protocols are not.**
-4. **The compiler checks, it does not choose** (v1 is manual; see `TODO.md`).
+4. **The compiler checks, it does not choose** (v1 is manual).
 5. **Names only where they are needed.**
 
 Definition keywords: `enum`, `pin`, `part`, `package`, `interface`,
@@ -284,10 +285,7 @@ History: the in-language `mpn` / `supplier` / `resolve` design (draft 0.3)
 put this data in the circuit; then a `bom.csv` merged by the compiler kept it
 out, but had no editor support (no go to definition, no rename-safe names, no
 diagnostics where the data is written) and mixed what the user writes with
-what the compiler derives. Still open: electrical requirements in the source
-(`C(22uF, voltage >= 16V)`) checked against what the BOM picks; the
-JLCPCB CPL (the BOM is done); parts not assembled (DNP, hand-soldered), which
-today must still satisfy `required`.
+what the compiler derives.
 
 ## 6. Interfaces and protocols
 
@@ -428,7 +426,7 @@ u.VCC33 ~ v3v3 -- C(100nF) -- gnd;
 - A chain may not end on a two-terminal (its far end would be left floating).
 - `rev X` reverses a polarised two-terminal (not implemented).
 - `q: Npn(BC847)[c, e]`: a 3+ pin part in a chain, then `q.b ~ ...;` (not
-  implemented, open-questions Q11).
+  implemented).
 - `name: Part(...)` names an instance inside a chain (fixes its designator, §10).
 - `for` inside a chain expands repeated segments (not implemented).
 
@@ -522,8 +520,7 @@ What still changes a designator: rewiring a component (it is a different
 component), renaming a net or port it touches, renaming the module instance
 it lives in. Each is reported.
 
-Undeclared nets: interface signal, then local net, then the innermost port
-name (see open question Q7).
+Undeclared nets are named as in §8 (net names).
 
 ## 11. Project and board
 

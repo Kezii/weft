@@ -62,7 +62,7 @@ Two ways to use it:
 | `editors/` | editor support: tree-sitter grammar, Zed extension (see `editors/README.md`) |
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |
-| `design/` | full language design (draft: v0 implements a subset), TODO, open questions, notes |
+| `design/` | full language design (draft: v0 implements a subset), notes |
 | `tools/` | dev utilities: `rustlex.sh` (rustc token check), `tree-sitter.sh` (pinned CLI), `dump_pins.py` |
 
 ## Boundaries
@@ -192,8 +192,8 @@ working around it with a hack in the code or in the `.weft` source:
 1. describe the concrete case (the circuit, what you wanted to write);
 2. propose the language change with alternatives, and discuss it with the user
    before implementing it;
-3. update `design/spec.md`, `design/open-questions.md` and this page together
-   with the code.
+3. update `design/spec.md` and this page together with the code; questions
+   still open go to the issue tracker.
 
 Features that came about this way: component ports (`module M(u: Part, ...)`)
 from the USB-C bench; `~?` and `.bonded` from STM32 packages without VBAT
