@@ -9,9 +9,12 @@ use kicad::"PCM_JLCPCB-Capacitors"::{_0603_3pF as C3p, _0402_6_8pF as C6p8};
 use kicad::"PCM_JLCPCB-Inductors"::{_10nH_300mA as L10n, _15nH_300mA as L15n, _68nH_300mA as L68n};
 use kicad::"PCM_JLCPCB-Resistors"::{_0402_330_ as R330, _0402_200_ as R200};
 use std::iface::Swd;
+use std::iface::Uart;
+
 
 part Stm32wl33 = STM32WL33CCV6 {
   iface swd : Swd = (swdio = PB1, swclk = PB2);
+  iface uart : Uart = (tx = PA9, rx = PA8);
 }
 
 // U.FL receptacle: pin 1 signal, 2 and 3 ground.

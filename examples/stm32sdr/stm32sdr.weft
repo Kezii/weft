@@ -33,8 +33,10 @@ module Board() {
   // MCU <-> radio
   radio = Stm32wl33();
   RadioCore(radio, V3V3, GND, mcu["PB0/ADC8/OP1_P0/CMP_P0"]);   // 48 MHz clock out
-  mcu.usart1.tx ~ radio.PA8;
-  mcu.usart1.rx ~ radio.PA9;
+
+  mcu.usart1.tx ~ radio.uart.rx;
+  mcu.usart1.rx ~ radio.uart.tx;
+
   mcu.PB13 ~ radio.PA2;                   // SPI3 SCK
   mcu.PB14 ~ radio.PA11;                  // SPI3 MOSI
   mcu["PA5/ADC5/OP1_O1/DAC2"] ~ radio.PA13;  // SPI1 SCK
