@@ -588,7 +588,13 @@ pub fn parse_partial(src: &str, file: &str) -> (Vec<Item>, Vec<Error>) {
             Ok(it) => items.push(it),
             Err(e) => {
                 errs.push(e);
-                c.next();
+                // The error is often reported at the keyword that starts the
+                // next item (e.g. `use a::b module ...`: expected `;`): resume
+                // there. Consume one token only if the cursor is not already
+                // at an item start, so recovery always makes progress.
+                if !ITEM_KWS.iter().any(|k| c.is_kw(k)) {
+                    c.next();
+                }
                 while !c.done() && !ITEM_KWS.iter().any(|k| c.is_kw(k)) {
                     c.next();
                 }
@@ -1321,6 +1327,13 @@ mod tests {
         let (items, errs) = parse_partial("module M() { net A;", "t.weft");
         assert_eq!(errs.len(), 1);
         assert!(errs[0].msg.contains("unclosed `{`"));
+        assert!(matches!(&items[..], [Item::Module(m)] if m.body.len() == 1));
+
+        // the error is reported at the keyword of the next item (missing `;`):
+        // recovery resumes there instead of eating the definition
+        let (items, errs) = parse_partial("use a::b module M() { net A; }", "t.weft");
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].msg.contains("expected `;`"));
         assert!(matches!(&items[..], [Item::Module(m)] if m.body.len() == 1));
     }
 }
