@@ -21,7 +21,7 @@ use crate::fixes;
 use crate::ide;
 use crate::manifest::Project;
 use crate::nav;
-use crate::parse::{Error, Fix};
+use crate::parse::{Error, Fix, parse_file};
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _, PublishDiagnostics,
@@ -66,6 +66,9 @@ struct Server {
     /// field), with the BOM file they belong to: for the action that adds
     /// them all.
     bom_fixes: (PathBuf, Vec<Fix>),
+    /// Parsed generated files (converted libraries, std), shared by every
+    /// check and request of this session.
+    cache: compile::ParseCache,
 }
 
 /// A project's main source and top module.
@@ -113,6 +116,7 @@ pub fn run() -> Result<(), Error> {
         generation: 0,
         hints: None,
         bom_fixes: (PathBuf::new(), Vec::new()),
+        cache: Default::default(),
     };
     s.main_loop().map_err(|e| err(&e))?;
     drop(s); // closes the connection, so that the I/O threads can end
@@ -181,7 +185,7 @@ impl Server {
     /// buffers; lock and BOM read, never written), and its project's main
     /// source and top module.
     fn project(&self, path: &Path) -> (Options, Option<PathBuf>, Option<Main>) {
-        let mut opts = Options { overlay: self.docs.clone(), ..Default::default() };
+        let mut opts = Options { overlay: self.docs.clone(), cache: self.cache.clone(), ..Default::default() };
         let Some(p) = path.parent().and_then(|d| Project::find_from(d.to_path_buf()).ok()) else {
             return (opts, None, None);
         };
@@ -620,9 +624,9 @@ impl Server {
             }
         }
         let (seen, r) = result.unwrap_or_else(|| compile::check(path, None, &opts));
-        // remember the text if it loads, for completion while it does not
+        // remember the text if it parses, for completion while it does not
         if let Some(t) = self.docs.get(path)
-            && compile::load(path, &opts).is_ok()
+            && parse_file(t, &path.display().to_string()).is_ok()
         {
             self.last_good.insert(path.to_path_buf(), t.clone());
         }

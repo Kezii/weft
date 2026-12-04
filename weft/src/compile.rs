@@ -11,6 +11,49 @@ use crate::home;
 use crate::parse::{self, Error, InterfaceDef, Item, Loc, ModuleDef, PartDef, UseKind, show};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+/// Parsed files under WEFT_HOME (converted libraries, std). They are
+/// read-only for the session, so the language server parses each of them
+/// once and shares the result between keystrokes: without this, every edit
+/// re-parses the converted libraries (over a megabyte for a real project).
+///
+/// Only successful parses are cached, and a file that changed on disk
+/// (mtime and size) is parsed again, so a re-run of the converter is
+/// picked up too.
+#[derive(Clone, Default)]
+pub struct ParseCache(Arc<Mutex<HashMap<PathBuf, Parsed>>>);
+
+struct Parsed {
+    modified: SystemTime,
+    len: u64,
+    items: Arc<Vec<Item>>,
+}
+
+impl ParseCache {
+    /// Reads and parses a file from disk, reusing the cached parse of a
+    /// generated file that did not change. `path` is canonical, `display` the
+    /// name to show in errors.
+    fn read(&self, path: &Path, display: &str) -> Result<Arc<Vec<Item>>, Error> {
+        // the stamp is taken before the read, so a file that changes while it
+        // is read is parsed again next time, never cached as it was
+        let md = std::fs::metadata(path).ok().filter(|_| home::generated(path));
+        let fresh = md.as_ref().and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+        if let Some((modified, len)) = fresh
+            && let Some(c) = self.0.lock().unwrap().get(path)
+            && (c.modified, c.len) == (modified, len)
+        {
+            return Ok(c.items.clone());
+        }
+        let src = std::fs::read_to_string(path).map_err(|e| Error::bare(format!("{display}: {e}")))?;
+        let items = Arc::new(parse::parse_file(&src, display)?);
+        if let Some((modified, len)) = fresh {
+            self.0.lock().unwrap().insert(path.to_path_buf(), Parsed { modified, len, items: items.clone() });
+        }
+        Ok(items)
+    }
+}
 
 /// Compile options that come from the project.
 #[derive(Default)]
@@ -27,6 +70,9 @@ pub struct Options {
     /// Text that replaces a file on disk (canonical path): the editor's
     /// unsaved buffers, for the language server.
     pub overlay: HashMap<PathBuf, String>,
+    /// Parsed generated files, shared between the compilations of a session:
+    /// the language server keeps one across keystrokes.
+    pub cache: ParseCache,
 }
 
 struct Loader<'a> {
@@ -76,18 +122,18 @@ impl Loader<'_> {
         if !self.seen.contains(&canon) {
             self.seen.push(canon.clone());
         }
-        let src = match self.opts.overlay.get(&canon) {
-            Some(text) => text.clone(),
-            None => std::fs::read_to_string(path).map_err(|e| Error::bare(format!("{}: {e}", path.display())))?,
-        };
         let display = path.display().to_string();
-        let items = parse::parse_file(&src, &display)?;
+        let items = match self.opts.overlay.get(&canon) {
+            // the editor's buffer is parsed every time
+            Some(text) => Arc::new(parse::parse_file(text, &display)?),
+            None => self.opts.cache.read(&canon, &display)?,
+        };
         let idx = self.files.len();
         self.by_path.insert(canon, idx);
-        self.files.push(SourceFile { path: display, label, items: Vec::new(), imports: Vec::new() });
+        self.files.push(SourceFile { path: display, label, items: Arc::new(Vec::new()), imports: Vec::new() });
 
         let mut imports = Vec::new();
-        for it in &items {
+        for it in items.iter() {
             let Item::Use { path: p, kind, loc } = it else { continue };
             let (file, label, rest) = self.locate(p, loc)?;
             let f = self.load(&file, label)?;
@@ -188,7 +234,7 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
     // manufacturing data only in the BOM file, and nothing else there
     let mut errs = Vec::new();
     for (fi, f) in files.iter().enumerate() {
-        for it in &f.items {
+        for it in f.items.iter() {
             match it {
                 Item::Bom(b) if Some(fi) != bom_file => {
                     errs.push(Error::at(&b.loc, "`bom` belongs in the project's BOM file (`[bom] file` in Weft.toml, default bom.weft)"))

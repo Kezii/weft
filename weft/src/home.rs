@@ -9,6 +9,13 @@ pub fn home() -> PathBuf {
     std::env::var_os("WEFT_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp/weft"))
 }
 
+/// Files under WEFT_HOME (std, converted libraries) are generated: read-only
+/// for the session, so their parsed form can be shared between compilations.
+pub fn generated(p: &Path) -> bool {
+    let h = home();
+    p.starts_with(h.canonicalize().unwrap_or(h))
+}
+
 /// Python scripts embedded in the binary: all KiCad I/O.
 const SCRIPTS: &[(&str, &str)] = &[
     ("sexpr.py", include_str!("../py/sexpr.py")),

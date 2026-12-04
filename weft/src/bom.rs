@@ -163,7 +163,7 @@ pub fn value_key(v: &str) -> String {
 fn entries<'a>(defs: &Defs, files: &'a [SourceFile], fi: usize) -> Result<Vec<Entry<'a>>, Error> {
     let mut out = Vec::new();
     let mut errs = Vec::new();
-    for it in &files[fi].items {
+    for it in files[fi].items.iter() {
         let Item::Bom(b) = it else { continue };
         for e in &b.entries {
             if let Some((k, _)) = e.fields.iter().find(|(k, _)| k.as_str() == "value") {

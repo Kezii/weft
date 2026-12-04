@@ -226,7 +226,7 @@ pub(crate) fn with_defs<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile]) -> R)
     for t in texts {
         let mut overlay = ctx.opts.overlay.clone();
         overlay.insert(ctx.path.to_path_buf(), t);
-        let opts = Options { libs: ctx.opts.libs.clone(), overlay, ..Default::default() };
+        let opts = Options { libs: ctx.opts.libs.clone(), cache: ctx.opts.cache.clone(), overlay, ..Default::default() };
         let Ok(files) = compile::load(ctx.path, &opts) else { continue };
         let Ok(defs) = elab::collect(&files) else { continue };
         return Some(f(&defs, &files));

@@ -4,6 +4,7 @@
 use crate::parse::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub const DIRS: &[&str] = &["In", "Out", "Io", "Od", "Oe", "Tri", "Passive", "PowerIn", "PowerOut", "Nc", "Free", "Unspecified"];
 
@@ -27,7 +28,9 @@ pub struct SourceFile {
     pub path: String,
     /// Short name used in messages: `kicad::Device`, `usb_c`.
     pub label: String,
-    pub items: Vec<Item>,
+    /// The parsed items, shared with the other compilations of a session
+    /// when the file is served from the parse cache.
+    pub items: Arc<Vec<Item>>,
     pub imports: Vec<Import>,
 }
 
@@ -278,7 +281,7 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
     let mut raw_ifaces: Vec<(DefId, &InterfaceDef)> = Vec::new();
     let mut modules = HashMap::new();
     for (fi, f) in files.iter().enumerate() {
-        for it in &f.items {
+        for it in f.items.iter() {
             let (name, kind, loc) = match it {
                 Item::Part(p) => (&p.name, Kind::Part, &p.loc),
                 Item::Interface(i) => (&i.name, Kind::Interface, &i.loc),

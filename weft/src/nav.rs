@@ -33,8 +33,7 @@ fn canon(p: &str) -> PathBuf {
 
 /// Files under WEFT_HOME (std, converted libraries) are generated.
 pub fn generated(p: &Path) -> bool {
-    let home = crate::home::home();
-    p.starts_with(home.canonicalize().unwrap_or(home))
+    crate::home::generated(p)
 }
 
 /// Loads the project from its main source (else the file alone), with the
@@ -50,7 +49,13 @@ fn with_project<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile], usize) -> R) 
     }
     for overlay in overlays {
         for start in &starts {
-            let opts = Options { libs: ctx.opts.libs.clone(), overlay: overlay.clone(), bom: ctx.opts.bom.clone(), ..Default::default() };
+            let opts = Options {
+                libs: ctx.opts.libs.clone(),
+                cache: ctx.opts.cache.clone(),
+                overlay: overlay.clone(),
+                bom: ctx.opts.bom.clone(),
+                ..Default::default()
+            };
             let Ok(files) = compile::load(start, &opts) else { continue };
             let Some(fi) = files.iter().position(|f| canon(&f.path) == ctx.path) else { continue };
             let Ok(defs) = elab::collect(&files) else { continue };
@@ -184,6 +189,7 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
         ref_base: ctx.opts.ref_base,
         lock: ctx.opts.lock.as_ref().map(|l| crate::lock::Config { path: l.path.clone(), write: false }),
         bom: ctx.opts.bom.clone(),
+        cache: ctx.opts.cache.clone(),
         overlay,
     };
     let after = compile::design(main, top.as_deref(), &after_opts)
@@ -477,7 +483,7 @@ pub fn workspace_symbols(main: &Path, opts: &Options, query: &str) -> Vec<WsSymb
     order.sort_by_key(|&i| generated(&ide::file_path(&files, i)));
     let mut out = Vec::new();
     for i in order {
-        for it in &files[i].items {
+        for it in files[i].items.iter() {
             let (name, kind) = match it {
                 Item::Part(p) => (&p.name, SymKind::Part),
                 Item::Interface(x) => (&x.name, SymKind::Interface),
