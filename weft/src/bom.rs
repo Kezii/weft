@@ -35,6 +35,12 @@
 //! entries did not apply, and why. An entry that applies to nothing is a
 //! warning. The file is written by hand only: what each entry applies to is
 //! shown by the language server.
+//!
+//! An entry may say `fitted = false` (a boolean, inherited like the fields):
+//! the part is not assembled (DNP). Such a component is exempt from
+//! `[bom] required` except `footprint` (the pads are on the board), the
+//! JLCPCB assembly BOM leaves it out, and the schematic marks it DNP and
+//! excluded from KiCad's BOM.
 
 use crate::elab::{DefId, Defs, Design, Kind, SourceFile};
 use crate::parse::{BomEntry, Error, Fix, Item, Loc, show};
@@ -65,6 +71,9 @@ struct Entry<'a> {
     fields: Vec<(String, String, Option<usize>)>,
     /// Fields its part's definition sets: not inherited.
     fixed: Vec<String>,
+    /// `fitted = false`, its own or that of a covering entry: the components
+    /// it applies to are not assembled (DNP).
+    fitted: Option<bool>,
 }
 
 impl Entry<'_> {
@@ -177,7 +186,7 @@ fn entries<'a>(defs: &Defs, files: &'a [SourceFile], fi: usize) -> Result<Vec<En
                     let fixed =
                         def.map(|p| p.fields.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
                     let fields = e.fields.iter().map(|(k, v)| (k.text.clone(), v.clone(), None)).collect();
-                    out.push(Entry { part, lineage, value: e.value.as_deref().map(value_key), e, fields, fixed });
+                    out.push(Entry { part, lineage, value: e.value.as_deref().map(value_key), e, fields, fixed, fitted: e.fitted });
                 }
                 Err(err) => errs.push(err),
             }
@@ -205,6 +214,9 @@ fn entries<'a>(defs: &Defs, files: &'a [SourceFile], fi: usize) -> Result<Vec<En
                 if !out[i].fields.iter().any(|g| g.0 == f.0) && !out[i].fixed.contains(&f.0) {
                     out[i].fields.push(f);
                 }
+            }
+            if out[i].fitted.is_none() {
+                out[i].fitted = out[j].fitted;
             }
         }
     }
@@ -256,6 +268,8 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
             cands.push(((depth, valued, agree), ei));
         }
         cands.sort_by_key(|a| std::cmp::Reverse(a.0));
+        // the most specific entry that says whether it is fitted decides
+        let mut fitted: Option<bool> = None;
         let mut i = 0;
         while i < cands.len() {
             let level: Vec<usize> = cands[i..].iter().take_while(|x| x.0 == cands[i].0).map(|x| x.1).collect();
@@ -267,6 +281,9 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
                 [] => {}
                 [ei] => {
                     hits[*ei].push(ci);
+                    if fitted.is_none() {
+                        fitted = entries[*ei].fitted;
+                    }
                     for (k, v, _) in &entries[*ei].fields {
                         if c.field(k).is_none() {
                             c.set_field(k, v);
@@ -280,6 +297,7 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
                 }
             }
         }
+        c.fitted = fitted.unwrap_or(true);
     }
 
     if !ambiguous.is_empty() {
@@ -350,17 +368,13 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
         groups.entry((c.part_id.clone(), value_key(c.field("value").unwrap_or("")))).or_default().push(i);
     }
     for ((id, _), members) in groups {
-        let missing: Vec<&str> = cfg
-            .required
-            .iter()
-            .filter(|r| members.iter().any(|&i| d.comps[i].field(r).is_none_or(str::is_empty)))
-            .map(String::as_str)
-            .collect();
+        // an unfitted part is exempt except `footprint`: its pads are on the board
+        let lacks = |i: usize, r: &str| (d.comps[i].fitted || r == "footprint") && d.comps[i].field(r).is_none_or(str::is_empty);
+        let missing: Vec<&str> = cfg.required.iter().filter(|r| members.iter().any(|&i| lacks(i, r))).map(String::as_str).collect();
         if missing.is_empty() {
             continue;
         }
-        let lacking: Vec<usize> =
-            members.iter().copied().filter(|&i| missing.iter().any(|r| d.comps[i].field(r).is_none_or(str::is_empty))).collect();
+        let lacking: Vec<usize> = members.iter().copied().filter(|&i| missing.iter().any(|r| lacks(i, r))).collect();
         let mut refs: Vec<String> = lacking.iter().map(|&i| d.comps[i].ref_.clone()).collect();
         refs.sort_by_key(|r| ref_order(r));
         let fields: Vec<String> = missing.iter().map(|m| format!("`{m}`")).collect();
@@ -392,7 +406,9 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
 
 /// The BOM table: one row per (part, value, fields), with quantity and
 /// designators. Columns: footprint, the required fields, then every other
-/// field that came from the BOM file.
+/// field that came from the BOM file; a `fitted` column (yes/no) appears
+/// when some component is not fitted (DNP), so such rows stay visible
+/// without being ordered.
 pub fn table(d: &Design, cfg: &Config) -> String {
     let mut columns: Vec<String> = vec!["footprint".into()];
     let mut extra: BTreeSet<&str> = BTreeSet::new();
@@ -404,10 +420,21 @@ pub fn table(d: &Design, cfg: &Config) -> String {
             columns.push(c.to_string());
         }
     }
+    if d.comps.iter().any(|c| !c.fitted) && !columns.iter().any(|x| x == "fitted") {
+        columns.push("fitted".into());
+    }
     let mut rows: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
     for c in &d.comps {
         let mut key = vec![c.part.clone(), c.field("value").unwrap_or("").to_string()];
-        key.extend(columns.iter().map(|k| c.field(k).unwrap_or("").to_string()));
+        key.extend(
+            columns
+                .iter()
+                .map(|k| match k.as_str() {
+                    "fitted" if c.field("fitted").is_none() => (if c.fitted { "yes" } else { "no" }).to_string(),
+                    _ => c.field(k).unwrap_or("").to_string(),
+                })
+                .collect::<Vec<_>>(),
+        );
         rows.entry(key).or_default().push(c.ref_.clone());
     }
     let mut out = csv_line(["part", "value", "qty", "refs"].into_iter().chain(columns.iter().map(String::as_str)));
@@ -424,10 +451,14 @@ pub fn table(d: &Design, cfg: &Config) -> String {
 /// one row per (value, footprint, LCSC code) with the designators
 /// comma-separated in one cell. Comment is the value (the part's name when it
 /// has none), Footprint the footprint name without its library, and the code
-/// comes from the `LCSC` field (empty when a component has none).
+/// comes from the `LCSC` field (empty when a component has none). Components
+/// that are not fitted (DNP) are left out: they are not assembled.
 pub fn table_jlcpcb(d: &Design) -> String {
     let mut groups: BTreeMap<[&str; 3], Vec<&str>> = BTreeMap::new();
     for c in &d.comps {
+        if !c.fitted {
+            continue;
+        }
         let value = c.field("value").filter(|v| !v.is_empty()).unwrap_or(&c.part);
         let footprint = c.field("footprint").unwrap_or("");
         let footprint = footprint.split_once(':').map_or(footprint, |(_, f)| f);
@@ -526,6 +557,7 @@ part C0805X = C0805 { }
             part: Path { segs: vec!["R".into()], names: Vec::new() },
             value: value.map(str::to_string),
             fields: Vec::new(),
+            fitted: None,
             loc: loc.clone(),
             head_end: loc,
         }
@@ -533,7 +565,7 @@ part C0805X = C0805 { }
 
     fn entry_of(e: &BomEntry, fields: Vec<(String, String, Option<usize>)>) -> Entry<'_> {
         let id: DefId = (0, "R".into());
-        Entry { part: id.clone(), lineage: vec![id], value: e.value.as_deref().map(value_key), e, fields, fixed: Vec::new() }
+        Entry { part: id.clone(), lineage: vec![id], value: e.value.as_deref().map(value_key), e, fields, fixed: Vec::new(), fitted: None }
     }
 
     #[test]
@@ -952,6 +984,87 @@ bom {
         assert!(e.contains("bom.weft:3:3: error"), "{e}");
         let e = error("  A -- R(1k) -- B;", "use t::R;\nbom { R { LCSC = \"a\"; } }\npart X = R { }\n");
         assert!(e.contains("bom.weft:3:1: error: the BOM file holds only `use` and `bom`"), "{e}");
+    }
+
+    #[test]
+    fn fitted_false_marks_the_component() {
+        // `fitted = false` (DNP): the component keeps the entry's fields but is not assembled
+        let d = design(
+            "  A -- R(1k) -- B;  A -- R(2k) -- B;",
+            "use t::R;\nbom {\n  R      { footprint = \"F\"; }\n  R(1k)  { LCSC = \"x\"; fitted = false; }\n}\n",
+        );
+        let by_value = |v: &str| d.comps.iter().find(|c| c.field("value") == Some(v)).unwrap();
+        assert!(!by_value("1k").fitted);
+        assert!(by_value("2k").fitted);
+        assert_eq!(get(&d, "1k", "LCSC").as_deref(), Some("x"));
+        assert_eq!(warnings(&d), "");
+    }
+
+    #[test]
+    fn fitted_inherits_along_the_entries() {
+        // like the fields: what a covering entry says, unless the entry says it itself
+        let d = design(
+            "  A -- R(1k) -- B;  A -- R(2k) -- B;",
+            "use t::R;\nbom {\n  R      { footprint = \"F\"; fitted = false; }\n  R(2k)  { LCSC = \"y\"; fitted = true; }\n}\n",
+        );
+        let by_value = |v: &str| d.comps.iter().find(|c| c.field("value") == Some(v)).unwrap();
+        assert!(!by_value("1k").fitted);
+        assert!(by_value("2k").fitted);
+        assert_eq!(warnings(&d), "");
+    }
+
+    #[test]
+    fn fitted_required_except_footprint() {
+        // an unfitted component needs no `LCSC`, but still a `footprint` (the pads are on the board)
+        let d = compile_in(
+            "  A -- R(1k) -- B;  A -- R(2k) -- B;  A -- C(1u) -- B;",
+            "use t::{R, C};\nbom {\n  R      { fitted = false; footprint = \"F\"; }\n  C(1u)  { footprint = \"F\"; }\n}\n",
+            &["footprint", "LCSC"],
+        )
+        .unwrap();
+        assert_eq!(d.bom_missing.len(), 1);
+        assert!(d.bom_missing[0].msg.starts_with("`C(1u)` (C1): no `LCSC`"), "{}", d.bom_missing[0].msg);
+        // without a footprint it is still a warning
+        let d = compile_in("  A -- R(1k) -- B;", "use t::R;\nbom {\n  R { fitted = false; }\n}\n", &["footprint", "LCSC"]).unwrap();
+        assert_eq!(d.bom_missing.len(), 1);
+        assert_eq!(d.bom_missing[0].msg, "`R(1k)` (R1): no `footprint` (required by [bom] in Weft.toml)");
+    }
+
+    #[test]
+    fn fitted_in_the_tables() {
+        let d = compile_in(
+            "  A -- R(1k) -- B;  A -- R(2k) -- B;",
+            "use t::R;\nbom {\n  R      { footprint = \"F\"; fitted = false; }\n  R(2k)  { fitted = true; }\n}\n",
+            &["footprint"],
+        )
+        .unwrap();
+        // the table keeps the unfitted ones, marked by a `fitted` column
+        let t = table(&d, &Config { path: PathBuf::new(), required: vec!["footprint".into()] });
+        let mut lines = t.lines();
+        assert_eq!(lines.next(), Some("part,value,qty,refs,footprint,fitted"));
+        assert_eq!(lines.next(), Some("R,1k,1,R1,F,no"));
+        assert_eq!(lines.next(), Some("R,2k,1,R2,F,yes"));
+        assert_eq!(lines.next(), None);
+        // the JLCPCB assembly BOM leaves them out
+        let j = table_jlcpcb(&d);
+        let mut lines = j.lines();
+        assert_eq!(lines.next(), Some("Comment,Designator,Footprint,LCSC Part #"));
+        assert_eq!(lines.next(), Some("2k,R2,F,"));
+        assert_eq!(lines.next(), None);
+        // no unfitted component: no `fitted` column
+        let d = compile_in("  A -- R(1k) -- B;", "use t::R;\nbom {\n  R { footprint = \"F\"; }\n}\n", &["footprint"]).unwrap();
+        assert_eq!(
+            table(&d, &Config { path: PathBuf::new(), required: vec!["footprint".into()] }).lines().next(),
+            Some("part,value,qty,refs,footprint")
+        );
+    }
+
+    #[test]
+    fn fitted_takes_a_boolean() {
+        let e = error("  A -- R(1k) -- B;", "use t::R;\nbom {\n  R { fitted = \"false\"; }\n}\n");
+        assert!(e.contains("bom.weft:3:16: error: field `fitted` takes `true` or `false`"), "{e}");
+        let e = error("  A -- R(1k) -- B;", "use t::R;\nbom {\n  R { fitted = false; fitted = true; }\n}\n");
+        assert!(e.contains("bom.weft:3:23: error: field `fitted` set twice"), "{e}");
     }
 
     #[test]

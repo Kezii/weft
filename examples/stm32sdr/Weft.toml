@@ -12,7 +12,7 @@ easyeda2kicad           = "lib/easyeda2kicad.kicad_sym"
 "PCM_JLCPCB-Inductors"  = "lib/PCM_JLCPCB-Inductors.kicad_sym"
 "PCM_JLCPCB-Resistors"  = "lib/PCM_JLCPCB-Resistors.kicad_sym"
 
-# Not "LCSC" yet: the SMA, the Tag-Connect pads, the test points and the
-# solder jumper are not fitted, and weft cannot mark a part DNP (spec §5).
+# The SMA, the Tag-Connect pads, the test points and the solder jumper are
+# not fitted: `fitted = false` in bom.weft marks them DNP, exempt from `LCSC`.
 [bom]
-required = ["footprint"]
+required = ["footprint", "LCSC"]

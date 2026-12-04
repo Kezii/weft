@@ -379,7 +379,7 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
             "bom" if depth == 1 => callables(defs, &pre, &[Kind::Part]),
             "bom" => {
                 let required = ctx.opts.bom.as_ref().map(|b| b.required.clone()).unwrap_or_default();
-                let mut fields: Vec<String> = vec!["footprint".into(), "datasheet".into()];
+                let mut fields: Vec<String> = vec!["footprint".into(), "datasheet".into(), "fitted".into()];
                 for r in required {
                     if !fields.contains(&r) {
                         fields.push(r);

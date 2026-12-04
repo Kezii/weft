@@ -1605,6 +1605,7 @@ impl<'a> Elab<'a> {
                 part_id: c.part.lineage.last().cloned().unwrap_or_default(),
                 lineage: c.part.lineage.clone(),
                 bom_fields: Vec::new(),
+                fitted: true,
                 lib_id: c.part.lib_id.clone(),
                 fields: c.part.fields.iter().filter(|(k, v)| k != "prefix" && !v.is_empty()).cloned().collect(),
                 symbol_pins: c.part.pins.iter().map(|p| (p.number.clone(), p.name.clone().unwrap_or_default(), p.dir.clone())).collect(),
@@ -1671,6 +1672,9 @@ pub struct OutComp {
     pub lineage: Vec<DefId>,
     /// Fields filled in from the BOM file.
     pub bom_fields: Vec<String>,
+    /// `fitted = false` in the BOM file: not assembled (DNP), exempt from
+    /// `[bom] required` except `footprint`, kept out of the JLCPCB BOM.
+    pub fitted: bool,
     pub lib_id: String,
     /// Non-empty fields set in the source, `value` and `footprint` included;
     /// then the BOM file's.
@@ -1713,13 +1717,14 @@ impl Design {
             let symbol_pins = c.symbol_pins.iter().map(|(n, name, d)| format!("[{}, {}, {}]", js(n), js(name), js(d))).collect();
             let pins = c.pins.iter().map(|(n, net)| format!("{}: {}", js(n), js(net))).collect();
             out.push_str(&format!(
-                "    {{\"ref\": {}, \"path\": {}, \"part\": {}, \"lib_id\": {}, \"value\": {}, \"footprint\": {},\n     \"fields\": {{{}}},\n     \"symbol_pins\": [{}],\n     \"pins\": {{{}}},\n     \"nc\": [{}]}}{}\n",
+                "    {{\"ref\": {}, \"path\": {}, \"part\": {}, \"lib_id\": {}, \"value\": {}, \"footprint\": {}, \"fitted\": {},\n     \"fields\": {{{}}},\n     \"symbol_pins\": [{}],\n     \"pins\": {{{}}},\n     \"nc\": [{}]}}{}\n",
                 js(&c.ref_),
                 js(&c.path),
                 js(&c.part),
                 js(&c.lib_id),
                 js(c.field("value").unwrap_or("")),
                 js(c.field("footprint").unwrap_or("")),
+                c.fitted,
                 list(fields),
                 list(symbol_pins),
                 list(pins),

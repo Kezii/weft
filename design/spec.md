@@ -264,6 +264,12 @@ bom {
   **warning** in `weft check`, `weft build` and the editor, and an **error**
   in `weft bom`, which exports the table: the schematic can be worked on
   before the parts are chosen, an order cannot be placed without them.
+- An entry may say `fitted = false` (a boolean, so a text value is an
+  error): the components it applies to are **not fitted** (DNP: hand-soldered
+  or left off the board). It is inherited along the entries like the
+  fields, and `fitted = true` overrides a covering entry. An unfitted
+  component is exempt from `[bom] required` except `footprint` (its pads are
+  on the board); KiCad marks it `dnp` and excluded from its BOM.
 - Also warnings: an entry that applies to nothing (a stale value, a
   contradiction with the source, a more specific entry always winning).
   Errors: an unknown name, a name that is not a part, two entries equally
@@ -272,13 +278,16 @@ bom {
 - `weft bom [-o OUT.csv]` writes the table (default
   `<target>/<name>.bom.csv`, or `[bom] out`): one row per part, value and
   fields, with quantity and designators; columns `footprint`, the required
-  fields, then every other field the BOM file set.
+  fields, then every other field the BOM file set, and a `fitted` column
+  (yes/no) when some component is not fitted, so such rows stay visible
+  without being ordered.
 - `weft bom --format jlcpcb` writes JLCPCB's assembly BOM instead (default
   `<target>/<name>.jlcpcb.csv`): columns `Comment,Designator,Footprint,LCSC
   Part #`, one row per value, footprint and code, designators comma-separated
   in one quoted cell; Comment is the value, Footprint the footprint name
   without its library, the code the `LCSC` field (empty if absent; add `LCSC`
-  to `[bom] required` to make it an error). The CPL (positions) is not
+  to `[bom] required` to make it an error). Components that are not fitted
+  are left out: they are not assembled. The CPL (positions) is not
   exported.
 
 History: the in-language `mpn` / `supplier` / `resolve` design (draft 0.3)

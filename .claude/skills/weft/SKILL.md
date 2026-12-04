@@ -119,6 +119,11 @@ contradicts the source; most specific entry wins, two equally specific = error.
 `[bom] required` (default `["footprint"]`) → warning in `check`/`build`, **error** in `weft bom`.
 A footprint that is a design decision (0805 for DC bias) stays in the source:
 `part C0805 = C { footprint = "..."; }`.
+`fitted = false` marks a part **not fitted** (DNP: SMA, Tag-Connect, test points,
+solder jumpers): it inherits along the entries like the fields, exempts the
+component from `required` except `footprint`, and `weft bom --format jlcpcb`
+leaves it out (the plain table marks it in a `fitted` column; `weft build` sets
+KiCad's DNP / exclude-from-BOM flags).
 
 ## Examples to copy from (they compile and are tested)
 

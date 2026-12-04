@@ -179,6 +179,19 @@ if (cd "$work" && "$weft" bom --format jlcpcb -o jlc.csv) > "$tmp/log" 2>&1 &&
 else
   cat "$work/jlc.csv" >> "$tmp/log"; bad "weft bom --format jlcpcb" "$tmp/log"
 fi
+# `fitted = false` (DNP): marked in the table, left out of the JLCPCB assembly BOM
+dwork="$tmp/dnp"; rm -rf "$dwork"; mkdir -p "$dwork"
+printf '[package]\nname = "t"\nsource = "t.weft"\ntop = "Top"\n[bom]\nrequired = ["footprint", "LCSC"]\n' > "$dwork/Weft.toml"
+printf 'part R = kicad "Device:R" { prefix = "R"; pins 1, 2 : Passive; }\npart C = kicad "Device:C" { prefix = "C"; pins 1, 2 : Passive; }\nmodule Top() {\n  net A, B;\n  A -- R(1k) -- B;  A -- C(1u) -- B;\n}\n' > "$dwork/t.weft"
+printf 'use t::{R, C};\nbom {\n  R     { fitted = false; footprint = "F"; }\n  C(1u) { footprint = "F"; LCSC = "x"; }\n}\n' > "$dwork/bom.weft"
+if (cd "$dwork" && "$weft" bom -o out.csv && "$weft" bom --format jlcpcb -o jlc.csv) > "$tmp/log" 2>&1 &&
+   grep -q 'part,value,qty,refs,footprint,LCSC,fitted' "$dwork/out.csv" &&
+   grep -qx 'C,1u,1,C1,F,x,yes' "$dwork/out.csv" && grep -qx 'R,1k,1,R1,F,,no' "$dwork/out.csv" &&
+   [ "$(tail -n +2 "$dwork/jlc.csv")" = '1u,C1,F,x' ]; then
+  ok "weft bom: fitted = false is marked in the table, out of the JLCPCB BOM"
+else
+  cat "$dwork/out.csv" "$dwork/jlc.csv" >> "$tmp/log" 2>/dev/null; bad "weft bom: fitted = false (DNP)" "$tmp/log"
+fi
 printf '\n[bom]\nrequired = ["footprint", "LCSC"]\n' >> "$work/Weft.toml"
 if (cd "$work" && "$weft" check) > "$tmp/log" 2>&1 && grep -q '`R(910k)` (R6): no `LCSC`' "$tmp/log" &&
    ! (cd "$work" && "$weft" bom -o out2.csv) >> "$tmp/log" 2>&1 && [ ! -f "$work/out2.csv" ]; then
@@ -462,6 +475,41 @@ bom {
   R { value = "1"; }
 }' \
   'bom.weft:3:7: error: the value goes in parentheses'
+# `fitted = false` (DNP): exempt from [bom] required except `footprint`
+BOMX_TOML='[bom]
+required = ["footprint", "LCSC"]'
+bomx fitted_required_exempt 0 \
+  '  A -- R(1k) -- B;  A -- C(1u) -- B;' \
+  'use t::{R, C};
+bom {
+  R      { fitted = false; footprint = "F"; }
+  C(1u)  { footprint = "F"; LCSC = "x"; }
+}' \
+  'part,value,qty,refs,footprint,LCSC,fitted' 'C,1u,1,C1,F,x,yes' 'R,1k,1,R1,F,,no' '!warning'
+bomx fitted_missing_footprint 1 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  R { fitted = false; }
+}' \
+  'warning: `R(1k)` (R1): no `footprint`' 'error: BOM not exported' '!no `LCSC`'
+BOMX_TOML='[bom]
+required = []'
+bomx fitted_inherits 0 \
+  '  A -- R(1k) -- B;  A -- R(2k) -- B;' \
+  'use t::R;
+bom {
+  R      { footprint = "F"; fitted = false; }
+  R(2k)  { fitted = true; }
+}' \
+  'part,value,qty,refs,footprint,fitted' 'R,1k,1,R1,F,no' 'R,2k,1,R2,F,yes' '!warning'
+bomx fitted_string 1 \
+  '  A -- R(1k) -- B;' \
+  'use t::R;
+bom {
+  R { fitted = "false"; }
+}' \
+  'error: field `fitted` takes `true` or `false`' '!part,value'
 
 # weft.lock: designators follow what a component connects, not where it is
 # written. lock_case NAME PROJECT FILE PYTHON_EXPR EXPECTED_LOCK_DIFF

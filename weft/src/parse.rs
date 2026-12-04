@@ -222,6 +222,9 @@ pub struct BomEntry {
     pub value: Option<String>,
     /// (field, value, where the field is written).
     pub fields: Vec<(Name, String)>,
+    /// `fitted = false`: the part is not assembled (DNP). A boolean, not a
+    /// text field: it says the component is absent, so it has no value.
+    pub fitted: Option<bool>,
     pub loc: Loc,
     /// The last character of the head (`)` or the part name): inlay hints go
     /// after it.
@@ -788,10 +791,25 @@ fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
     let (body, end) = b.expect_group(Delim::Brace)?;
     let mut f = b.sub(body, end);
     let mut fields: Vec<(Name, String)> = Vec::new();
+    let mut fitted: Option<bool> = None;
     while !f.done() {
+        // None: `fitted`, which is a boolean, not a text field
         let r = (|| {
             let key = f.expect_seg()?;
             f.expect_punct('=')?;
+            if key.text == "fitted" {
+                let vloc = f.loc();
+                let v = match parse_value(&mut f)? {
+                    Value::Node(n) if n.subs.is_empty() && matches!(n.base.text.as_str(), "true" | "false") => n.base.text == "true",
+                    _ => return Err(Error::at(&vloc, "field `fitted` takes `true` or `false`")),
+                };
+                f.expect_punct(';')?;
+                if fitted.is_some() {
+                    return Err(Error::at(&key.loc, "field `fitted` set twice"));
+                }
+                fitted = Some(v);
+                return Ok(None);
+            }
             let v = match parse_value(&mut f)? {
                 Value::Text(t) => t,
                 Value::Node(n) if n.subs.is_empty() => n.base.text,
@@ -802,17 +820,18 @@ fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
             if fields.iter().any(|(k, _)| *k == key) {
                 return Err(Error::at(&key.loc, format!("field `{key}` set twice")));
             }
-            Ok((key, v))
+            Ok(Some((key, v)))
         })();
         match r {
-            Ok(kv) => fields.push(kv),
+            Ok(Some(kv)) => fields.push(kv),
+            Ok(None) => {}
             Err(e) => {
                 errs.push(e);
                 f.skip_stmt();
             }
         }
     }
-    Ok(BomEntry { part, value, fields, head_end: head_end.unwrap_or_else(|| loc.clone()), loc })
+    Ok(BomEntry { part, value, fields, fitted, head_end: head_end.unwrap_or_else(|| loc.clone()), loc })
 }
 
 /// One entry of a part body: `pin`, `pins`, `iface` or a field.

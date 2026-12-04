@@ -26,6 +26,7 @@ wires the signals between them by pin name. Unused pins are listed with `nc`:
 weft rejects a pin that is neither connected nor marked.
 
 Not fitted: the SMA (RX path), the Tag-Connect pads (radio SWD), the two
-test points (NRST) and the solder jumper (HD3SS3220 address strap). weft
-cannot mark a part DNP yet (spec §5): they appear in the BOM without an LCSC
-code.
+test points (NRST) and the solder jumper (HD3SS3220 address strap). They are
+marked `fitted = false` in `bom.weft`: DNP and excluded from the BOM in the
+schematic, left out of the JLCPCB assembly BOM, and exempt from `LCSC` in
+`[bom] required` (a footprint is still required: the pads are on the board).

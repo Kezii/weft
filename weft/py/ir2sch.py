@@ -6,7 +6,8 @@
 The schematic is not meant to be read: it exists to talk to KiCad. Symbols on a
 grid, no wires, one label on every connected pin, a no-connect flag on `nc`
 pins. Nets that are ports of the top module get hierarchical labels, so the
-file can be used as a sheet of a hand-drawn KiCad schematic.
+file can be used as a sheet of a hand-drawn KiCad schematic. Components marked
+`fitted = false` in bom.weft (DNP) get KiCad's `dnp` and `in_bom no` flags.
 
 --sheet: a sheet for a KiCad project ([sheets] in Weft.toml): unannotated
 (`R?`, no instances), KiCad numbers it where it is placed. Symbol UUIDs follow
@@ -140,6 +141,7 @@ def main():
             # PCB stays linked when the source is reordered. A sheet's
             # designators are provisional: there, the component's identity.
             key = f"{c['path'] if args.sheet else c['ref']}#{unit}"
+            fitted = c.get('fitted', True)
             props = [
                 # a sheet: unannotated ('R?'), KiCad numbers it
                 ('Reference', c['ref'].rstrip('0123456789') + '?' if args.sheet else c['ref'], False),
@@ -149,8 +151,8 @@ def main():
             ]
             props += [(k, v, True) for k, v in c['fields'].items() if k != 'datasheet']
             node = [A('symbol'), [A('lib_id'), c['lib_id']], [A('at'), ox, oy, 0], [A('unit'), unit],
-                    [A('exclude_from_sim'), A('no')], [A('in_bom'), A('yes')], [A('on_board'), A('yes')],
-                    [A('dnp'), A('no')], [A('uuid'), uid(key)]]
+                    [A('exclude_from_sim'), A('no')], [A('in_bom'), A('yes' if fitted else 'no')], [A('on_board'), A('yes')],
+                    [A('dnp'), A('no' if fitted else 'yes')], [A('uuid'), uid(key)]]
             for i, (k, v, hide) in enumerate(props):
                 node.append([A('property'), k, v, [A('at'), ox, oy + 2.54 * (i - 2), 0], hidden() if hide else font()])
             for p in upins:

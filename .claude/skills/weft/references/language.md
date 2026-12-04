@@ -28,7 +28,10 @@ call    := path "(" (value | IDENT "=" value) ,* ")"
 node    := IDENT ("." (IDENT | INT) | "[" STRING "]")*
 ```
 
-`bom { Part(value)? { field = value; ... } ... }` is accepted **only in the BOM file**.
+`bom { Part(value)? { field = value; ...; fitted = true|false; } ... }` is accepted **only in the BOM file**.
+Fields are text; `fitted` is the one boolean field (`fitted = false`: DNP, inherits along the
+entries, exempts from `[bom] required` except `footprint`, kept out of the JLCPCB BOM,
+marked DNP / exclude-from-BOM in the schematic).
 A standalone call used as a statement (`Sub(a, b);`) is a chain of one element.
 
 ## Items
@@ -115,7 +118,8 @@ Errors:
   (`In`, `PowerIn`) that does not reach a port of the top module. `Unspecified`/`Free` unchecked.
 - bom.weft: unknown name, not a part, `value` as a field, two equally specific entries.
 
-Warnings: component missing a `[bom] required` field; BOM entry applying to nothing; `weft.lock`
+Warnings: component missing a `[bom] required` field (an unfitted one, `fitted = false`, only
+needs `footprint`); BOM entry applying to nothing; `weft.lock`
 additions/removals (designator changes).
 
 If a check is wrong for a real design, do not hack the netlist: fix the symbol's pin type via a
@@ -169,5 +173,5 @@ scripts and build outputs (`target/<name>-<fingerprint>/`).
 `A + B` composition, field types / `?` optional / ranges / tolerances, `||` parallel, `rev`,
 modules or 3+-pin parts in chains, `for`/`if`, `pub`, `net N "name" : power(..)`, `die/package`,
 `periph` / pinmux / `@` maps, `~?` and `.bonded`, interface roles/topologies/`require`,
-voltage and rating checks, `board { }`, `weft!` Rust macro, DNP marking. If a design needs one
+voltage and rating checks, `board { }`, `weft!` Rust macro, per-instance DNP (variants). If a design needs one
 of these, say so and propose the language change instead of working around it.

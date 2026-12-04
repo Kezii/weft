@@ -86,7 +86,7 @@ rebuilding `weft`.
   "ports": ["V3V3", "GND"],
   "components": [
     {"ref": "R1", "path": "Hd3ss3220Config/R(gnd,u.ADDR)", "part": "R", "lib_id": "Device:R",
-     "value": "4.7k", "footprint": "...", "fields": {"datasheet": "..."},
+     "value": "4.7k", "footprint": "...", "fitted": true, "fields": {"datasheet": "..."},
      "symbol_pins": [["1", "", "Passive"], ["2", "", "Passive"]],
      "pins": {"1": "V1V8", "2": "_N4"}, "nc": []}
   ],
@@ -95,6 +95,8 @@ rebuilding `weft`.
 ```
 
 - `pins`: connected pins only; `nc`: pins marked `nc`.
+- `fitted`: `false` for `fitted = false` in the BOM file (DNP): the symbol
+  is written with KiCad's `dnp` and `in_bom no` flags.
 - `ports`: nets that are ports of the top module → hierarchical labels.
 - `path` is the component's identity (spec §10), the key of `weft.lock`;
   KiCad UUIDs are a hash of `ref` (same source and lock → byte-identical

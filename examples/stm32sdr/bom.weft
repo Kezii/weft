@@ -51,9 +51,9 @@ bom {
   Stm32wl33   { LCSC = "C22808559"; }
   Ufl         { LCSC = "C5137195"; }
 
-  // Not fitted in the reference (DNP): footprints only.
-  SolderJumper_2_Bridged { footprint = "Jumper:SolderJumper-2_P1.3mm_Bridged_RoundedPad1.0x1.5mm"; }
-  TestPoint              { footprint = "TestPoint:TestPoint_Pad_D1.5mm"; }
-  Conn_Coaxial           { footprint = "Connector_Coaxial:SMA_Amphenol_132134-16_Vertical"; }
-  Conn_02x03_Odd_Even    { footprint = "Connector:Tag-Connect_TC2030-IDC-NL_2x03_P1.27mm_Vertical"; }
+  // Not fitted in the reference (DNP): footprints only, no LCSC code needed.
+  SolderJumper_2_Bridged { fitted = false; footprint = "Jumper:SolderJumper-2_P1.3mm_Bridged_RoundedPad1.0x1.5mm"; }
+  TestPoint              { fitted = false; footprint = "TestPoint:TestPoint_Pad_D1.5mm"; }
+  Conn_Coaxial           { fitted = false; footprint = "Connector_Coaxial:SMA_Amphenol_132134-16_Vertical"; }
+  Conn_02x03_Odd_Even    { fitted = false; footprint = "Connector:Tag-Connect_TC2030-IDC-NL_2x03_P1.27mm_Vertical"; }
 }
