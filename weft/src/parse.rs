@@ -1114,3 +1114,213 @@ fn parse_node(c: &mut Cursor) -> Result<Node> {
     }
     Ok(Node { base, subs, loc })
 }
+
+// ---------------------------------------------------------------- tests
+// The v0 grammar in the header comment, one case per production: what must
+// parse (and into what AST), what must not (and with which error), and how
+// recovery behaves. When the grammar changes, these change with it.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parses, or panics with every error.
+    fn ok(src: &str) -> Vec<Item> {
+        match parse_file(src, "t.weft") {
+            Ok(items) => items,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// The errors of a source that must not parse (panics if it does).
+    fn err(src: &str) -> String {
+        match parse_file(src, "t.weft") {
+            Ok(_) => panic!("parsed: {src}"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    fn the_module(items: &[Item]) -> &ModuleDef {
+        match items {
+            [Item::Module(m)] => m,
+            _ => panic!("expected one module, got {} item(s)", items.len()),
+        }
+    }
+
+    fn the_part(items: &[Item]) -> &PartDef {
+        match items {
+            [Item::Part(p)] => p,
+            _ => panic!("expected one part, got {} item(s)", items.len()),
+        }
+    }
+
+    fn the_chain(s: &Stmt) -> &Chain {
+        match s {
+            Stmt::Chain(c) => c,
+            _ => panic!("not a chain"),
+        }
+    }
+
+    fn texts(names: &[Name]) -> Vec<&str> {
+        names.iter().map(|n| n.text.as_str()).collect()
+    }
+
+    #[test]
+    fn use_kinds() {
+        let items = ok("use a::b;");
+        let Item::Use { path, kind, .. } = &items[0] else { panic!("not a use") };
+        assert_eq!(show(path), "a::b");
+        assert!(matches!(kind, UseKind::Name(n) if n == "b"));
+
+        let items = ok("use a::b as x;");
+        assert!(matches!(&items[0], Item::Use { kind: UseKind::Name(n), .. } if n == "x"));
+
+        let items = ok("use a::*;");
+        assert!(matches!(&items[0], Item::Use { kind: UseKind::Glob, .. }));
+
+        let items = ok("use a::{X, Y as Z};");
+        assert!(matches!(&items[0], Item::Use { kind: UseKind::Names(v), .. }
+            if v.len() == 2 && v[0].0 == "X" && v[0].1 == "X" && v[1].0 == "Y" && v[1].1 == "Z"));
+
+        // a segment that is not an identifier comes from a string
+        let items = ok("use kicad::\"74xx\"::R;");
+        assert!(matches!(&items[0], Item::Use { path, .. } if show(path) == "kicad::74xx::R"));
+    }
+
+    #[test]
+    fn part_defs() {
+        let items = ok("part R = kicad \"Device:R\" { pins 1, 2 : Passive; pin en = 3 : Input; }");
+        let p = the_part(&items);
+        assert!(matches!(&p.base, PartBase::Kicad(id) if id == "Device:R"));
+        assert_eq!(p.pins.len(), 2);
+        assert_eq!(texts(&p.pins[0].numbers), ["1", "2"]);
+        assert_eq!(p.pins[0].name, None);
+        assert_eq!(p.pins[0].dir, "Passive");
+        assert_eq!(p.pins[1].name.as_ref().map(|n| n.text.as_str()), Some("en"));
+
+        let items = ok("part X = R { value = \"1k\"; }");
+        let p = the_part(&items);
+        assert!(matches!(&p.base, PartBase::Part(b) if show(b) == "R"));
+        assert_eq!(p.fields, [("value".to_string(), "1k".to_string())]);
+
+        let items = ok("part U = kicad \"Lib:U\" { iface p : DiffPair = (a, b); iface q : DiffPair = (m = a, n = b); }");
+        let p = the_part(&items);
+        assert_eq!(p.ifaces.len(), 2);
+        assert_eq!(show(&p.ifaces[0].ty), "DiffPair");
+        assert!(matches!(&p.ifaces[0].map, IfaceMap::Pos(v) if texts(v) == ["a", "b"]));
+        assert!(matches!(&p.ifaces[1].map, IfaceMap::Named(v)
+            if v.len() == 2 && v[0].0 == "m" && v[0].1 == "a" && v[1].0 == "n" && v[1].1 == "b"));
+    }
+
+    #[test]
+    fn interface_defs() {
+        let items = ok("interface DiffPair { p; n : in; }");
+        let Item::Interface(i) = &items[0] else { panic!("not an interface") };
+        assert_eq!(i.signals.len(), 2);
+        assert_eq!(i.signals[0].0, "p");
+        assert_eq!(i.signals[0].1, None);
+        assert_eq!(i.signals[1].1, Some("in".to_string()));
+    }
+
+    #[test]
+    fn module_and_statements() {
+        let items = ok("module M(a, b : DiffPair) { net GND, V3V3 : Power; nc u.NC, v.NC; u = Tpd4e05(); }");
+        let m = the_module(&items);
+        assert_eq!(m.ports.len(), 2);
+        assert_eq!(m.ports[0].0, "a");
+        assert!(m.ports[0].1.is_none());
+        assert_eq!(m.ports[1].1.as_ref().map(|p| show(p)), Some("DiffPair".to_string()));
+        assert!(matches!(&m.body[0], Stmt::Net(ns, Some(ty)) if texts(ns) == ["GND", "V3V3"] && show(ty) == "Power"));
+        assert!(matches!(&m.body[1], Stmt::Nc(ns) if ns.len() == 2 && ns[0].show() == "u.NC"));
+        assert!(matches!(&m.body[2], Stmt::Bind(n, c, _) if n == "u" && show(&c.callee) == "Tpd4e05" && c.args.is_empty()));
+    }
+
+    #[test]
+    fn chains() {
+        let items = ok("module M() { a ~ b; u.ch1 ~ u[\"D+\"]; a -- C(100nF) -- b; }");
+        let m = the_module(&items);
+        let c = the_chain(&m.body[0]);
+        assert_eq!(c.elems.len(), 2);
+        assert!(matches!(&c.elems[0], Elem::Node(n) if n.show() == "a"));
+        // a pin that is not an identifier: quoted
+        let c = the_chain(&m.body[1]);
+        match (&c.elems[0], &c.elems[1]) {
+            (Elem::Node(a), Elem::Node(b)) => {
+                assert_eq!(a.show(), "u.ch1");
+                assert_eq!(b.show(), "u.D+");
+                assert!(b.subs[0].quoted);
+            }
+            _ => panic!("expected two nodes"),
+        }
+        // a part in series, with a value argument
+        let c = the_chain(&m.body[2]);
+        assert_eq!(c.elems.len(), 3);
+        match &c.elems[1] {
+            Elem::Call(None, call) => {
+                assert_eq!(show(&call.callee), "C");
+                assert!(matches!(&call.args[..], [Arg::Pos(Value::Text(v))] if v == "100nF"));
+            }
+            _ => panic!("expected a call"),
+        }
+
+        // named call in series with a tuple, branch
+        let items = ok("module M() { lbl: Part(1, k = \"x\") -- (a, b); a -- [C(1pF) -- GND] -- b; }");
+        let m = the_module(&items);
+        let c = the_chain(&m.body[0]);
+        assert_eq!(c.elems.len(), 2);
+        match &c.elems[0] {
+            Elem::Call(Some(n), call) => {
+                assert_eq!(n, "lbl");
+                assert_eq!(call.args.len(), 2);
+            }
+            _ => panic!("expected a named call"),
+        }
+        assert!(matches!(&c.elems[1], Elem::Tuple(ns, _) if ns.len() == 2));
+        let c = the_chain(&m.body[1]);
+        assert_eq!(c.elems.len(), 3);
+        assert!(matches!(&c.elems[1], Elem::Branch(b) if b.elems.len() == 2));
+    }
+
+    #[test]
+    fn bom_entries() {
+        let items = ok("bom { C(100nF) { LCSC = \"C1525\"; } R { footprint = \"R0402\"; } }");
+        let Item::Bom(b) = &items[0] else { panic!("not a bom") };
+        assert_eq!(b.entries.len(), 2);
+        assert_eq!(show(&b.entries[0].part), "C");
+        assert_eq!(b.entries[0].value, Some("100nF".to_string()));
+        assert_eq!(b.entries[0].fields[0].0, "LCSC");
+        assert_eq!(b.entries[0].fields[0].1, "C1525");
+        assert_eq!(show(&b.entries[1].part), "R");
+        assert_eq!(b.entries[1].value, None);
+    }
+
+    #[test]
+    fn errors() {
+        // the chain operators are checked against their neighbours
+        assert!(err("module M() { a ~ C(1uF); }").contains("a part goes in series with `--`"));
+        assert!(err("module M() { a -- b; }").contains("nothing in series here"));
+        assert!(err("module M() { (a) ~ b; }").contains("a tuple needs at least two nodes"));
+        assert!(err("module M() { a ~ b }").contains("expected `;`"));
+        assert!(err("x;").contains("expected a definition"));
+        assert!(err("bom { R { a = \"1\"; a = \"2\"; } }").contains("field `a` set twice"));
+    }
+
+    #[test]
+    fn recovery() {
+        // a broken statement leaves the rest of the module
+        let (items, errs) = parse_partial("module M() { net A; a -- b; net B; }", "t.weft");
+        assert_eq!(errs.len(), 1);
+        assert_eq!(the_module(&items).body.len(), 2);
+
+        // a broken item leaves the rest of the file
+        let (items, errs) = parse_partial("junk;\nmodule M() {}\n", "t.weft");
+        assert_eq!(errs.len(), 1);
+        assert!(matches!(&items[..], [Item::Module(m)] if m.body.is_empty()));
+
+        // an unclosed brace: the module survives, and no error cascade
+        let (items, errs) = parse_partial("module M() { net A;", "t.weft");
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].msg.contains("unclosed `{`"));
+        assert!(matches!(&items[..], [Item::Module(m)] if m.body.len() == 1));
+    }
+}
