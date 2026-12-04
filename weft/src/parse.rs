@@ -147,35 +147,21 @@ impl fmt::Display for Name {
 }
 
 /// Names compare by their text: where they are written does not matter.
-impl PartialEq for Name {
-    fn eq(&self, o: &Name) -> bool {
-        self.text == o.text
-    }
+macro_rules! eq_by_text {
+    ($t:ty, $o:ty, |$s:ident, $x:ident| $body:expr) => {
+        impl PartialEq<$o> for $t {
+            fn eq(&self, $x: &$o) -> bool {
+                let $s = self;
+                $body
+            }
+        }
+    };
 }
-
-impl PartialEq<str> for Name {
-    fn eq(&self, o: &str) -> bool {
-        self.text == o
-    }
-}
-
-impl PartialEq<&str> for Name {
-    fn eq(&self, o: &&str) -> bool {
-        self.text == *o
-    }
-}
-
-impl PartialEq<String> for Name {
-    fn eq(&self, o: &String) -> bool {
-        self.text == *o
-    }
-}
-
-impl PartialEq<Name> for String {
-    fn eq(&self, o: &Name) -> bool {
-        *self == o.text
-    }
-}
+eq_by_text!(Name, Name, |s, o| s.text == o.text);
+eq_by_text!(Name, str, |s, o| s.text == o);
+eq_by_text!(Name, &str, |s, o| s.text == *o);
+eq_by_text!(Name, String, |s, o| s.text == *o);
+eq_by_text!(String, Name, |s, o| *s == o.text);
 
 /// A `::`-separated path. Segments that are not identifiers come from strings.
 #[derive(Clone, Debug, Default)]
