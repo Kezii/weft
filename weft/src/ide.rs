@@ -998,7 +998,7 @@ fn bom_fields(ctx: &Ctx, call: &Call) -> Option<String> {
     let (main, top) = ctx.main.as_ref()?;
     let bom = ctx.opts.bom.as_ref()?;
     let d = compile::design(main, top.as_deref(), ctx.opts).ok()?;
-    let here = |l: &parse::Loc| PathBuf::from(&l.file).canonicalize().ok().as_deref() == Some(ctx.path);
+    let here = |l: &parse::Loc| PathBuf::from(&*l.file).canonicalize().ok().as_deref() == Some(ctx.path);
     let c = d.comps.iter().find(|c| c.end.line == call.end.line && c.end.col == call.end.col && here(&c.end))?;
     let name = bom.path.file_name()?.to_string_lossy();
     if c.bom_fields.is_empty() {

@@ -38,10 +38,12 @@
 
 use crate::lex::{self, Delim, Spacing, TT};
 use std::fmt;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Loc {
-    pub file: String,
+    /// Interned: cloned with every token and every name, shared per file.
+    pub file: Arc<str>,
     pub line: usize,
     pub col: usize,
 }
@@ -486,11 +488,11 @@ impl Cursor {
 
     fn expect_group(&mut self, d: Delim) -> Result<(Vec<TT>, Loc)> {
         match self.peek() {
-            Some(TT::Group(g, toks, _, close)) if *g == d => {
-                let r = (toks.clone(), close.clone());
-                self.pos += 1;
-                Ok(r)
-            }
+            Some(TT::Group(g, ..)) if *g == d => match self.next() {
+                // the group is moved out of its token, not copied
+                Some(TT::Group(_, toks, _, close)) => Ok((toks, close)),
+                _ => unreachable!("peek found the group"),
+            },
             _ => self.err(format!("expected `{}`, found {}", d.open(), self.describe())),
         }
     }
@@ -580,7 +582,7 @@ const ITEM_KWS: [&str; 5] = ["use", "part", "interface", "module", "bom"];
 pub fn parse_partial(src: &str, file: &str) -> (Vec<Item>, Vec<Error>) {
     let lexed = lex::lex(src, file);
     let lines = src.lines().count().max(1);
-    let mut c = Cursor::new(lexed.toks, Loc { file: file.to_string(), line: lines, col: 1 });
+    let mut c = Cursor::new(lexed.toks, Loc { file: file.into(), line: lines, col: 1 });
     let mut items = Vec::new();
     let mut errs = Vec::new();
     while !c.done() {

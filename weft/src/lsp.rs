@@ -646,7 +646,7 @@ impl Server {
         for e in &list {
             let (file, range) = match &e.loc {
                 Some(l) => {
-                    let f = PathBuf::from(&l.file);
+                    let f = PathBuf::from(&*l.file);
                     let f = f.canonicalize().unwrap_or(f);
                     let text = self.text(&f);
                     (f, range_at(&text, l.line, l.col))

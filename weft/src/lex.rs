@@ -188,7 +188,7 @@ pub fn lex(src: &str, file: &str) -> Lexed {
                 kind = TokenKind::Literal { kind: LiteralKind::Str { terminated: false }, suffix_start: nl as u32 };
             }
             let text = &src[off..off + len];
-            let loc = Loc { file: file.to_string(), line, col };
+            let loc = Loc { file: file.into(), line, col };
             off += len;
             for ch in text.chars() {
                 if ch == '\n' {
@@ -263,7 +263,7 @@ pub fn lex(src: &str, file: &str) -> Lexed {
             }
         }
     }
-    let end = Loc { file: file.to_string(), line, col };
+    let end = Loc { file: file.into(), line, col };
 
     // ---- trees
     struct Frame {

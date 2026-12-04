@@ -3,6 +3,7 @@
 
 use crate::parse::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 pub const DIRS: &[&str] = &["In", "Out", "Io", "Od", "Oe", "Tri", "Passive", "PowerIn", "PowerOut", "Nc", "Free", "Unspecified"];
 
@@ -118,7 +119,7 @@ impl Part {
 pub struct Defs<'a> {
     files: &'a [SourceFile],
     locals: Vec<HashMap<String, Kind>>,
-    parts: HashMap<DefId, Part>,
+    parts: HashMap<DefId, Rc<Part>>,
     ifaces: HashMap<DefId, Iface>,
     modules: HashMap<DefId, &'a ModuleDef>,
 }
@@ -188,7 +189,7 @@ impl<'a> Defs<'a> {
 
     /// The top module, looked up in the main file (index 0).
     pub fn top(&self, name: &str) -> Result<DefId> {
-        let loc = Loc { file: self.files[0].path.clone(), line: 1, col: 1 };
+        let loc = Loc { file: self.files[0].path.as_str().into(), line: 1, col: 1 };
         self.resolve_kind(0, &[name.to_string()], Kind::Module, &loc).map_err(|_| Error::bare(format!("top module `{name}` not found")))
     }
 
@@ -200,12 +201,12 @@ impl<'a> Defs<'a> {
 
     /// Resolves a name as seen from `file`, without an error.
     pub fn lookup(&self, file: usize, path: &[String]) -> Option<(DefId, Kind)> {
-        let loc = Loc { file: String::new(), line: 0, col: 0 };
+        let loc = Loc { file: "".into(), line: 0, col: 0 };
         self.resolve(file, path, &loc).ok()
     }
 
     pub fn part(&self, id: &DefId) -> Option<&Part> {
-        self.parts.get(id)
+        self.parts.get(id).map(|p| p.as_ref())
     }
 
     pub fn iface(&self, id: &DefId) -> Option<&Iface> {
@@ -323,7 +324,7 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
     Ok(defs)
 }
 
-fn resolve_part(id: &DefId, raw: &HashMap<DefId, &PartDef>, defs: &mut Defs, stack: &mut Vec<DefId>) -> Result<Part> {
+fn resolve_part(id: &DefId, raw: &HashMap<DefId, &PartDef>, defs: &mut Defs, stack: &mut Vec<DefId>) -> Result<Rc<Part>> {
     if let Some(p) = defs.parts.get(id) {
         return Ok(p.clone());
     }
@@ -348,7 +349,7 @@ fn resolve_part(id: &DefId, raw: &HashMap<DefId, &PartDef>, defs: &mut Defs, sta
         }
         PartBase::Part(path) => {
             let base = defs.resolve_kind(id.0, path, Kind::Part, &def.loc)?;
-            let mut b = resolve_part(&base, raw, defs, stack)?;
+            let mut b = (*resolve_part(&base, raw, defs, stack)?).clone();
             b.name = def.name.to_string();
             b
         }
@@ -415,8 +416,9 @@ fn resolve_part(id: &DefId, raw: &HashMap<DefId, &PartDef>, defs: &mut Defs, sta
         }
         part.ifaces.push(PartIface { name: decl.name.to_string(), iface: iid, pins });
     }
-    defs.parts.insert(id.clone(), part.clone());
-    Ok(part)
+    let rc = Rc::new(part);
+    defs.parts.insert(id.clone(), Rc::clone(&rc));
+    Ok(rc)
 }
 
 // ---------------------------------------------------------------- nets
@@ -796,7 +798,7 @@ impl<'a> Elab<'a> {
     }
 
     fn call_part(&mut self, id: &DefId, call: &Call, name: Option<&str>, scope: &mut Scope) -> Result<Bind> {
-        let mut part = self.defs.parts[id].clone();
+        let mut part = (*self.defs.parts[id]).clone();
         let mut ref_ = None;
         let mut pos = 0;
         for a in &call.args {
