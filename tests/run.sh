@@ -589,6 +589,62 @@ else
   echo "want: $want"; echo "got:  $got"; bad "chains: ~ and --" "$tmp/log"
 fi
 
+# The ends of a two-terminal: `[A, K]` says which pin is on the left. The pin
+# numbering of Device:LED is K = 1, A = 2, so the two orders must disagree.
+ends="$tmp/ends"; rm -rf "$ends"; mkdir -p "$ends"
+printf '[package]\nname = "ends"\nsource = "main.weft"\ntop = "Board"\n' > "$ends/Weft.toml"
+ends_case() {
+  printf 'use kicad::Device::LED;\nmodule Board() {\n  net L, R;\n  L -- LED("X")%s -- R;\n}\n' "$2" > "$ends/main.weft"
+  rm -f "$ends/weft.lock"
+  got=$( (cd "$ends" && "$weft" ir) 2> "$tmp/log" | python3 -c '
+import json, sys
+for c in json.load(sys.stdin)["components"]:
+    if c["part"].startswith("LED"):
+        print(c["pins"]["1"], c["pins"]["2"])' )
+  if [ "$got" = "$3" ]; then ok "ends: $1"; else echo "want: $3, got: $got" >> "$tmp/log"; bad "ends: $1" "$tmp/log"; fi
+}
+ends_case "\`[A, K]\` puts the anode left" "[A, K]" "R L"
+ends_case "\`[K, A]\` puts the cathode left" "[K, A]" "L R"
+
+# ---- 3c2. a polarised part names its ends ----
+# checkfail NAME SOURCE WANT...: `weft check` must fail, and say every WANT.
+checkfail() {
+  local name=$1 src=$2
+  shift 2
+  local work="$tmp/ends/$name"
+  rm -rf "$work"; mkdir -p "$work"
+  printf '[package]\nname = "e"\nsource = "t.weft"\ntop = "Top"\n' > "$work/Weft.toml"
+  printf '%s\n' "$src" > "$work/t.weft"
+  if (cd "$work" && "$weft" check) > "$tmp/log" 2>&1; then
+    bad "ends: $name (it compiles)" "$tmp/log"; return
+  fi
+  local w
+  for w in "$@"; do
+    if ! grep -qF -- "$w" "$tmp/log"; then
+      echo "want: $w" >> "$tmp/log"; bad "ends: $name" "$tmp/log"; return
+    fi
+  done
+  ok "ends: $name"
+}
+checkfail naked 'use kicad::Device::LED;
+module Top() { net a, b; a -- LED("Y") -- b; }' \
+  '`LED` is polarised: name its ends, `LED[A, K]`'
+checkfail one_pin_twice 'use kicad::Device::LED;
+module Top() { net a, b; a -- LED("Y")[A, A] -- b; }' \
+  'both ends of `LED` are pin `A`'
+checkfail no_such_pin 'use kicad::Device::LED;
+module Top() { net a, b; a -- LED("Y")[X, K] -- b; }' \
+  '`LED` has no pin `X`; pins: K, A'
+checkfail alone 'use kicad::Device::LED;
+module Top() { LED("Y")[A, K]; }' \
+  '`[p, q]` names the two ends of a part in a chain'
+checkfail polarized_without_ends 'part X = kicad "Device:LED" { pin K = 1 : Passive; pin A = 2 : Passive; polarized = true; }
+module Top() { net a, b; a -- X() -- b; }' \
+  '`X` is polarized but declares no `ends`'
+checkfail ends_unknown_pin 'part X = kicad "Device:LED" { pin K = 1 : Passive; pin A = 2 : Passive; ends = (A, Q); }
+module Top() { net a, b; a -- X() -- b; }' \
+  '`X` has no pin `Q`; pins: K, A'
+
 # ---- 3d. every pin is used ----
 f="$root/tests/unconnected.weft"
 want=$(grep -n '// error$' "$f" | cut -d: -f1 | tr '\n' ' ')
@@ -657,6 +713,7 @@ else
   bad "tree-sitter: src/ is stale" "$tmp/log"
 fi
 ls "$root"/examples/*/*.weft "$root"/examples/*/*/*.weft "$root"/weft/std/*.weft "$root"/tests/lex/*.weft > "$tmp/ts-files"
+echo "$root/tests/chain_ops.weft" >> "$tmp/ts-files"   # `[p, q]`, and the `~`/`--` forms
 grep -v broken.weft "$tmp/ts-files" > "$tmp/ts-good"
 if (cd "$gram" && "$ts" parse --quiet --paths "$tmp/ts-good") > "$tmp/log" 2>&1; then
   ok "tree-sitter: grammar parses every source"

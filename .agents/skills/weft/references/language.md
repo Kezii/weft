@@ -15,6 +15,8 @@ part    := "part" IDENT "=" ("kicad" STRING | path) "{" pbody* "}"
 pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ":" Dir ";"     // PTOK: ident, number or string
          | "pins" PTOK ("," PTOK)* ":" Dir ";"
          | "iface" IDENT ":" path "=" "(" positional-or-named ")" ";"
+         | "ends" "=" "(" PTOK "," PTOK ")" ";"              // forward direction
+         | "polarized" "=" ("true" | "false") ";"
          | IDENT "=" value ";"                              // a field
 interface := "interface" IDENT "{" (IDENT (":" Dir)? ";")* "}"
 module  := "module" IDENT "(" (IDENT (":" path)? ",")* ")" "{" stmt* "}"
@@ -23,7 +25,8 @@ stmt    := "net" IDENT ("," IDENT)* (":" path)? ";"
          | IDENT "=" call ";"                               // instance
          | chain ";"
 chain   := elem (("--" | "~") elem)*
-elem    := "[" chain "]" | "(" node ("," node)+ ")" | IDENT ":" call | call | node
+elem    := "[" chain "]" | "(" node ("," node)+ ")" | IDENT ":" call ends? | call ends? | node
+ends    := "[" PTOK "," PTOK "]"                   // the two ends, the left one first
 call    := path "(" (value | IDENT "=" value) ,* ")"
 node    := IDENT ("." (IDENT | INT) | "[" STRING "]")*
 ```
@@ -52,6 +55,11 @@ the same name are an error only when that name is used (qualify or import explic
   and **`A + B` is not implemented**.
 - Fields are free-form text (`prefix`, `value`, `footprint`, `datasheet`, any name).
   A refinement may introduce a new field; instances can then set it by name.
+- `ends = (A, K)`: the two ends of a two-terminal, in its **forward direction**
+  (a diode: anode to cathode). Default: the order the pins are declared in. The
+  converter writes it for the symbols whose two pins are `A` and `K`.
+- `polarized = true`: this two-terminal may not go in a chain without naming its
+  ends there (no guessing at a polarity). Needs `ends`.
 - Dir (pin type): `In Out Io Od Oe Tri Passive PowerIn PowerOut Nc Free Unspecified`.
 - `iface name : Iface = (...)`: positional `("TX+", "TX-")` follows the interface's signal
   order; named `(scl = "SCL/OUT2", sda = "SDA/OUT1")`. Pin tokens may be pin names or numbers.
@@ -84,10 +92,15 @@ are reported once in diagnostics. Modules cannot appear inside a chain.
 | `a -- R(1k) -- b;` | parts in series; consecutive parts get an anonymous net (`_N1`) |
 | `a -- [C(1pF) -- GND] -- b;` | branch from the current node |
 | `a -- x: R(1k) -- b;` | named part inside a chain (`x.1` etc. usable afterwards) |
+| `a -- LED("Y")[A, K] -- b;` | a two-terminal with its ends named: `A` on the left, `K` on the right |
 | `(a, b) ~ iface;` | tuple of nets matched by position to a bundle |
 
 - Elements of `~`/`--` are nodes: net, port, `u.PIN`, `u.3`, `u["D+"]`, single signal
   `u.i2c.scl`, bundle `u.i2c`.
+- The ends of a two-terminal in a chain: `[p, q]` names them (pin names or numbers, like
+  `u.A` and `u.1`); without it the part's `ends` decide, else the pin order — and a
+  `polarized` part (every `A`/`K` diode, `Device:LED` included) is an error there:
+  "`LED` is polarised: name its ends, `LED[A, K]`".
 - `--`/`~` legality: `--` needs a part on one side (branches count as either); `~` rejects parts.
   Chains cannot end on a part. Parts in a chain must be 2-pin (`Q_NPN` → "has 3 pins: a chain needs a
   two-terminal part"): instantiate others by name and wire pins with `~`.

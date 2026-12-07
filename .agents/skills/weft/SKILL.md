@@ -78,6 +78,10 @@ Rules that matter (each is enforced by the compiler):
   `value`/`footprint`/`datasheet`/`ref`): `C(1uF, voltage = "25V")` is an error on a stock
   KiCad `C` unless a refinement declares `voltage`. Values are text: `4.7k`, `100nF`, `3.3V`,
   `1k5`, `"GREEN"`. There is no `R(10k 1%)`, no unit checking.
+- A polarised two-terminal (LED, diode) names its ends in a chain:
+  `VCC -- R(1k) -- LED("YELLOW")[A, K] -- GND;` — the pin on the left first. Bare
+  `LED(...)` in a chain is an error (*is polarised: name its ends*); without
+  `[p, q]` the part's `ends` or its pin order decide (fine for R, C).
 - Pins: `u.VCC`, `u.3` (pad number), `u["D+"]` (name not an identifier).
 - Name an instance to reach its pins: `u = Part(...);` or inline `x: Part(...)` in a chain.
 - Modules cannot sit in a chain: call them as statements, `Sub(a, b);` or `s = Sub(a, b);`.

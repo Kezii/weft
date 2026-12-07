@@ -44,6 +44,7 @@
 (net_declaration type: (path (identifier) @type .))
 (binding name: (identifier) @variable)
 (named_call name: (identifier) @variable)
+(named_call_ends name: (identifier) @variable)
 (call callee: (path (identifier) @constructor .))
 (named_argument name: (identifier) @property)
 (node base: (identifier) @variable)

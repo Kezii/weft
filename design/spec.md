@@ -435,9 +435,10 @@ u.VCC33 ~ v3v3 -- C(100nF) -- gnd;
 - A chain may not end on a two-terminal (its far end would be left floating).
 - `q: Npn(BC847)[c, e]`: a 3+ pin part in a chain, then `q.b ~ ...;` (not
   implemented).
-- A polarised two-terminal names its ends in the chain, `LED("YELLOW")[A, K]`:
-  the part's `ends` (§4.1) are only a default for the ones that are not
-  polarised (not implemented).
+- A two-terminal names its ends in the chain when it matters:
+  `LED("YELLOW")[A, K]` (the pin on the left, the pin on the right). Without
+  them the ends are the part's `ends` (§4.1), else the order the pins are
+  declared in; a `polarized` part has to name them.
 - `name: Part(...)` names an instance inside a chain (fixes its designator, §10).
 - `for` inside a chain expands repeated segments (not implemented).
 

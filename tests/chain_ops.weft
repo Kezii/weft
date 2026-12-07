@@ -1,9 +1,9 @@
 // `~` joins nets, `--` puts parts in series: tests/run.sh checks that the
 // lines ending in `// error` are rejected, and that the rest compiles alone.
-use kicad::Device::{R, C};
+use kicad::Device::{R, C, LED};
 
 module Main() {
-  net a, b, c, d, e, f, g;
+  net a, b, c, d, e, f, g, h, i;
   a ~ b;
   b ~ c -- R(1k) -- d;
   d -- [C(1nF) -- e] -- f;
@@ -13,4 +13,8 @@ module Main() {
   a ~ R(1k) ~ c;         // error
   a -- R(1k) ~ c;        // error
   a -- R(1k) -- b -- c;  // error
+  h -- LED("YELLOW")[A, K] -- i;
+  h -- LED("YELLOW")[K, A] -- i;
+  h -- LED("YELLOW")[2, 1] -- i;
+  h -- C(1nF)[1, 2] -- i;
 }

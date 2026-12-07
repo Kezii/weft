@@ -22,6 +22,8 @@
 //! pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ":" IDENT ";"
 //!          | "pins" PTOK ("," PTOK)* ":" IDENT ";"
 //!          | "iface" IDENT ":" path "=" "(" (PTOK ("," PTOK)* | IDENT "=" PTOK ("," ...)*) ")" ";"
+//!          | "ends" "=" "(" PTOK "," PTOK ")" ";"
+//!          | "polarized" "=" ("true" | "false") ";"
 //!          | IDENT "=" value ";"
 //! port    := IDENT (":" path)?              // typed: a part (component port) or an interface
 //! stmt    := "net" IDENT ("," IDENT)* (":" path)? ";"
@@ -29,7 +31,8 @@
 //!          | IDENT "=" call ";"
 //!          | chain ";"
 //! chain   := elem (("--" | "~") elem)*   (`~` between nodes, `--` next to a part)
-//! elem    := "[" chain "]" | "(" node ("," node)+ ")" | IDENT ":" call | call | node
+//! elem    := "[" chain "]" | "(" node ("," node)+ ")" | IDENT ":" call ends? | call ends? | node
+//! ends    := "[" PTOK "," PTOK "]"         // the pins that are the two ends, left first
 //! call    := path "(" (arg ("," arg)*)? ")"
 //! arg     := IDENT "=" value | value
 //! node    := IDENT ("." (IDENT | INT) | "[" STRING "]")*
@@ -267,6 +270,11 @@ pub struct PartDef {
     pub fields: Vec<(String, String)>,
     pub pins: Vec<PinDecl>,
     pub ifaces: Vec<IfaceDecl>,
+    /// `ends = (A, K)`: the two ends of a two-terminal, in its forward
+    /// direction. `None`: the order the pins are declared in.
+    pub ends: Option<Box<Ends>>,
+    /// `polarized = true`: it cannot go in a chain without naming its ends.
+    pub polarized: Option<bool>,
     pub loc: Loc,
     /// The closing `}`.
     pub end: Loc,
@@ -338,6 +346,17 @@ pub struct Call {
     pub loc: Loc,
     /// The closing `)`.
     pub end: Loc,
+    /// `Part(...)[p, q]`: which pins are its two ends, left one first. Only a
+    /// part placed in a chain takes ends. Boxed: it is two names.
+    pub ends: Option<Box<Ends>>,
+}
+
+/// The two ends of a two-terminal part, in the order the chain places them.
+#[derive(Debug, Clone)]
+pub struct Ends {
+    pub left: Name,
+    pub right: Name,
+    pub loc: Loc,
 }
 
 #[derive(Debug)]
@@ -670,13 +689,15 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
         let mut fields = Vec::new();
         let mut pins = Vec::new();
         let mut ifaces = Vec::new();
+        let mut ends = None;
+        let mut polarized = None;
         while !b.done() {
-            if let Err(e) = parse_part_entry(&mut b, &mut fields, &mut pins, &mut ifaces) {
+            if let Err(e) = parse_part_entry(&mut b, &mut fields, &mut pins, &mut ifaces, &mut ends, &mut polarized) {
                 errs.push(e);
                 b.skip_stmt();
             }
         }
-        return Ok(Item::Part(PartDef { name, base, fields, pins, ifaces, loc, end: b.end }));
+        return Ok(Item::Part(PartDef { name, base, fields, pins, ifaces, ends, polarized, loc, end: b.end }));
     }
     if c.is_kw("interface") {
         c.next();
@@ -840,8 +861,36 @@ fn parse_part_entry(
     fields: &mut Vec<(String, String)>,
     pins: &mut Vec<PinDecl>,
     ifaces: &mut Vec<IfaceDecl>,
+    ends: &mut Option<Box<Ends>>,
+    polarized: &mut Option<bool>,
 ) -> Result<()> {
-    if b.is_kw("pin") {
+    if b.is_kw("ends") && b.is_punct_at(1, '=') {
+        b.next();
+        b.next();
+        let loc = b.loc();
+        let (ts, end) = b.expect_group(Delim::Paren)?;
+        let mut m = b.sub(ts, end);
+        let left = parse_pin_tok(&mut m)?;
+        m.expect_punct(',')?;
+        let right = parse_pin_tok(&mut m)?;
+        if !m.done() {
+            return m.err(format!("expected `)`, found {}", m.describe()));
+        }
+        b.expect_punct(';')?;
+        *ends = Some(Box::new(Ends { left, right, loc }));
+    } else if b.is_kw("polarized") && b.is_punct_at(1, '=') {
+        b.next();
+        b.next();
+        let vloc = b.loc();
+        let v = b.expect_ident()?;
+        let flag = match v.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return Err(Error::at(&vloc, format!("`polarized` takes `true` or `false`, found `{v}`"))),
+        };
+        b.expect_punct(';')?;
+        *polarized = Some(flag);
+    } else if b.is_kw("pin") {
         b.next();
         let name = parse_pin_tok(b)?;
         b.expect_punct('=')?;
@@ -1046,12 +1095,36 @@ fn parse_elem(c: &mut Cursor) -> Result<Elem> {
     if c.is_ident_at(0) && c.is_punct_at(1, ':') && !c.is_path_sep_at(1) {
         let name = c.expect_name()?;
         c.next();
-        return Ok(Elem::Call(Some(name), parse_call(c)?));
+        let mut call = parse_call(c)?;
+        parse_ends(c, &mut call)?;
+        return Ok(Elem::Call(Some(name), call));
     }
     if c.is_call_ahead() {
-        return Ok(Elem::Call(None, parse_call(c)?));
+        let mut call = parse_call(c)?;
+        parse_ends(c, &mut call)?;
+        return Ok(Elem::Call(None, call));
     }
     Ok(Elem::Node(parse_node(c)?))
+}
+
+/// `[p, q]` after a call in a chain: the two pins that are its ends, the one
+/// on the left first. A part that does not declare its `ends` takes the order
+/// its pins are declared in; a `polarized` one has to say.
+fn parse_ends(c: &mut Cursor, call: &mut Call) -> Result<()> {
+    if !c.is_group_at(0, Delim::Bracket) {
+        return Ok(());
+    }
+    let loc = c.loc();
+    let (ts, end) = c.expect_group(Delim::Bracket)?;
+    let mut b = c.sub(ts, end);
+    let left = parse_pin_tok(&mut b)?;
+    b.expect_punct(',')?;
+    let right = parse_pin_tok(&mut b)?;
+    if !b.done() {
+        return b.err(format!("expected `]` after two pins, found {}", b.describe()));
+    }
+    call.ends = Some(Box::new(Ends { left, right, loc }));
+    Ok(())
 }
 
 fn parse_call(c: &mut Cursor) -> Result<Call> {
@@ -1073,7 +1146,7 @@ fn parse_call(c: &mut Cursor) -> Result<Call> {
             a.expect_punct(',')?;
         }
     }
-    Ok(Call { callee, args, loc, end: a.end })
+    Ok(Call { callee, args, loc, end: a.end, ends: None })
 }
 
 fn parse_value(c: &mut Cursor) -> Result<Value> {
@@ -1249,6 +1322,27 @@ mod tests {
     }
 
     #[test]
+    fn part_ends_and_polarized() {
+        // `ends` is the part's forward direction, `polarized` marks the ones
+        // that have to name their ends in a chain. Neither is a KiCad field.
+        let items = ok("part D = kicad \"Device:LED\" { pin K = 1 : Passive; pin A = 2 : Passive; polarized = true; ends = (A, K); }");
+        let p = the_part(&items);
+        let e = p.ends.as_ref().expect("ends");
+        assert_eq!((e.left.text.as_str(), e.right.text.as_str()), ("A", "K"));
+        assert_eq!(p.polarized, Some(true));
+        assert!(p.fields.is_empty());
+
+        // a refinement may override them, and `false` is a value too
+        let items = ok("part X = D { polarized = false; }");
+        assert_eq!(the_part(&items).polarized, Some(false));
+        assert!(the_part(&items).ends.is_none());
+
+        assert!(err("part D = kicad \"Device:LED\" { polarized = maybe; }").contains("takes `true` or `false`"));
+        assert!(err("part D = kicad \"Device:LED\" { ends = (A); }").contains("expected `,`"));
+        assert!(err("part D = kicad \"Device:LED\" { ends = (A, K, Q); }").contains("expected `)`"));
+    }
+
+    #[test]
     fn chains() {
         let items = ok("module M() { a ~ b; u.ch1 ~ u[\"D+\"]; a -- C(100nF) -- b; }");
         let m = the_module(&items);
@@ -1292,6 +1386,34 @@ mod tests {
         let c = the_chain(&m.body[1]);
         assert_eq!(c.elems.len(), 3);
         assert!(matches!(&c.elems[1], Elem::Branch(b) if b.elems.len() == 2));
+    }
+
+    #[test]
+    fn chain_ends() {
+        // `[p, q]`: the two pins that are the ends of a part in a chain, the
+        // one on the left first.
+        let items = ok("module M() { a -- LED(\"Y\")[A, K] -- b; x: R(1k)[1, 2] -- c; d -- C(1n) -- e; }");
+        let m = the_module(&items);
+        match &the_chain(&m.body[0]).elems[1] {
+            Elem::Call(None, call) => {
+                let e = call.ends.as_ref().expect("ends");
+                assert_eq!((e.left.text.as_str(), e.right.text.as_str()), ("A", "K"));
+            }
+            _ => panic!("expected a call"),
+        }
+        match &the_chain(&m.body[1]).elems[0] {
+            Elem::Call(Some(n), call) if n == "x" => {
+                let e = call.ends.as_ref().expect("ends");
+                assert_eq!((e.left.text.as_str(), e.right.text.as_str()), ("1", "2"));
+            }
+            _ => panic!("expected a named call"),
+        }
+        match &the_chain(&m.body[2]).elems[1] {
+            Elem::Call(_, call) => assert!(call.ends.is_none(), "no ends unless written"),
+            _ => panic!("expected a call"),
+        }
+        assert!(err("module M() { a -- C(1n)[1] -- b; }").contains("expected `,`"));
+        assert!(err("module M() { a -- C(1n)[1, 2, 3] -- b; }").contains("expected `]`"));
     }
 
     #[test]

@@ -72,6 +72,12 @@ def emit(lib, lib_id, out, name=None):
     width = max((len(tok(n)) for (n, _) in named), default=0)
     for (name, d), nums in named.items():
         out.write(f'  pin {tok(name):<{width}} = {", ".join(tok(n) for n in nums)} : {d};\n')
+    # A diode: two pins, named A and K. Its forward direction is A -> K, so a
+    # chain places it without guessing, and it has to name its ends there.
+    uniq = list(OrderedDict((p['number'], p) for p in pins).values())
+    if len(uniq) == 2 and {p['name'] for p in uniq} == {'A', 'K'}:
+        out.write('  polarized = true;\n')
+        out.write('  ends = (A, K);\n')
     out.write('}\n\n')
 
 

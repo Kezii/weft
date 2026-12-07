@@ -84,6 +84,11 @@ pub struct Part {
     pub ifaces: Vec<PartIface>,
     /// Composition chain, root first: [Device::R, usb_c::R0402].
     pub lineage: Vec<DefId>,
+    /// The two ends of a two-terminal, in its forward direction. `None`: the
+    /// order the pins are declared in.
+    pub ends: Option<(String, String)>,
+    /// A polarised two-terminal must name its ends in a chain.
+    pub polarized: bool,
 }
 
 impl Part {
@@ -95,6 +100,31 @@ impl Part {
         match self.fields.iter_mut().find(|(f, _)| f == k) {
             Some(slot) => slot.1 = v.to_string(),
             None => self.fields.push((k.to_string(), v.to_string())),
+        }
+    }
+
+    /// A pin as the source would write it: its name, or its number.
+    fn pin_label(&self, number: &str) -> String {
+        let ident = |s: &str| {
+            let mut c = s.chars();
+            c.next().is_some_and(|c| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+        };
+        match self.pins.iter().find(|p| p.number == number).and_then(|p| p.name.as_deref()) {
+            Some(n) if ident(n) => n.to_string(),
+            Some(n) => format!("\"{n}\""),
+            None => number.to_string(),
+        }
+    }
+
+    /// The two ends, as pin numbers: what the part declares, or the order its
+    /// pins are written in.
+    pub fn ends_or_pins(&self) -> Option<(String, String)> {
+        if let Some((a, b)) = &self.ends {
+            return Some((a.clone(), b.clone()));
+        }
+        match self.pins.as_slice() {
+            [a, b] => Some((a.number.clone(), b.number.clone())),
+            _ => None,
         }
     }
 
@@ -327,6 +357,15 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
     Ok(defs)
 }
 
+/// The one pin a name or number refers to: `ends = (A, K)`, `[A, K]`.
+fn one_pin(part: &Part, n: &Name) -> Result<String> {
+    match part.lookup(&n.text).as_slice() {
+        [number] => Ok(number.clone()),
+        [] => Err(Error::at(&n.loc, format!("`{}` has no pin `{n}`; pins: {}", part.name, part.pin_names()))),
+        _ => Err(Error::at(&n.loc, format!("`{n}` is several pins of `{}`: an end is one pin", part.name))),
+    }
+}
+
 fn resolve_part(id: &DefId, raw: &HashMap<DefId, &PartDef>, defs: &mut Defs, stack: &mut Vec<DefId>) -> Result<Rc<Part>> {
     if let Some(p) = defs.parts.get(id) {
         return Ok(p.clone());
@@ -348,6 +387,8 @@ fn resolve_part(id: &DefId, raw: &HashMap<DefId, &PartDef>, defs: &mut Defs, sta
                 pins: Vec::new(),
                 ifaces: Vec::new(),
                 lineage: Vec::new(),
+                ends: None,
+                polarized: false,
             }
         }
         PartBase::Part(path) => {
@@ -418,6 +459,20 @@ fn resolve_part(id: &DefId, raw: &HashMap<DefId, &PartDef>, defs: &mut Defs, sta
             return Err(Error::at(&decl.loc, format!("`{}` already has a pin or interface named `{}`", part.name, decl.name)));
         }
         part.ifaces.push(PartIface { name: decl.name.to_string(), iface: iid, pins });
+    }
+    if let Some(e) = &def.ends {
+        let left = one_pin(&part, &e.left)?;
+        let right = one_pin(&part, &e.right)?;
+        if left == right {
+            return Err(Error::at(&e.right.loc, format!("`ends` names pin `{}` twice", e.right)));
+        }
+        part.ends = Some((left, right));
+    }
+    if let Some(p) = def.polarized {
+        part.polarized = p;
+    }
+    if part.polarized && part.ends.is_none() {
+        return Err(Error::at(&def.loc, format!("`{}` is polarized but declares no `ends`", def.name)));
     }
     let rc = Rc::new(part);
     defs.parts.insert(id.clone(), Rc::clone(&rc));
@@ -771,6 +826,12 @@ impl<'a> Elab<'a> {
             }
             Stmt::Chain(ch) => {
                 if let [Elem::Call(name, call)] = ch.elems.as_slice() {
+                    if let Some(e) = &call.ends {
+                        return Err(Error::at(
+                            &e.loc,
+                            "`[p, q]` names the two ends of a part in a chain; this call is alone in its statement",
+                        ));
+                    }
                     let b = self.call(call, name.as_ref().map(|n| n.as_str()), scope)?;
                     if let Some(n) = name {
                         scope.binds.insert(n.to_string(), b);
@@ -1232,8 +1293,37 @@ impl<'a> Elab<'a> {
                             format!("`{}` has {} pins: a chain needs a two-terminal part", show(&call.callee), nums.len()),
                         ));
                     }
-                    let a = self.pin_net(ci, &nums[0]);
-                    let b = self.pin_net(ci, &nums[1]);
+                    // The ends: named in the chain, or the part's forward
+                    // direction. A polarised part has to say.
+                    let ends = match &call.ends {
+                        Some(e) => {
+                            let left = one_pin(&self.comps[ci].part, &e.left)?;
+                            let right = one_pin(&self.comps[ci].part, &e.right)?;
+                            if left == right {
+                                return Err(Error::at(&e.loc, format!("both ends of `{}` are pin `{}`", show(&call.callee), e.left)));
+                            }
+                            (left, right)
+                        }
+                        None => {
+                            let part = &self.comps[ci].part;
+                            let forward = part.ends_or_pins().unwrap_or_default();
+                            if part.polarized {
+                                return Err(Error::at(
+                                    &call.loc,
+                                    format!(
+                                        "`{}` is polarised: name its ends, `{}[{}, {}]`",
+                                        show(&call.callee),
+                                        show(&call.callee),
+                                        part.pin_label(&forward.0),
+                                        part.pin_label(&forward.1)
+                                    ),
+                                ));
+                            }
+                            forward
+                        }
+                    };
+                    let a = self.pin_net(ci, &ends.0);
+                    let b = self.pin_net(ci, &ends.1);
                     if let Some(c) = cur {
                         self.nets.union(c, a);
                     }
@@ -1703,7 +1793,7 @@ impl OutComp {
 }
 
 impl Design {
-    /// IR version 0 (see ARCHITECTURE.md).
+    /// IR version 0 (see `.agents/skills/weft-dev/SKILL.md`).
     pub fn to_json(&self) -> String {
         let list = |v: Vec<String>| v.join(", ");
         let mut out = format!(

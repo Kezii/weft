@@ -43,7 +43,8 @@ pin NoConnect = Pin { dir = Nc; }
 
 // ---- common abstract parts ----
 
-// Two-terminal: usable in chains. `polarized` forbids implicit reversal.
+// Two-terminal: usable in chains. A `polarized` one must name its ends there
+// (spec §7); for the others `ends` is the default direction.
 part TwoTerminal {
   ends      : (pin, pin);
   polarized : bool = false;

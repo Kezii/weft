@@ -348,6 +348,14 @@
               },
               {
                 "type": "SYMBOL",
+                "name": "ends_declaration"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "polarized_declaration"
+              },
+              {
+                "type": "SYMBOL",
                 "name": "field_assignment"
               }
             ]
@@ -621,6 +629,76 @@
         {
           "type": "SYMBOL",
           "name": "_pin"
+        }
+      ]
+    },
+    "ends_declaration": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "ends"
+        },
+        {
+          "type": "STRING",
+          "value": "="
+        },
+        {
+          "type": "STRING",
+          "value": "("
+        },
+        {
+          "type": "FIELD",
+          "name": "left",
+          "content": {
+            "type": "SYMBOL",
+            "name": "_pin"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": ","
+        },
+        {
+          "type": "FIELD",
+          "name": "right",
+          "content": {
+            "type": "SYMBOL",
+            "name": "_pin"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": ")"
+        },
+        {
+          "type": "STRING",
+          "value": ";"
+        }
+      ]
+    },
+    "polarized_declaration": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "polarized"
+        },
+        {
+          "type": "STRING",
+          "value": "="
+        },
+        {
+          "type": "FIELD",
+          "name": "value",
+          "content": {
+            "type": "SYMBOL",
+            "name": "identifier"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": ";"
         }
       ]
     },
@@ -1156,6 +1234,14 @@
         },
         {
           "type": "SYMBOL",
+          "name": "named_call_ends"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "call_ends"
+        },
+        {
+          "type": "SYMBOL",
           "name": "named_call"
         },
         {
@@ -1165,6 +1251,77 @@
         {
           "type": "SYMBOL",
           "name": "node"
+        }
+      ]
+    },
+    "call_ends": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "SYMBOL",
+          "name": "call"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "ends"
+        }
+      ]
+    },
+    "named_call_ends": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "FIELD",
+          "name": "name",
+          "content": {
+            "type": "SYMBOL",
+            "name": "identifier"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": ":"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "call"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "ends"
+        }
+      ]
+    },
+    "ends": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "["
+        },
+        {
+          "type": "FIELD",
+          "name": "left",
+          "content": {
+            "type": "SYMBOL",
+            "name": "_pin"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": ","
+        },
+        {
+          "type": "FIELD",
+          "name": "right",
+          "content": {
+            "type": "SYMBOL",
+            "name": "_pin"
+          }
+        },
+        {
+          "type": "STRING",
+          "value": "]"
         }
       ]
     },

@@ -49,7 +49,8 @@ module.exports = grammar({
         field('body', $.part_body),
       ),
     kicad_symbol: ($) => seq('kicad', $.string),
-    part_body: ($) => seq('{', repeat(choice($.pin_declaration, $.pins_declaration, $.iface_declaration, $.field_assignment)), '}'),
+    part_body: ($) =>
+      seq('{', repeat(choice($.pin_declaration, $.pins_declaration, $.iface_declaration, $.ends_declaration, $.polarized_declaration, $.field_assignment)), '}'),
     pin_declaration: ($) =>
       seq('pin', field('name', $._pin), '=', commaSep1($._pin), ':', field('direction', $.direction), ';'),
     pins_declaration: ($) => seq('pins', commaSep1($._pin), ':', field('direction', $.direction), ';'),
@@ -66,6 +67,8 @@ module.exports = grammar({
         ';',
       ),
     signal_mapping: ($) => seq(field('signal', $.identifier), '=', $._pin),
+    ends_declaration: ($) => seq('ends', '=', '(', field('left', $._pin), ',', field('right', $._pin), ')', ';'),
+    polarized_declaration: ($) => seq('polarized', '=', field('value', $.identifier), ';'),
     field_assignment: ($) => seq(field('name', choice($.identifier, $.string)), '=', field('value', $._value), ';'),
     _pin: ($) => choice(alias($.identifier, $.pin_name), alias($.string, $.pin_name), alias($.number, $.pin_name)),
     direction: ($) => $.identifier,
@@ -92,7 +95,11 @@ module.exports = grammar({
     chain_statement: ($) => seq($.chain, ';'),
 
     chain: ($) => seq($._element, repeat(seq(choice('--', '~'), $._element))),
-    _element: ($) => choice($.branch, $.tuple, $.named_call, $.call, $.node),
+    _element: ($) => choice($.branch, $.tuple, $.named_call_ends, $.call_ends, $.named_call, $.call, $.node),
+    // `Part(...)[p, q]`: the two ends of a two-terminal, the left one first
+    call_ends: ($) => seq($.call, $.ends),
+    named_call_ends: ($) => seq(field('name', $.identifier), ':', $.call, $.ends),
+    ends: ($) => seq('[', field('left', $._pin), ',', field('right', $._pin), ']'),
     branch: ($) => seq('[', $.chain, ']'),
     tuple: ($) => seq('(', $.node, ',', commaSep1($.node), ')'),
     named_call: ($) => seq(field('name', $.identifier), ':', $.call),

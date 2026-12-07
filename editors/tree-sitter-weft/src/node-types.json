@@ -196,6 +196,25 @@
     }
   },
   {
+    "type": "call_ends",
+    "named": true,
+    "fields": {},
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "call",
+          "named": true
+        },
+        {
+          "type": "ends",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "chain",
     "named": true,
     "fields": {},
@@ -212,7 +231,15 @@
           "named": true
         },
         {
+          "type": "call_ends",
+          "named": true
+        },
+        {
           "type": "named_call",
+          "named": true
+        },
+        {
+          "type": "named_call_ends",
           "named": true
         },
         {
@@ -254,6 +281,58 @@
           "named": true
         }
       ]
+    }
+  },
+  {
+    "type": "ends",
+    "named": true,
+    "fields": {
+      "left": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "pin_name",
+            "named": true
+          }
+        ]
+      },
+      "right": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "pin_name",
+            "named": true
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "ends_declaration",
+    "named": true,
+    "fields": {
+      "left": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "pin_name",
+            "named": true
+          }
+        ]
+      },
+      "right": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "pin_name",
+            "named": true
+          }
+        ]
+      }
     }
   },
   {
@@ -488,6 +567,36 @@
     }
   },
   {
+    "type": "named_call_ends",
+    "named": true,
+    "fields": {
+      "name": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "call",
+          "named": true
+        },
+        {
+          "type": "ends",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "nc_statement",
     "named": true,
     "fields": {},
@@ -586,6 +695,10 @@
       "required": false,
       "types": [
         {
+          "type": "ends_declaration",
+          "named": true
+        },
+        {
           "type": "field_assignment",
           "named": true
         },
@@ -599,6 +712,10 @@
         },
         {
           "type": "pins_declaration",
+          "named": true
+        },
+        {
+          "type": "polarized_declaration",
           "named": true
         }
       ]
@@ -738,6 +855,22 @@
           "named": true
         }
       ]
+    }
+  },
+  {
+    "type": "polarized_declaration",
+    "named": true,
+    "fields": {
+      "value": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "identifier",
+            "named": true
+          }
+        ]
+      }
     }
   },
   {
@@ -1044,6 +1177,10 @@
     "named": false
   },
   {
+    "type": "ends",
+    "named": false
+  },
+  {
     "type": "escape_sequence",
     "named": true
   },
@@ -1098,6 +1235,10 @@
   },
   {
     "type": "pins",
+    "named": false
+  },
+  {
+    "type": "polarized",
     "named": false
   },
   {
