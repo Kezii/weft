@@ -12,14 +12,14 @@ module Board() {
 
   // power: LDO from VBUS, an LED on each rail
   ldo = AMS1117_3_3();
-  ldo.VI ~ VBUS;
-  ldo.VO ~ V3V3;
+  ldo.VI ~ VBUS -- C(1uF) -- GND;
+  ldo.VO ~ V3V3 -- C(22uF) -- GND;
   ldo.GND ~ GND;
-  VBUS -- C(1uF) -- GND;
-  V3V3 -- C(22uF) -- GND;
+
   vbus_led = LED("GREEN");
   VBUS -- R(1k) -- vbus_led.A;
   vbus_led.K ~ GND;
+  
   v3v3_led = LED("YELLOW");
   V3V3 -- R(1k) -- v3v3_led.A;
   v3v3_led.K ~ GND;
