@@ -1,7 +1,7 @@
 # weft — design
 
 The design of the full language. The implemented subset (v0) and the
-repository layout are in `../ARCHITECTURE.md`.
+repository layout are in `../.agents/skills/weft-dev/SKILL.md`.
 
 | file | content |
 |------|---------|

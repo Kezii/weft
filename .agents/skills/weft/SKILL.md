@@ -15,6 +15,9 @@ Only what the compiler (v0) accepts is documented here. `design/spec.md` and
 `net X "name" : power(..)`, `periph`, `package`, ...): **do not copy syntax from
 them**. For anything not covered below see `references/language.md`.
 
+Changing the compiler, the Python scripts, the tests or the repository layout
+is a different job: the `weft-dev` skill.
+
 ## Workflow
 
 1. `weft new NAME` creates `NAME/Weft.toml` + `NAME/main.weft` (or write them by hand).

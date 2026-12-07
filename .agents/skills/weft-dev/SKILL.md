@@ -1,10 +1,19 @@
-# ARCHITECTURE
+---
+name: weft-dev
+description: Work on the weft repository itself — the crate layout, the Rust/Python/kicad-cli boundary, the IR JSON, weft.lock, Weft.toml, the global $WEFT_HOME directory, and the build and test workflow (cargo build, tests/run.sh, adding an example from a real schematic, grammar changes across parse.rs, the tree-sitter grammar and the spec). Use when changing the weft compiler, its embedded scripts, tests, examples or docs. Writing a schematic in the language instead is the `weft` skill.
+---
+
+# weft — the repository
 
 weft: electrical schematics written as code (`.weft`), compiled to KiCad.
-This file explains how the repository is organised and how to work in it.
+This page explains how the repository is organised and how to work in it.
 Keep it up to date with every structural change.
 
 All repository content (docs, comments, error messages, examples) is in English.
+
+Writing a `.weft` schematic — the language, parts and pins, `weft check`
+errors, `bom.weft` usage — is the `weft` skill, whose `references/language.md`
+is the verified v0 reference. This page stops at the compiler and the repo.
 
 ## Idea
 
@@ -51,7 +60,7 @@ Two ways to use it:
 | `weft/py/` | all KiCad I/O, in Python (standard library only), embedded in the binary with `include_str!` |
 | `weft/py/sexpr.py` | KiCad S-expression parser/printer |
 | `weft/py/symlib.py` | symbol resolution (`Lib:Sym`), `extends` flattening, pins |
-| `weft/py/kicad2weft.py` | KiCad symbols → `part` definitions |
+| `weft/py/kicad2weft.py` | KiCad symbols → `part` definitions; writes `polarized`/`ends` for the symbols whose two pins are `A` and `K` |
 | `weft/py/ir2sch.py` | IR → `.kicad_sch` (labels, hierarchical labels; `--sheet`: unannotated, UUIDs by identity); never overwrites a schematic weft did not generate |
 | `weft/py/netlist.py` | reads a `kicadsexpr` netlist |
 | `weft/py/netdiff.py` | netlist comparison up to designators and net names |
@@ -63,6 +72,7 @@ Two ways to use it:
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |
 | `design/` | full language design (draft: v0 implements a subset), notes |
+| `.agents/skills/` | this skill, and the `weft` language skill |
 | `tools/` | dev utilities: `rustlex.sh` (rustc token check), `tree-sitter.sh` (pinned CLI), `dump_pins.py` |
 
 ## Boundaries
@@ -157,7 +167,8 @@ A subset of `design/spec.md`:
   `use kicad::Device::*;`, `use std::iface::DiffPair;`, `use a::b;` for
   `a/b.weft`; segments that are not identifiers are strings (`kicad::"74xx"`).
   Glob clashes are errors only when the clashing name is used.
-- `part X = kicad "Lib:Sym" { pin NAME = NUM, ... : Dir; pins NUM, ... : Dir; field = value; }`
+- `part X = kicad "Lib:Sym" { pin NAME = NUM, ... : Dir; pins NUM, ... : Dir; ends = (A, K);
+  polarized = true; field = value; }`
 - `part Y = X { field = value; iface tx : DiffPair = ("TX+", "TX-"); }`
   (composition with a single base; it may add interfaces, not pins)
 - `interface I { sig; sig : Dir; }`: signal bundles (spec §6.0); directions
@@ -167,7 +178,8 @@ A subset of `design/spec.md`:
   `<port>_<signal>` hierarchical labels
 - statements: `net a, b;`, `net x : Iface;`, `nc x.P, ...;`, `name = Call(...);`, chains
 - chains: `a -- R(1k) -- b ~ c;`, branches `[ ... ]`, `name: Part(...)`,
-  tuples `(a, b)`; a chain with bundles runs once per signal
+  tuples `(a, b)`, ends by name `a -- LED("Y")[A, K] -- b` (a polarised
+  two-terminal must name them); a chain with bundles runs once per signal
 - pins: `u.NAME`, `u.3`, `u["D+"]`, `u.tx1` (part interface), `u.tx1.p`;
   a name with several pins (VBUS) joins them all
 - part arguments: one positional (the value) and fields by name

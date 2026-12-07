@@ -1,7 +1,7 @@
 # weft — language specification (draft 0.3)
 
 File extension `.weft`. This is the design of the full language; the compiler
-implements a subset (v0), listed in `ARCHITECTURE.md`. Nothing here is frozen:
+implements a subset (v0), listed in `.agents/skills/weft-dev/SKILL.md`. Nothing here is frozen:
 real use cases that do not fit reopen the design. Open questions and
 unimplemented parts are tracked as project issues.
 
@@ -433,9 +433,11 @@ u.VCC33 ~ v3v3 -- C(100nF) -- gnd;
 - A new name in a chain creates a local net; a net with a single connection is
   an error, so typos do not pass.
 - A chain may not end on a two-terminal (its far end would be left floating).
-- `rev X` reverses a polarised two-terminal (not implemented).
 - `q: Npn(BC847)[c, e]`: a 3+ pin part in a chain, then `q.b ~ ...;` (not
   implemented).
+- A polarised two-terminal names its ends in the chain, `LED("YELLOW")[A, K]`:
+  the part's `ends` (§4.1) are only a default for the ones that are not
+  polarised (not implemented).
 - `name: Part(...)` names an instance inside a chain (fixes its designator, §10).
 - `for` inside a chain expands repeated segments (not implemented).
 

@@ -123,8 +123,8 @@ needs `footprint`); BOM entry applying to nothing; `weft.lock`
 additions/removals (designator changes).
 
 If a check is wrong for a real design, do not hack the netlist: fix the symbol's pin type via a
-local library, or report it (the language is meant to evolve: ARCHITECTURE.md, "language design is
-always open").
+local library, or report it (the language is meant to evolve: `.agents/skills/weft-dev/SKILL.md`,
+"The language design is always open").
 
 ## Designators
 
@@ -170,7 +170,7 @@ scripts and build outputs (`target/<name>-<fingerprint>/`).
 
 ## Not implemented (in the draft spec only)
 
-`A + B` composition, field types / `?` optional / ranges / tolerances, `||` parallel, `rev`,
+`A + B` composition, field types / `?` optional / ranges / tolerances, `||` parallel,
 modules or 3+-pin parts in chains, `for`/`if`, `pub`, `net N "name" : power(..)`, `die/package`,
 `periph` / pinmux / `@` maps, `~?` and `.bonded`, interface roles/topologies/`require`,
 voltage and rating checks, `board { }`, `weft!` Rust macro, per-instance DNP (variants). If a design needs one
