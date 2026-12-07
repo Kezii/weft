@@ -317,7 +317,7 @@ send('textDocument/didChange', {'textDocument': {'uri': usb.as_uri(), 'version':
 send('textDocument/documentSymbol', {'textDocument': {'uri': usb.as_uri()}}, request=True)
 syms = response()
 names = [x['name'] for x in syms]
-port = next(x for x in syms if x['name'] == 'UsbCPort')
+port = next(x for x in syms if x['name'] == 'Root')
 check('document symbols', names[:3] == ['Smf5v0a', 'UsbC', 'Tpd4e05'] and 'Esd2Pairs' in names
       and {'VBUS', 'j', 'mux', 'host_tx'} <= {c['name'] for c in port['children']}, names)
 
@@ -377,7 +377,7 @@ send('textDocument/didClose', {'textDocument': {'uri': bomf.as_uri()}})
 import shutil, tempfile
 
 proj = pathlib.Path(tempfile.mkdtemp(prefix='weft-lsp-')).resolve()
-(proj / 'Weft.toml').write_text('[package]\nname = "t"\nsource = "t.weft"\ntop = "Main"\n')
+(proj / 'Weft.toml').write_text('[package]\nname = "t"\nsource = "t.weft"\n')
 main = proj / 't.weft'
 bomp = proj / 'bom.weft'
 version = 100
@@ -431,7 +431,7 @@ send('textDocument/didOpen', {'textDocument': {'uri': main.as_uri(), 'languageId
 diagnostics(main)
 
 # A: a project without a BOM file: the fix creates bom.weft
-src = 'use kicad::Device::{R, C};\n\nmodule Main() {\n  a -- R(10k) -- b;\n  b -- C(100nF) -- c;\n  c -- R(10k) -- a;\n}\n'
+src = 'use kicad::Device::{R, C};\n\nmodule Root() {\n  a -- R(10k) -- b;\n  b -- C(100nF) -- c;\n  c -- R(10k) -- a;\n}\n'
 ds, acts = recheck(main, src)
 miss = [d for d in ds if 'required' in d['message']]
 check('code action: groups without a required field are reported with data', len(miss) == 2 and all('data' in d for d in miss), ds)
@@ -467,37 +467,42 @@ check('code action: the new entry is flagged until filled, the C entry is not',
 bomp.unlink()
 
 # B: a name that is not defined: one action per file that defines it
-src = '// a design\n\nmodule Main() {\n  a -- R(10k) -- b;\n}\n'
+src = '// a design\n\nmodule Root() {\n  a -- R(10k) -- b;\n}\n'
 ds, acts = recheck(main, src)
 check('code action: an undefined name carries data', len(ds) == 1 and 'is not defined' in ds[0]['message'] and 'data' in ds[0], ds)
 fix = next((a for a in acts if a['title'] == 'Import `R` from `kicad::Device`'), None)
 check('code action: import from a converted library', fix is not None, [a['title'] for a in acts])
 files = apply_edit(fix['edit'], {main: src})
-check('code action: the use goes after the leading comment', files[main].startswith('// a design\n\nuse kicad::Device::R;\n\nmodule Main()'), files[main])
+check('code action: the use goes after the leading comment', files[main].startswith('// a design\n\nuse kicad::Device::R;\n\nmodule Root()'), files[main])
 ds, _ = recheck(main, files[main])
 check('code action: the name is defined after the fix', not any('is not defined' in d['message'] for d in ds), ds)
 
 # B: after existing uses; a project file, the standard library, a namespace
 (proj / 'lib.weft').write_text('part Cap = kicad "Device:C";\n')
-src = 'use kicad::Device::R;\nuse std::iface;\n\nmodule Main() {\n  a -- R(10k) -- b;\n  b -- Cap(100nF) -- c;\n}\n'
+src = 'use kicad::Device::R;\nuse std::iface;\n\nmodule Root() {\n  a -- R(10k) -- b;\n  b -- Cap(100nF) -- c;\n}\n'
 ds, acts = recheck(main, src)
 titles = {a['title']: a for a in acts}
 check('code action: a part of another project file', 'Import `Cap` from `lib`' in titles, list(titles))
 files = apply_edit(titles['Import `Cap` from `lib`']['edit'], {main: src})
 check('code action: a new use follows the last one', files[main].startswith('use kicad::Device::R;\nuse std::iface;\nuse lib::Cap;\n\nmodule'), files[main])
-src = 'use kicad::Device::R;\n\nmodule Main(x: DiffPair) {\n  a -- R(10k) -- b;\n}\n'
+src = 'use kicad::Device::R;\n\nmodule Root(x: DiffPair) {\n  a -- R(10k) -- b;\n}\n'
 ds, acts = recheck(main, src)
 fix = next((a for a in acts if a['title'] == 'Import `DiffPair` from `std::iface`'), None)
 check('code action: an item of the standard library', fix is not None, [a['title'] for a in acts])
 files = apply_edit(fix['edit'], {main: src})
 check('code action: a new use after the last one', files[main].startswith('use kicad::Device::R;\nuse std::iface::DiffPair;\n\nmodule'), files[main])
-src = 'use kicad::Device::{R};\n\nmodule Main() {\n  a -- R(10k) -- b;\n  c = Device::C(1u);\n}\n'
+src = 'use kicad::Device::{R};\n\nmodule Root() {\n  a -- R(10k) -- b;\n  c = Device::C(1u);\n}\n'
 ds, acts = recheck(main, src)
 fix = next((a for a in acts if a['title'] == 'Add `use kicad::Device;`'), None)
 check('code action: an unknown namespace', fix is not None, [(d['message'], [a['title'] for a in acts]) for d in ds])
 files = apply_edit(fix['edit'], {main: src})
 ds, _ = recheck(main, files[main])
 check('code action: the namespace is known after the fix', not any('namespace' in d['message'] for d in ds), ds)
+# C: a module nothing calls is dead code: a warning, not an error
+dead = 'use kicad::Device::R;\n\nmodule Root() {\n  net A, B;\n  A -- R(10k) -- B;\n}\n\nmodule Spare() {\n  net C, D;\n  C -- R(10k) -- D;\n}\n'
+ds, _ = recheck(main, dead)
+check('dead code: a module no entry point reaches is a warning',
+      any(d.get('severity') == 2 and 'module `Spare` is dead code' in d['message'] and d['range']['start']['line'] == 7 for d in ds), ds)
 send('textDocument/didClose', {'textDocument': {'uri': main.as_uri()}})
 
 send('shutdown', None, request=True)

@@ -4,7 +4,6 @@
 //! [package]
 //! name     = "usb_c"
 //! source   = "usb_c.weft"            # default: main.weft
-//! top      = "UsbCPort"              # default: Main, else the last module of the source file
 //! symbols  = ["../usb_c.kicad_sch"]  # extra symbol sources (.kicad_sym / .kicad_sch)
 //! out      = "../board/usb_c.kicad_sch"  # default: <target>/<name>.kicad_sch (target is under $WEFT_HOME)
 //! ref_base = 300                     # designators start at R301, C301, ...
@@ -35,8 +34,11 @@
 //! build` writes the top module to `out`, for pcbnew, with designators kept in
 //! weft.lock. With `[sheets]`, KiCad owns the project: each listed module is
 //! written, flattened, to its file, with provisional designators, and KiCad
-//! annotates it where it is placed. The top is then built only if `top` or
-//! `out` is set.
+//! annotates it where it is placed. The top is then built only if `out` is set.
+//!
+//! The top module is the one called `Root`, in the source file: there is no
+//! other way to pick it (`weft build --top MODULE` for a file built on its
+//! own). A source file without `Root` does not compile.
 
 use crate::parse::Error;
 use serde::Deserialize;
@@ -87,7 +89,6 @@ pub struct Package {
     pub name: String,
     #[serde(default = "default_source")]
     pub source: String,
-    pub top: Option<String>,
     #[serde(default)]
     pub symbols: Vec<String>,
     pub out: Option<String>,
@@ -109,7 +110,6 @@ pub struct Test {
     pub name: String,
     pub reference: String,
     pub source: Option<String>,
-    pub top: Option<String>,
     #[serde(default)]
     pub names: bool,
     #[serde(default)]
@@ -173,9 +173,9 @@ impl Project {
     }
 
     /// Whether `weft build` writes the top module: always without `[sheets]`,
-    /// with them only if `top` or `out` asks for it.
+    /// with them only if `out` asks for it.
     pub fn builds_top(&self) -> bool {
-        self.m.sheets.is_empty() || self.m.package.top.is_some() || self.m.package.out.is_some()
+        self.m.sheets.is_empty() || self.m.package.out.is_some()
     }
 
     pub fn bom(&self) -> crate::bom::Config {

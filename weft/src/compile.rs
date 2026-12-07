@@ -56,7 +56,6 @@ impl ParseCache {
 }
 
 /// Compile options that come from the project.
-#[derive(Default)]
 pub struct Options {
     /// Local KiCad libraries: nickname -> .kicad_sym. They win over global
     /// libraries with the same nickname.
@@ -73,6 +72,25 @@ pub struct Options {
     /// Parsed generated files, shared between the compilations of a session:
     /// the language server keeps one across keystrokes.
     pub cache: ParseCache,
+    /// The project's other entry points: the modules `[sheets]` writes. Modules
+    /// no entry point reaches are dead code, and this is how they are warned:
+    /// `None` does not warn (the per-sheet compilations of a project, so that
+    /// each dead module is reported once).
+    pub entries: Option<Vec<String>>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            libs: BTreeMap::new(),
+            ref_base: 0,
+            bom: None,
+            lock: None,
+            overlay: HashMap::new(),
+            cache: ParseCache::default(),
+            entries: Some(Vec::new()),
+        }
+    }
 }
 
 struct Loader<'a> {
@@ -252,21 +270,16 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
         return Err(Error::many(errs));
     }
     let defs = elab::collect(&files)?;
-    let top = match top {
-        Some(t) => t.to_string(),
-        None if defs.has_local_module("Main") => "Main".to_string(),
-        None => files[0]
-            .items
-            .iter()
-            .rev()
-            .find_map(|i| match i {
-                Item::Module(m) => Some(m.name.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| Error::bare("no module to compile (set `top`)"))?
-            .to_string(),
+    // The top module is `Root`: named, never guessed.
+    let (top, given) = match top {
+        Some(t) => (t.to_string(), true),
+        None => ("Root".to_string(), false),
     };
-    let top_id = defs.top(&top)?;
+    let top_id = match defs.top(&top) {
+        Ok(id) => id,
+        Err(e) if given => return Err(e),
+        Err(_) => return Err(defs.no_top()),
+    };
     let mut e = elab::Elab::new(&defs);
     e.ref_base = opts.ref_base;
     if let Some(cfg) = &opts.lock {
@@ -274,6 +287,16 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
     }
     e.top(&top_id)?;
     let mut d = e.finish(&top)?;
+    // Modules no entry point reaches: dead code, and a warning each. Silent
+    // when `entries` is `None`: a project's per-sheet compilations would
+    // report the same list once per sheet.
+    if let Some(entries) = &opts.entries {
+        let mut roots = vec![top_id.clone()];
+        roots.extend(entries.iter().filter_map(|n| defs.entry(n)));
+        for m in defs.dead_modules(&roots) {
+            d.warnings.push(Error::at(&m.loc, format!("module `{}` is dead code: nothing calls it", m.name)));
+        }
+    }
     if let Some(cfg) = &opts.bom {
         crate::bom::apply(&mut d, &defs, &files, bom_file, cfg)?;
     }

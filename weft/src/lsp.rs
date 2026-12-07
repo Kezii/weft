@@ -4,7 +4,8 @@
 //! check` would on disk (unsaved text included). A file reached from its
 //! project's main source is checked through the whole project, so errors that
 //! depend on how it is used show up too; any other file is checked on its own.
-//! Warnings (BOM) are shown too. Nothing is written (no weft.lock).
+//! Warnings (BOM, modules nothing uses: dead code) are shown too. Nothing is
+//! written (no weft.lock).
 //!
 //! Code actions (a missing `use`, BOM entries for parts that lack a required
 //! field): see `fixes.rs`; the diagnostics carry what to fix as `data`.
@@ -72,8 +73,6 @@ struct Server {
 }
 
 /// A project's main source and top module.
-type Main = (PathBuf, Option<String>);
-
 /// A request that fails with a message for the user (rename refused, ...).
 struct Failed(String);
 
@@ -183,8 +182,8 @@ impl Server {
 
     /// Options for compiling `path` as the language server does (unsaved
     /// buffers; lock and BOM read, never written), and its project's main
-    /// source and top module.
-    fn project(&self, path: &Path) -> (Options, Option<PathBuf>, Option<Main>) {
+    /// source.
+    fn project(&self, path: &Path) -> (Options, Option<PathBuf>, Option<PathBuf>) {
         let mut opts = Options { overlay: self.docs.clone(), cache: self.cache.clone(), ..Default::default() };
         let Some(p) = path.parent().and_then(|d| Project::find_from(d.to_path_buf()).ok()) else {
             return (opts, None, None);
@@ -194,9 +193,12 @@ impl Server {
         let bom = p.bom();
         opts.bom = Some(bom.clone());
         opts.lock = Some(crate::lock::Config { path: p.path("weft.lock"), write: false });
+        // the modules [sheets] writes are entry points too: what no entry
+        // point reaches is dead code
+        opts.entries = Some(p.m.sheets.keys().cloned().collect());
         let main = p.path(&p.m.package.source);
         let main = main.canonicalize().unwrap_or(main);
-        (opts, Some(bom.path), Some((main, p.m.package.top.clone())))
+        (opts, Some(bom.path), Some(main))
     }
 
     /// Context for ide.rs at a position: (ctx parts) or None if the file is unknown.
@@ -397,7 +399,7 @@ impl Server {
         open.sort();
         files.extend(open);
         for f in files {
-            if let (opts, _, Some((m, _))) = self.project(&f)
+            if let (opts, _, Some(m)) = self.project(&f)
                 && !mains.iter().any(|(_, x)| *x == m)
             {
                 mains.push((opts, m));
@@ -436,10 +438,10 @@ impl Server {
     fn inlay_hints(&mut self, p: InlayHintParams) -> Option<Vec<InlayHint>> {
         let path = path_of(&p.text_document.uri)?;
         let (opts, _, main) = self.project(&path);
-        let (main, top) = main.filter(|(m, _)| self.reaches(m, &path, &opts)).unwrap_or((path.clone(), None));
+        let main = main.filter(|m| self.reaches(m, &path, &opts)).unwrap_or_else(|| path.clone());
         let fresh = matches!(&self.hints, Some((g, m, _)) if *g == self.generation && *m == main);
         if !fresh {
-            let h = nav::designators(&main, top.as_deref(), &opts);
+            let h = nav::designators(&main, &opts);
             self.hints = Some((self.generation, main, h));
         }
         let text = self.text(&path);
@@ -471,7 +473,7 @@ impl Server {
         let uri = p.text_document.uri;
         let path = path_of(&uri)?;
         let (opts, bom, main) = self.project(&path);
-        let root = main.as_ref().map_or(path.clone(), |(m, _)| m.clone()).parent()?.to_path_buf();
+        let root = main.as_ref().map_or(path.clone(), |m| m.clone()).parent()?.to_path_buf();
         let bom = bom.map(|b| b.canonicalize().unwrap_or(b));
         let mut except: Vec<PathBuf> = vec![path.clone()];
         except.extend(bom.clone());
@@ -617,8 +619,8 @@ impl Server {
     fn diagnose(&mut self, path: &Path) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
         let (opts, bom, main) = self.project(path);
         let mut result = None;
-        if let Some((main, top)) = &main {
-            let (seen, r) = compile::check(main, top.as_deref(), &opts);
+        if let Some(main) = &main {
+            let (seen, r) = compile::check(main, None, &opts);
             if seen.iter().any(|s| s == path) {
                 result = Some((seen, r));
             }

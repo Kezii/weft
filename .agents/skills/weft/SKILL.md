@@ -48,7 +48,7 @@ module Divider(top, mid, gnd) {          // ports: nets
   top -- R(33k) -- mid -- R(10k) -- gnd; // chain: `--` puts a part in series
 }
 
-module Board(VBUS, GND, bus: I2c) {      // top module: ports become sheet pins
+module Root(VBUS, GND, bus: I2c) {       // top module: ports become sheet pins
   net V3V3;                              // declare a net (also OK with one connection)
   u = Ch32h417();                        // named instance: u.PIN, u.3, u["D+"]
   u.VDD33 ~ V3V3;                        // `~` joins nodes on one net
@@ -84,6 +84,9 @@ Rules that matter (each is enforced by the compiler):
   `[p, q]` the part's `ends` or its pin order decide (fine for R, C).
 - Pins: `u.VCC`, `u.3` (pad number), `u["D+"]` (name not an identifier).
 - Name an instance to reach its pins: `u = Part(...);` or inline `x: Part(...)` in a chain.
+- The module compiled is `Root`, by name: a file without it does not compile (`weft build
+  FILE.weft -o OUT.kicad_sch --top MODULE` builds another one). A module that no entry point
+  reaches is dead code: `weft check` and the LSP warn, with its definition line.
 - Modules cannot sit in a chain: call them as statements, `Sub(a, b);` or `s = Sub(a, b);`.
   Ports accept a net, a pin (`u.EN`), a tuple, a component (typed `u: Part`) or a bundle.
 - Interface bundles: a chain containing a bundle is repeated once per signal; a single net

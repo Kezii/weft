@@ -129,7 +129,8 @@ mutate "$usb" usb_c.weft usb_c.bom_new_group  differ        's/R(910k)/R(1M)/'
 # the unchanged source as the reference.
 dcdc="$tmp/dcdc_pure/dcdc"
 rm -rf "$tmp/dcdc_pure"; mkdir -p "$tmp/dcdc_pure"; cp -r "$root/examples/kicad_project_integration/dcdc" "$dcdc"
-printf '[package]\nname = "dcdc"\nsource = "dcdc.weft"\ntop = "Buck"\nref_base = 200\n\n[[test]]\nname = "unchanged"\nreference = "../reference.kicad_sch"\n' > "$dcdc/Weft.toml"
+printf '[package]\nname = "dcdc"\nsource = "dcdc.weft"\nref_base = 200\n\n[[test]]\nname = "unchanged"\nreference = "../reference.kicad_sch"\n' > "$dcdc/Weft.toml"
+sed -i 's/^module Buck(/module Root(/' "$dcdc/dcdc.weft"
 if (cd "$dcdc" && "$weft" build -o ../reference.kicad_sch && "$weft" test) > "$tmp/log" 2>&1; then
   ok "dcdc: the copy where weft is the schematic builds and passes its test"
 else
@@ -140,6 +141,32 @@ mutate "$dcdc" dcdc.weft dcdc.missing_boot    compile_error 's/u.VBST -- C(100nF
 mutate "$dcdc" dcdc.weft dcdc.inputs_only     compile_error 's/  VIN -- R(100k) -- u.EN;//; s/Feedback(VOUT, u.VFB, GND);/u.VFB ~ u.EN;/'
 mutate "$dcdc" dcdc.weft dcdc.two_outputs     compile_error 's/  u.SW -- L(4.7uH) -- VOUT;/  u.SW -- L(4.7uH) -- VOUT;\n  u2 = TPS563200();\n  u2.SW ~ u.SW;/'
 mutate "$dcdc" dcdc.weft dcdc.nc_connected    compile_error 's/^use kicad::Regulator_Switching::TPS563200;/&\nuse kicad::Comparator::LM319;/; s/^  u.GND ~ GND;/&\n  cmp = LM319();\n  cmp.NC ~ GND;/'
+
+# ---- 2c. the top module is `Root`: named, never guessed ----
+top="$tmp/top"; rm -rf "$top"; mkdir -p "$top"
+printf '[package]\nname = "top"\nsource = "t.weft"\n' > "$top/Weft.toml"
+printf 'use kicad::Device::R;\nmodule Board(a, b) {\n  a -- R(1k) -- b;\n}\n' > "$top/t.weft"
+if (cd "$top" && "$weft" build -o "$tmp/top.kicad_sch") > "$tmp/log" 2>&1; then
+  bad "top: a file without \`Root\` does not compile (it did)" "$tmp/log"
+elif [ -f "$tmp/top.kicad_sch" ] || ! grep -q 'no `Root` module: the top module must be called `Root`' "$tmp/log"; then
+  bad "top: a file without \`Root\` does not compile" "$tmp/log"
+else
+  ok "top: a file without \`Root\` does not compile"
+fi
+printf '[package]\nname = "top"\nsource = "t.weft"\ntop = "Board"\n' > "$top/Weft.toml"
+if (cd "$top" && "$weft" check) > "$tmp/log" 2>&1 || ! grep -q 'unknown field `top`' "$tmp/log"; then
+  bad "top: \`top =\` is not a setting any more (it was accepted)" "$tmp/log"
+else
+  ok "top: \`top =\` is not a setting any more"
+fi
+printf '[package]\nname = "top"\nsource = "t.weft"\n' > "$top/Weft.toml"
+printf 'use kicad::Device::R;\nmodule Root(a, b) {\n  a -- R(1k) -- b;\n}\n\nmodule Spare(a, b) {\n  a -- R(2k) -- b;\n}\n' > "$top/t.weft"
+if (cd "$top" && "$weft" check) > "$tmp/log" 2>&1 &&
+   grep -q 't.weft:6:1: warning: module `Spare` is dead code: nothing calls it' "$tmp/log"; then
+  ok "dead code: a module no entry point reaches is a warning"
+else
+  bad "dead code: a module no entry point reaches is a warning" "$tmp/log"
+fi
 
 # ---- 3. weft.lock and the BOM ----
 # The committed lock is up to date.
@@ -181,8 +208,8 @@ else
 fi
 # `fitted = false` (DNP): marked in the table, left out of the JLCPCB assembly BOM
 dwork="$tmp/dnp"; rm -rf "$dwork"; mkdir -p "$dwork"
-printf '[package]\nname = "t"\nsource = "t.weft"\ntop = "Top"\n[bom]\nrequired = ["footprint", "LCSC"]\n' > "$dwork/Weft.toml"
-printf 'part R = kicad "Device:R" { prefix = "R"; pins 1, 2 : Passive; }\npart C = kicad "Device:C" { prefix = "C"; pins 1, 2 : Passive; }\nmodule Top() {\n  net A, B;\n  A -- R(1k) -- B;  A -- C(1u) -- B;\n}\n' > "$dwork/t.weft"
+printf '[package]\nname = "t"\nsource = "t.weft"\n[bom]\nrequired = ["footprint", "LCSC"]\n' > "$dwork/Weft.toml"
+printf 'part R = kicad "Device:R" { prefix = "R"; pins 1, 2 : Passive; }\npart C = kicad "Device:C" { prefix = "C"; pins 1, 2 : Passive; }\nmodule Root() {\n  net A, B;\n  A -- R(1k) -- B;  A -- C(1u) -- B;\n}\n' > "$dwork/t.weft"
 printf 'use t::{R, C};\nbom {\n  R     { fitted = false; footprint = "F"; }\n  C(1u) { footprint = "F"; LCSC = "x"; }\n}\n' > "$dwork/bom.weft"
 if (cd "$dwork" && "$weft" bom -o out.csv && "$weft" bom --format jlcpcb -o jlc.csv) > "$tmp/log" 2>&1 &&
    grep -q 'part,value,qty,refs,footprint,LCSC,fitted' "$dwork/out.csv" &&
@@ -250,8 +277,8 @@ part C0805X = C0805 { }'
 bomx() {
   local name=$1 want_rc=$2 src=$3 bomtxt=$4; shift 4
   local work="$tmp/bomx/$name"; rm -rf "$work"; mkdir -p "$work"
-  printf '[package]\nname = "t"\nsource = "t.weft"\ntop = "Top"\n%s\n' "$BOMX_TOML" > "$work/Weft.toml"
-  printf '%s\nmodule Top() {\n  net A, B;\n%s\n}\n' "$bomx_parts" "$src" > "$work/t.weft"
+  printf '[package]\nname = "t"\nsource = "t.weft"\n%s\n' "$BOMX_TOML" > "$work/Weft.toml"
+  printf '%s\nmodule Root() {\n  net A, B;\n%s\n}\n' "$bomx_parts" "$src" > "$work/t.weft"
   printf '%s\n' "$bomtxt" > "$work/${BOMX_FILE:-bom.weft}"
   (cd "$work" && "$weft" bom -o out.csv; echo "exit=$?"; cat out.csv 2>/dev/null) > "$tmp/log" 2>&1
   local good=1 w
@@ -592,9 +619,9 @@ fi
 # The ends of a two-terminal: `[A, K]` says which pin is on the left. The pin
 # numbering of Device:LED is K = 1, A = 2, so the two orders must disagree.
 ends="$tmp/ends"; rm -rf "$ends"; mkdir -p "$ends"
-printf '[package]\nname = "ends"\nsource = "main.weft"\ntop = "Board"\n' > "$ends/Weft.toml"
+printf '[package]\nname = "ends"\nsource = "main.weft"\n' > "$ends/Weft.toml"
 ends_case() {
-  printf 'use kicad::Device::LED;\nmodule Board() {\n  net L, R;\n  L -- LED("X")%s -- R;\n}\n' "$2" > "$ends/main.weft"
+  printf 'use kicad::Device::LED;\nmodule Root() {\n  net L, R;\n  L -- LED("X")%s -- R;\n}\n' "$2" > "$ends/main.weft"
   rm -f "$ends/weft.lock"
   got=$( (cd "$ends" && "$weft" ir) 2> "$tmp/log" | python3 -c '
 import json, sys
@@ -613,7 +640,7 @@ checkfail() {
   shift 2
   local work="$tmp/ends/$name"
   rm -rf "$work"; mkdir -p "$work"
-  printf '[package]\nname = "e"\nsource = "t.weft"\ntop = "Top"\n' > "$work/Weft.toml"
+  printf '[package]\nname = "e"\nsource = "t.weft"\n' > "$work/Weft.toml"
   printf '%s\n' "$src" > "$work/t.weft"
   if (cd "$work" && "$weft" check) > "$tmp/log" 2>&1; then
     bad "ends: $name (it compiles)" "$tmp/log"; return
@@ -627,22 +654,22 @@ checkfail() {
   ok "ends: $name"
 }
 checkfail naked 'use kicad::Device::LED;
-module Top() { net a, b; a -- LED("Y") -- b; }' \
+module Root() { net a, b; a -- LED("Y") -- b; }' \
   '`LED` is polarised: name its ends, `LED[A, K]`'
 checkfail one_pin_twice 'use kicad::Device::LED;
-module Top() { net a, b; a -- LED("Y")[A, A] -- b; }' \
+module Root() { net a, b; a -- LED("Y")[A, A] -- b; }' \
   'both ends of `LED` are pin `A`'
 checkfail no_such_pin 'use kicad::Device::LED;
-module Top() { net a, b; a -- LED("Y")[X, K] -- b; }' \
+module Root() { net a, b; a -- LED("Y")[X, K] -- b; }' \
   '`LED` has no pin `X`; pins: K, A'
 checkfail alone 'use kicad::Device::LED;
-module Top() { LED("Y")[A, K]; }' \
+module Root() { LED("Y")[A, K]; }' \
   '`[p, q]` names the two ends of a part in a chain'
 checkfail polarized_without_ends 'part X = kicad "Device:LED" { pin K = 1 : Passive; pin A = 2 : Passive; polarized = true; }
-module Top() { net a, b; a -- X() -- b; }' \
+module Root() { net a, b; a -- X() -- b; }' \
   '`X` is polarized but declares no `ends`'
 checkfail ends_unknown_pin 'part X = kicad "Device:LED" { pin K = 1 : Passive; pin A = 2 : Passive; ends = (A, Q); }
-module Top() { net a, b; a -- X() -- b; }' \
+module Root() { net a, b; a -- X() -- b; }' \
   '`X` has no pin `Q`; pins: K, A'
 
 # ---- 3d. every pin is used ----
@@ -679,7 +706,7 @@ if command -v rustc > /dev/null; then
   while IFS= read -r v; do
     case "$v" in ''|'#'*) continue ;; esac
     nlex=$((nlex + 1))
-    printf 'part X = kicad "Device:R" {\n  f = %s;\n  pins 1, 2 : Passive;\n}\nmodule Main() {}\n' "$v" > "$tmp/lex/c.weft"
+    printf 'part X = kicad "Device:R" {\n  f = %s;\n  pins 1, 2 : Passive;\n}\nmodule Root() {}\n' "$v" > "$tmp/lex/c.weft"
     if "$root/tools/rustlex.sh" "$tmp/lex/c.weft" > /dev/null 2>&1; then r=ok; else r=error; fi
     if "$weft" check "$tmp/lex/c.weft" > /dev/null 2>&1; then w=ok; else w=error; fi
     [ "$r" = "$w" ] || badlex="$badlex $v(rustc:$r,weft:$w)"
@@ -738,7 +765,7 @@ if [ "$1" = "--libs" ]; then
     n=$((n + 1))
     mkdir -p "$tmp/lib"
     cp "$f" "$tmp/lib/lib.weft"
-    printf 'use lib;\nmodule Main() {}\n' > "$tmp/lib/main.weft"
+    printf 'use lib;\nmodule Root() {}\n' > "$tmp/lib/main.weft"
     if ! "$weft" check "$tmp/lib/main.weft" > "$tmp/log" 2>&1; then
       nfail=$((nfail + 1)); echo "      $(basename "$f"): $(head -1 "$tmp/log")"
     fi

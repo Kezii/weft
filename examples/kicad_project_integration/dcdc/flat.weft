@@ -1,13 +1,13 @@
 // flat.weft — the same board (root + two copies of the sheet) written
 // entirely in weft: what the project would be with weft as the schematic
-// (`weft build flat.weft --top Board -o board.kicad_sch`).
+// (`weft build flat.weft -o board.kicad_sch`).
 
 use dcdc::Buck;
 use kicad::Connector_Generic::Conn_01x02;
 
 part Header2 = Conn_01x02 { footprint = "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical"; }
 
-module Board() {
+module Root() {
   net VIN, VOUT, VOUT_AUX, GND;
   j1 = Header2("VIN 12V");
   j2 = Header2("VOUT 3V3");

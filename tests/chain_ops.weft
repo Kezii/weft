@@ -2,7 +2,7 @@
 // lines ending in `// error` are rejected, and that the rest compiles alone.
 use kicad::Device::{R, C, LED};
 
-module Main() {
+module Root() {
   net a, b, c, d, e, f, g, h, i;
   a ~ b;
   b ~ c -- R(1k) -- d;

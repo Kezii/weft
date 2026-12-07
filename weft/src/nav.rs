@@ -39,7 +39,7 @@ pub fn generated(p: &Path) -> bool {
 /// Loads the project from its main source (else the file alone), with the
 /// editor's buffers, and calls `f` with the index of ctx's file.
 fn with_project<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile], usize) -> R) -> Option<R> {
-    let mut starts: Vec<PathBuf> = ctx.main.iter().map(|(m, _)| m.clone()).collect();
+    let mut starts: Vec<PathBuf> = ctx.main.iter().cloned().collect();
     starts.push(ctx.path.to_path_buf());
     let mut overlays = vec![ctx.opts.overlay.clone()];
     if let Some(g) = ctx.last_good {
@@ -180,8 +180,8 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
     }
 
     // check the result, and carry designators over
-    let Some((main, top)) = &ctx.main else { return Ok(edits) };
-    let Ok(before) = compile::design(main, top.as_deref(), ctx.opts) else {
+    let Some(main) = &ctx.main else { return Ok(edits) };
+    let Ok(before) = compile::design(main, None, ctx.opts) else {
         return Ok(edits); // nothing to compare with: a plain textual rename
     };
     let after_opts = Options {
@@ -191,8 +191,9 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
         bom: ctx.opts.bom.clone(),
         cache: ctx.opts.cache.clone(),
         overlay,
+        entries: None,
     };
-    let after = compile::design(main, top.as_deref(), &after_opts)
+    let after = compile::design(main, None, &after_opts)
         .map_err(|e| format!("renaming `{}` to `{new}` would break the design: {}", r.name, e.msg))?;
     if !same_circuit(&before, &after) {
         return Err(format!("renaming `{}` to `{new}` would change the circuit: is `{new}` already used there?", r.name));
@@ -522,9 +523,9 @@ pub struct Hint {
 
 /// Designators per file, as the next build assigns them (weft.lock read, not
 /// written). A call inside a module used n times creates n components.
-pub fn designators(main: &Path, top: Option<&str>, opts: &Options) -> HashMap<PathBuf, Vec<Hint>> {
+pub fn designators(main: &Path, opts: &Options) -> HashMap<PathBuf, Vec<Hint>> {
     let mut out: HashMap<PathBuf, Vec<Hint>> = HashMap::new();
-    let Ok(d) = compile::design(main, top, opts) else { return out };
+    let Ok(d) = compile::design(main, None, opts) else { return out };
     let mut at: BTreeMap<(PathBuf, usize, usize), Vec<String>> = BTreeMap::new();
     // after the `)` of the call
     for c in &d.comps {

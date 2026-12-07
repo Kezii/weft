@@ -79,7 +79,7 @@ module Hd3ss3220Config(u: Hd3ss3220, vbus, v3v3, v1v8, gnd) {
 // Ports are what leaves the sheet: supplies and the host-side SuperSpeed pairs
 // (after the mux). In KiCad they become sheet pins host_tx_p, host_tx_n, ...
 
-module UsbCPort(V3V3, V1V8, GND, host_tx: DiffPair, host_rx: DiffPair) {
+module Root(V3V3, V1V8, GND, host_tx: DiffPair, host_rx: DiffPair) {
   net VBUS;
   j = UsbC();
   mux = Hd3ss3220();

@@ -43,6 +43,10 @@ USAGE
   weft lib path                    print the global directory
   weft lsp                         language server (stdio), for editors: see editors/
 
+The module compiled is the one called `Root`, in the project's source file
+(nothing is guessed: no `Root`, no build; `--top MODULE` picks another one).
+A module nothing calls is dead code: check warns.
+
 In source files, `use kicad::Device;` loads a converted KiCad library and
 converts it on first use. Project-local libraries come from [libs] in
 Weft.toml and from the project's sym-lib-table.
@@ -167,14 +171,24 @@ fn netdiff(a: &Path, b: &Path, extra: &[&str]) -> Result<bool, Error> {
 
 /// Options for a module of `[sheets]`: no weft.lock, KiCad annotates.
 fn sheet_opts(p: &Project) -> Result<Options, Error> {
-    Ok(Options { lock: None, ref_base: 0, ..project_opts(p, false)? })
+    // `entries: None`: the compilation of a project already warned about the
+    // modules no sheet (and no top) uses.
+    Ok(Options { lock: None, ref_base: 0, entries: None, ..project_opts(p, false)? })
 }
 
 /// `write`: update weft.lock (build, check) or only read it.
 fn project_opts(p: &Project, write: bool) -> Result<Options, Error> {
     let bom = p.bom();
     let lock = lock::Config { path: p.path("weft.lock"), write };
-    Ok(Options { libs: p.libs()?, ref_base: p.m.package.ref_base, bom: Some(bom), lock: Some(lock), ..Default::default() })
+    let entries: Vec<String> = p.sheets().into_iter().map(|(m, _)| m).collect();
+    Ok(Options {
+        libs: p.libs()?,
+        ref_base: p.m.package.ref_base,
+        bom: Some(bom),
+        lock: Some(lock),
+        entries: Some(entries),
+        ..Default::default()
+    })
 }
 
 fn run(mut args: Args) -> Result<bool, Error> {
@@ -198,9 +212,9 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 &format!(
                     "[package]\nname = \"{name}\"\nsource = \"main.weft\"\n\
                      # Inside a KiCad project, modules written as sheets for KiCad to place\n\
-                     # and annotate (then no top is built unless `top` or `out` is set).\n\
+                     # and annotate (then no top is built unless `out` is set).\n\
                      # [sheets]\n\
-                     # Main = \"../{name}.kicad_sch\"\n\n\
+                     # Buck = \"../{name}.kicad_sch\"\n\n\
                      # Footprints and other manufacturing fields go in bom.weft; `weft bom`\n\
                      # exports the table and fails if a component lacks a required field.\n\
                      # [bom]\n# required = [\"footprint\", \"LCSC\"]\n\n\
@@ -210,7 +224,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
             write(
                 &dir.join("main.weft"),
                 "use kicad::Device::{R, C};\n\n\
-                 module Main(VCC, GND) {\n  VCC -- C(100nF) -- GND;\n  VCC -- R(10k) -- mid -- R(10k) -- GND;\n}\n",
+                 module Root(VCC, GND) {\n  VCC -- C(100nF) -- GND;\n  VCC -- R(10k) -- mid -- R(10k) -- GND;\n}\n",
             )?;
             println!("created {name}/ (Weft.toml, main.weft)");
         }
@@ -241,11 +255,12 @@ fn run(mut args: Args) -> Result<bool, Error> {
                     let mut symbols = p.symbol_sources()?;
                     symbols.extend(syms);
                     let target = p.target();
-                    if p.builds_top() || top.is_some() || out.is_some() {
+                    let built = p.builds_top() || top.is_some() || out.is_some();
+                    if built {
                         let out = out.map(PathBuf::from).unwrap_or_else(|| p.out());
                         build(&Build {
                             src: p.path(&p.m.package.source),
-                            top: top.or(p.m.package.top.clone()),
+                            top: top.clone(),
                             opts: project_opts(&p, true)?,
                             symbols: symbols.clone(),
                             out: out.clone(),
@@ -254,11 +269,18 @@ fn run(mut args: Args) -> Result<bool, Error> {
                         })?;
                         println!("   wrote {}", out.display());
                     }
-                    for (module, file) in p.sheets() {
+                    let sheets = p.sheets();
+                    // with [sheets] only, the first sheet reports the dead modules
+                    let mut report = !built;
+                    for (module, file) in &sheets {
+                        let mut opts = sheet_opts(&p)?;
+                        if std::mem::take(&mut report) {
+                            opts.entries = Some(sheets.iter().map(|(m, _)| m.clone()).collect());
+                        }
                         build(&Build {
                             src: p.path(&p.m.package.source),
-                            top: Some(module),
-                            opts: sheet_opts(&p)?,
+                            top: Some(module.clone()),
+                            opts,
                             symbols: symbols.clone(),
                             out: file.clone(),
                             sheet: true,
@@ -277,12 +299,13 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 Some(s) => (PathBuf::from(s), top, Options::default()),
                 None => {
                     let p = Project::find()?;
-                    (p.path(&p.m.package.source), top.or(p.m.package.top.clone()), project_opts(&p, cmd == "check")?)
+                    (p.path(&p.m.package.source), top, project_opts(&p, cmd == "check")?)
                 }
             };
             args.done()?;
             let project = if from_project { Some(Project::find()?) } else { None };
-            if project.as_ref().is_none_or(|p| p.builds_top() || top.is_some() || cmd == "ir") {
+            let built = project.as_ref().is_none_or(|p| p.builds_top() || top.is_some() || cmd == "ir");
+            if built {
                 let d = compile::compile(&src, top.as_deref(), &opts)?;
                 if cmd == "ir" {
                     print!("{}", d.to_json());
@@ -291,8 +314,15 @@ fn run(mut args: Args) -> Result<bool, Error> {
             }
             // the modules of [sheets], each on its own
             if let Some(p) = &project {
-                for (module, _) in p.sheets() {
-                    compile::compile(&src, Some(&module), &sheet_opts(p)?)?;
+                let sheets: Vec<String> = p.sheets().into_iter().map(|(m, _)| m).collect();
+                // with [sheets] only, the first sheet reports the dead modules
+                let mut report = !built;
+                for module in &sheets {
+                    let mut opts = sheet_opts(p)?;
+                    if std::mem::take(&mut report) {
+                        opts.entries = Some(sheets.clone());
+                    }
+                    compile::compile(&src, Some(module), &opts)?;
                 }
             }
             println!("   ok {}", src.display());
@@ -314,7 +344,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 ));
             }
             let opts = project_opts(&p, false)?;
-            let d = compile::compile(&p.path(&p.m.package.source), p.m.package.top.as_deref(), &opts)?;
+            let d = compile::compile(&p.path(&p.m.package.source), None, &opts)?;
             if !d.bom_missing.is_empty() {
                 let n = d.bom_missing.len();
                 return Err(Error::bare(format!("BOM not exported: {n} group(s) without a required field (see the warnings above)")));
@@ -345,7 +375,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                     .and_then(|opts| {
                         build(&Build {
                             src: p.path(t.source.as_deref().unwrap_or(&p.m.package.source)),
-                            top: t.top.clone().or(p.m.package.top.clone()),
+                            top: None,
                             opts,
                             symbols: p.symbol_sources()?,
                             out: out.clone(),

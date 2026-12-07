@@ -536,16 +536,17 @@ Undeclared nets are named as in §8 (net names).
 
 ## 11. Project and board
 
-Project settings live in `Weft.toml` (see `weft/src/manifest.rs`): source,
-top module, output path, designator base, modules written as sheets for a
-KiCad project (`[sheets]`: unannotated, KiCad numbers them, no `weft.lock`),
-local libraries, tests against reference schematics.
+Project settings live in `Weft.toml` (see `weft/src/manifest.rs`): source (the
+top module is the one called `Root`: named, never guessed), output path,
+designator base, modules written as sheets for a KiCad project (`[sheets]`:
+unannotated, KiCad numbers them, no `weft.lock`), local libraries, tests against
+reference schematics.
 
 Board-level settings (not implemented):
 
 ```
 board Demo {
-  top    = Main();
+  top    = Root();
   layers = 4;
   netclass rf50 { impedance = 50Ω; interfaces = [Rf50]; }
 }

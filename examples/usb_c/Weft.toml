@@ -1,7 +1,6 @@
 [package]
 name   = "usb_c"
 source = "usb_c.weft"
-top    = "UsbCPort"
 
 # easyeda2kicad output lives in the project, like in a KiCad project.
 [libs]

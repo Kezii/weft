@@ -16,7 +16,7 @@ module Sub(x, gnd) {
   w = U(); w.A ~ x; w.GND ~ gnd;                       // error
 }
 
-module Main() {
+module Root() {
   net a, b, gnd;
   u1 = U(); u1.A ~ a; u1.B ~ b; u1.GND ~ gnd; u1["D+"] ~ a;
   u2 = U(); u2.A ~ a; u2.B ~ b; u2.GND ~ gnd; nc u2["D+"];

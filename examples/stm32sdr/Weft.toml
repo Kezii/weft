@@ -1,7 +1,6 @@
 [package]
 name   = "stm32sdr"
 source = "stm32sdr.weft"
-top    = "Board"
 
 # Project-local KiCad libraries: easyeda2kicad output, and the symbols this
 # board uses from the CDFER JLCPCB library (trimmed to those symbols, so the

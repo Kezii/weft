@@ -3,6 +3,7 @@
 
 use crate::parse::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -220,14 +221,59 @@ impl<'a> Defs<'a> {
         Ok(id)
     }
 
-    /// The top module, looked up in the main file (index 0).
-    pub fn top(&self, name: &str) -> Result<DefId> {
-        let loc = Loc { file: self.files[0].path.as_str().into(), line: 1, col: 1 };
-        self.resolve_kind(0, &[name.to_string()], Kind::Module, &loc).map_err(|_| Error::bare(format!("top module `{name}` not found")))
+    /// The top of a file: where an error about the file as a whole points.
+    fn file_loc(&self, i: usize) -> Loc {
+        Loc { file: self.files[i].path.as_str().into(), line: 1, col: 1 }
     }
 
-    pub fn has_local_module(&self, name: &str) -> bool {
-        self.locals[0].get(name) == Some(&Kind::Module)
+    /// The top module, looked up in the main file (index 0).
+    pub fn top(&self, name: &str) -> Result<DefId> {
+        self.resolve_kind(0, &[name.to_string()], Kind::Module, &self.file_loc(0))
+            .map_err(|_| Error::bare(format!("top module `{name}` not found")))
+    }
+
+    /// The error for a source file whose top module is missing: the message
+    /// points at the top of the file, where `Root` should be written.
+    pub fn no_top(&self) -> Error {
+        Error::at(&self.file_loc(0), "no `Root` module: the top module must be called `Root`")
+    }
+
+    /// Resolves another entry point (a `[sheets]` module) in the main file.
+    /// `None` when it does not resolve: its own compilation reports that.
+    pub fn entry(&self, name: &str) -> Option<DefId> {
+        let (id, kind) = self.resolve(0, &[name.to_string()], &self.file_loc(0)).ok()?;
+        (kind == Kind::Module).then_some(id)
+    }
+
+    /// The modules of the project's own files that no entry point reaches:
+    /// dead code. The body of a module names the modules it instantiates, so
+    /// the graph is walked from `roots`. Converted KiCad libraries and the
+    /// standard library are left out: they hold master definitions.
+    pub fn dead_modules(&self, roots: &[DefId]) -> Vec<&'a ModuleDef> {
+        let mut live: BTreeSet<DefId> = BTreeSet::new();
+        let mut queue: Vec<DefId> = roots.to_vec();
+        while let Some(id) = queue.pop() {
+            if !live.insert(id.clone()) {
+                continue;
+            }
+            let Some(m) = self.modules.get(&id) else { continue };
+            for call in module_calls(&m.body) {
+                if let Ok((to, Kind::Module)) = self.resolve(id.0, &call.callee, &call.loc)
+                    && !live.contains(&to)
+                {
+                    queue.push(to);
+                }
+            }
+        }
+        let mut dead: Vec<&'a ModuleDef> = Vec::new();
+        for (id, m) in &self.modules {
+            if live.contains(id) || crate::home::generated(Path::new(&self.files[id.0].path)) {
+                continue;
+            }
+            dead.push(m);
+        }
+        dead.sort_by(|a, b| (&a.loc.file, a.loc.line, a.loc.col).cmp(&(&b.loc.file, b.loc.line, b.loc.col)));
+        dead
     }
 
     // ---- queries for the language server
@@ -303,6 +349,29 @@ impl<'a> Defs<'a> {
             })
             .collect()
     }
+}
+
+/// The calls a module body makes, parts and modules alike: which of the two a
+/// call names is decided by resolution.
+fn module_calls(body: &[Stmt]) -> Vec<&Call> {
+    fn chain<'a>(ch: &'a Chain, out: &mut Vec<&'a Call>) {
+        for e in &ch.elems {
+            match e {
+                Elem::Call(_, c) => out.push(c),
+                Elem::Branch(b) => chain(b, out),
+                Elem::Node(_) | Elem::Tuple(..) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for st in body {
+        match st {
+            Stmt::Bind(_, c, _) => out.push(c),
+            Stmt::Chain(ch) => chain(ch, &mut out),
+            Stmt::Net(..) | Stmt::Nc(..) => {}
+        }
+    }
+    out
 }
 
 pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {

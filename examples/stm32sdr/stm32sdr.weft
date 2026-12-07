@@ -7,7 +7,7 @@ use usb_c::UsbCPort;
 use mcu::{Ch32h417, McuCore};
 use rf::{Stm32wl33, RadioCore, UflPort};
 
-module Board() {
+module Root() {
   net VBUS, V3V3, GND;
 
   // power: LDO from VBUS, an LED on each rail

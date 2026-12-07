@@ -33,8 +33,8 @@ pub struct Ctx<'a> {
     pub opts: &'a Options,
     /// The last text of this file that loaded, if any.
     pub last_good: Option<&'a str>,
-    /// The project's main source and top module, if any.
-    pub main: Option<(PathBuf, Option<String>)>,
+    /// The project's main source, if any.
+    pub main: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -995,9 +995,9 @@ pub fn hover(ctx: &Ctx) -> Option<String> {
 
 /// The fields a part call `Part(value, ...)` gets from the BOM file.
 fn bom_fields(ctx: &Ctx, call: &Call) -> Option<String> {
-    let (main, top) = ctx.main.as_ref()?;
+    let main = ctx.main.as_ref()?;
     let bom = ctx.opts.bom.as_ref()?;
-    let d = compile::design(main, top.as_deref(), ctx.opts).ok()?;
+    let d = compile::design(main, None, ctx.opts).ok()?;
     let here = |l: &parse::Loc| PathBuf::from(&*l.file).canonicalize().ok().as_deref() == Some(ctx.path);
     let c = d.comps.iter().find(|c| c.end.line == call.end.line && c.end.col == call.end.col && here(&c.end))?;
     let name = bom.path.file_name()?.to_string_lossy();

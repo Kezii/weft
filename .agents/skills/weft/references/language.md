@@ -73,8 +73,10 @@ Uart(tx,rx), Spi(sck,mosi,miso,cs), Swd(swdio,swclk), Usb2(dp,dm)`.
 ### module
 `module M(a, b, u: Part, x: Iface) { ... }`. Untyped port = net. `u: Part` = a component
 (its pins are reached as `u.PIN`, so straps/decoupling for a chip live in one module with
-one port). `x: Iface` = bundle. Top module: from `[package] top`, else `Main`, else the last
-module in the file; its ports become hierarchical labels (interface ports: `<port>_<signal>`).
+one port). `x: Iface` = bundle. The top module is the one called `Root`, in the source file
+only: a file without it does not compile (`weft build --top MODULE` for another one). Its ports
+become hierarchical labels (interface ports: `<port>_<signal>`). A module no entry point reaches
+is dead code: warned, with the line of its definition.
 
 Instantiation: `M(a, b)` or `inst = M(port = a, ...)`; positional or by port name, every port
 must be connected exactly once. A module instantiated several times is fine; its components
@@ -151,8 +153,7 @@ to renumber. `[package] ref_base` offsets numbering. `[sheets]` mode: unannotate
 ```toml
 [package]
 name = "board"
-source = "board.weft"                    # default main.weft
-top = "Board"                            # default Main, else last module
+source = "board.weft"                    # default main.weft (the top module is `Root`)
 out = "../x.kicad_sch"                   # default under $WEFT_HOME/target
 ref_base = 300
 [libs]                                   # project-local KiCad symbol libraries
