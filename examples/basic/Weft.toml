@@ -1,0 +1,16 @@
+[package]
+name = "basic"
+source = "main.weft"
+# Inside a KiCad project, modules written as sheets for KiCad to place
+# and annotate (then no top is built unless `top` or `out` is set).
+# [sheets]
+# Main = "../basic.kicad_sch"
+
+# Footprints and other manufacturing fields go in bom.weft; `weft bom`
+# exports the table and fails if a component lacks a required field.
+[bom]
+required = ["footprint"]
+
+# [[test]]
+# name = "matches-reference"
+# reference = "reference.kicad_sch"
