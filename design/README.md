@@ -6,7 +6,6 @@ repository layout are in `../.agents/skills/weft-dev/SKILL.md`.
 | file | content |
 |------|---------|
 | `spec.md` | language specification, draft 0.3 |
-| `atopile-notes.md` | what we learned from atopile and from KiCad's symbol data |
 | `examples/usb_c_ideal.weft` | the USB-C bench as it should read with interfaces |
 | `examples/std/core.weft` | `Dir`, `Pin` and pin types, basic abstract parts |
 | `examples/std/suppliers.weft` | LCSC, DigiKey, Mouser as `supplier`s (superseded by `bom.weft`, spec §5) |
