@@ -4,7 +4,19 @@ Weft is a domain-specific hardware description language, designed to be isomorph
 
 * ignoring the 2d schematic part
 
-## Hello World
+## Features
+
+- rustc_lexer based syntax
+- full fledged LSP server
+- single-binary cli tool
+- kicad library interop, can include global and local symbols (i.e. easyeda2kicad)
+- compile-time ERC checks
+- compile into a single .kicad_sch
+- or to several .kicad_sch for kicad interop, settings in Weft.toml
+
+## Examples
+
+### Hello world
 
 ```weft
 use kicad::Device::{R, C, LED};
@@ -29,7 +41,16 @@ module Root() {
 }
 ```
 
-## Pi filter
+```bash
+weft new test1
+
+[...]
+
+weft build
+weft bom
+```
+
+### Series / shunt dipole representation
 
 ```weft
 module PiFilter(in, out, gnd){
@@ -42,4 +63,14 @@ module PiFilter(in, out, gnd){
   //        |         |
   //       gnd       gnd
 }
+```
+
+### Installation
+
+```bash
+cargo install --git https://github.com/Kezii/weft.git --locked
+```
+
+```bash
+weft --help
 ```
