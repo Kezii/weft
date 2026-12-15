@@ -191,6 +191,13 @@ fn project_opts(p: &Project, write: bool) -> Result<Options, Error> {
     })
 }
 
+/// The NAME of `weft new`: it names a directory and is written into Weft.toml
+/// as is, so it holds nothing that would need escaping or step outside it
+/// (letters, digits, `_` and `-`: no quote, no `/`, no `.`).
+fn valid_project_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn run(mut args: Args) -> Result<bool, Error> {
     let Some(cmd) = args.pos() else {
         print!("{HELP}");
@@ -202,6 +209,9 @@ fn run(mut args: Args) -> Result<bool, Error> {
         "new" => {
             let name = args.pos().ok_or_else(|| Error::bare("usage: weft new NAME"))?;
             args.done()?;
+            if !valid_project_name(&name) {
+                return Err(Error::bare(format!("invalid project name `{name}`: only letters, digits, `_` and `-`")));
+            }
             let dir = PathBuf::from(&name);
             if dir.exists() {
                 return Err(Error::bare(format!("{name} already exists")));
@@ -534,5 +544,27 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_names() {
+        // the name is a directory and goes into Weft.toml as is: only these
+        for good in ["proj", "my-proj_1", "A9", "led-driver"] {
+            assert!(valid_project_name(good), "{good}");
+        }
+        for bad in ["", ".", "..", "a\"b", "a/b", "a b", "a.b", "a\\b", "ä"] {
+            assert!(!valid_project_name(bad), "{bad:?}");
+        }
+        // `weft new` refuses a bad name before writing anything (it used to
+        // write a Weft.toml that does not parse)
+        let e = run(Args { v: vec!["new".into(), "a\"b".into()] }).expect_err("an invalid name is refused");
+        assert!(e.to_string().contains("invalid project name"), "{e}");
     }
 }
