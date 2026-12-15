@@ -5,9 +5,9 @@ version = "0.0.1"
 schema_version = 1
 authors = ["weft contributors"]
 
-# Set by update-grammar.sh: this repository, at the last commit of the grammar.
+# Set by update-grammar.sh: this repository on GitHub, at the grammar's last commit.
 [grammars.weft]
-repository = "file:///run/media/kezi/7b8a2d1b-296a-474d-91b0-6d7907ecf517/scratchpad/edsl"
+repository = "https://github.com/Kezii/weft"
 rev = "6d7c3a18ca24c2379865bd7eb5eb6e7e888a518b"
 path = "editors/tree-sitter-weft"
 
