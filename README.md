@@ -2,7 +2,7 @@
 
 Weft is a domain-specific hardware description language, designed to be isomorphic to a .kicad_sch file*, offering better abstraction and modularization.
 
-* ignoring the 2d schematic part
+\* ignoring the 2d schematic part
 
 ## Features
 
