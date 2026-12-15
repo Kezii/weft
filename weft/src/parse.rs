@@ -2,7 +2,7 @@
 //! token rules), so every accepted file is also valid input for a Rust macro.
 //!
 //! It recovers from errors: a broken statement is skipped up to its `;`, a
-//! broken definition up to the next `use`/`part`/`interface`/`module`, and
+//! broken definition up to the next `use`/`part`/`interface`/`module`/`bom`, and
 //! every error is reported.
 //!
 //! v0 grammar:
@@ -760,8 +760,15 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
         }
         return Ok(Item::Module(ModuleDef { name, ports, body: stmts, loc, end: b.end }));
     }
-    if c.is_kw("bom") && c.is_group_at(1, Delim::Brace) {
+    if c.is_kw("bom") {
+        // The keyword is consumed before anything can fail, as every other
+        // item keyword does: a `bom` without its `{ ... }` is one error, and
+        // the recovery loop moves on instead of failing at the same token
+        // forever (an infinite loop appending one error per pass).
         c.next();
+        if !c.is_group_at(0, Delim::Brace) {
+            return Err(Error::at(&loc, format!("expected `{{` after `bom`, found {}", c.describe())));
+        }
         let (body, end) = c.expect_group(Delim::Brace)?;
         let mut b = c.sub(body, end);
         let mut entries = Vec::new();
@@ -1015,14 +1022,21 @@ fn parse_stmt(c: &mut Cursor) -> Result<Stmt> {
         c.expect_punct(';')?;
         return Ok(Stmt::Bind(name, call, loc));
     }
-    let chain = parse_chain(c)?;
+    let chain = parse_chain(c, 0)?;
     c.expect_punct(';')?;
     Ok(Stmt::Chain(chain))
 }
 
-fn parse_chain(c: &mut Cursor) -> Result<Chain> {
+/// `[` branches nest by recursion (one `parse_chain`/`parse_elem` pair per
+/// level), so the nesting depth is bounded: a file of tens of thousands of
+/// `[` must not exhaust the stack. 256 is far beyond any realistic
+/// parallel-branch schematic (module instantiation allows 64 levels of
+/// nesting, elab.rs) and still leaves the recursion shallow.
+const MAX_BRANCH_DEPTH: usize = 256;
+
+fn parse_chain(c: &mut Cursor, depth: usize) -> Result<Chain> {
     let loc = c.loc();
-    let mut elems = vec![parse_elem(c)?];
+    let mut elems = vec![parse_elem(c, depth)?];
     loop {
         let op = c.loc();
         let tilde = if c.is_dash2() {
@@ -1034,7 +1048,7 @@ fn parse_chain(c: &mut Cursor) -> Result<Chain> {
         } else {
             break;
         };
-        let next = parse_elem(c)?;
+        let next = parse_elem(c, depth)?;
         check_op(tilde, elems.last().unwrap(), &next, &op)?;
         elems.push(next);
     }
@@ -1077,11 +1091,14 @@ fn parse_tuple(c: &mut Cursor) -> Result<(Vec<Node>, Loc)> {
     Ok((nodes, loc))
 }
 
-fn parse_elem(c: &mut Cursor) -> Result<Elem> {
+fn parse_elem(c: &mut Cursor, depth: usize) -> Result<Elem> {
     if c.is_group_at(0, Delim::Bracket) {
+        if depth >= MAX_BRANCH_DEPTH {
+            return c.err("branches nested too deeply (recursion?)");
+        }
         let (ts, end) = c.expect_group(Delim::Bracket)?;
         let mut b = c.sub(ts, end);
-        let chain = parse_chain(&mut b)?;
+        let chain = parse_chain(&mut b, depth + 1)?;
         if !b.done() {
             return b.err(format!("expected `]`, found {}", b.describe()));
         }
@@ -1464,5 +1481,38 @@ mod tests {
         assert_eq!(errs.len(), 1);
         assert!(errs[0].msg.contains("expected `;`"));
         assert!(matches!(&items[..], [Item::Module(m)] if m.body.len() == 1));
+    }
+
+    #[test]
+    fn bare_bom_is_one_error_and_recovery_ends() {
+        // a `bom` without its `{ ... }`: the keyword is consumed before the
+        // check, so recovery moves on instead of failing at the same token
+        // forever (an infinite loop appending one error per pass)
+        let (items, errs) = parse_partial("module Root() { net VCC; }\nbom\n", "t.weft");
+        assert!(matches!(&items[..], [Item::Module(_)]));
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].msg.contains("expected `{` after `bom`"), "{}", errs[0]);
+
+        let (items, errs) = parse_partial("bom", "t.weft");
+        assert!(items.is_empty());
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].msg.contains("expected `{` after `bom`"));
+
+        // recovery resumes at the item that follows the broken one
+        let (items, errs) = parse_partial("bom part R = kicad \"Device:R\" { }", "t.weft");
+        assert!(matches!(&items[..], [Item::Part(_)]));
+        assert_eq!(errs.len(), 1);
+    }
+
+    #[test]
+    fn branch_nesting_is_bounded() {
+        // `[` branches nest by recursion, so the depth is bounded: a file of
+        // tens of thousands of `[` is a clean error, not a lost stack
+        let src = format!("module M() {{ {} a {}; }}", "[".repeat(1000), "]".repeat(1000));
+        assert!(err(&src).contains("branches nested too deeply"));
+
+        // a schematic-shaped nesting parses
+        let src = format!("module M() {{ {} a {}; }}", "[".repeat(64), "]".repeat(64));
+        assert!(matches!(&ok(&src)[..], [Item::Module(_)]));
     }
 }
