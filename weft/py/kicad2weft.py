@@ -41,6 +41,8 @@ def tok(s):
 
 
 def part_name(lib_id):
+    if ':' not in lib_id:
+        raise ValueError(f'invalid symbol id "{lib_id}": expected "Library:Symbol"')
     name = re.sub(r'[^A-Za-z0-9_]', '_', lib_id.split(':', 1)[1])
     return name if IDENT.match(name) else '_' + name
 
@@ -89,7 +91,10 @@ def main():
     ap.add_argument('-o', '--out')
     ap.add_argument('symbols', nargs='*')
     args = ap.parse_args()
-    lib = symlib.SymbolLib(args.source)
+    try:
+        lib = symlib.SymbolLib(args.source, prog='kicad2weft')
+    except KeyError as e:
+        sys.exit(f'kicad2weft: {e.args[0]}')
     ids = list(args.symbols)
     if args.all:
         ids += [k for k in lib.embedded if not k.startswith('power:')]
@@ -106,11 +111,11 @@ def main():
     used = set()
     skipped = 0
     for lib_id in ids:
-        name = part_name(lib_id)
-        while name in used:
-            name += '_'
-        used.add(name)
         try:
+            name = part_name(lib_id)
+            while name in used:
+                name += '_'
+            used.add(name)
             emit(lib, lib_id, out, name)
         except (KeyError, ValueError, IndexError) as e:
             skipped += 1

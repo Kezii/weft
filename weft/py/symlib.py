@@ -10,6 +10,7 @@ import copy
 import glob
 import os
 import re
+import sys
 
 import sexpr as sx
 
@@ -43,19 +44,34 @@ def _user_table():
     return table
 
 
+def _warn_missing(prog, src, path):
+    """A source that does not exist would silently resolve to another library
+    (or to nothing): say so now, where the user gave the path."""
+    if not os.path.exists(path):
+        what = f'"{path}"' if path == src else f'"{path}" (source "{src}")'
+        print(f'{prog}: warning: symbol file {what} does not exist', file=sys.stderr)
+
+
 class SymbolLib:
-    def __init__(self, sources=()):
+    def __init__(self, sources=(), prog='weft'):
         self.embedded = {}      # "Lib:Sym" -> node, already flattened (from a .kicad_sch)
         self.files = {}         # nickname -> path .kicad_sym
         for src in sources:
             if src.endswith('.kicad_sch'):
-                root = sx.load(src)
+                try:
+                    root = sx.load(src)
+                except (OSError, ValueError) as e:
+                    raise KeyError(f'cannot read symbol source "{src}": {e}')
                 for s in sx.children(sx.child(root, 'lib_symbols') or [], 'symbol'):
+                    if len(s) < 2:
+                        raise KeyError(f'malformed symbol in "{src}": expected (symbol "Lib:Sym" ...)')
                     self.embedded[s[1]] = s
             elif '=' in src and not os.path.exists(src):
                 nick, path = src.split('=', 1)          # NICK=path.kicad_sym
+                _warn_missing(prog, src, path)
                 self.files[nick] = path
             else:
+                _warn_missing(prog, src, src)
                 self.files[os.path.splitext(os.path.basename(src))[0]] = src
         self.table = _user_table()
         self._cache = {}
@@ -76,8 +92,16 @@ class SymbolLib:
             path = self._lib_path(nick)
             if path is None:
                 raise KeyError(f'symbol library "{nick}" not found')
-            root = sx.load(path)
-            self._cache[nick] = {s[1]: s for s in sx.children(root, 'symbol')}
+            try:
+                root = sx.load(path)
+            except (OSError, ValueError) as e:
+                raise KeyError(f'cannot read symbol library "{nick}" ({path}): {e}')
+            syms = {}
+            for s in sx.children(root, 'symbol'):
+                if len(s) < 2:
+                    raise KeyError(f'malformed symbol in "{path}": expected (symbol "Name" ...)')
+                syms[s[1]] = s
+            self._cache[nick] = syms
         return self._cache[nick]
 
     def names(self, nick):
@@ -89,6 +113,8 @@ class SymbolLib:
         """A copy of the symbol, flattened and renamed "Lib:Sym"."""
         if lib_id in self.embedded:
             return copy.deepcopy(self.embedded[lib_id])
+        if ':' not in lib_id:
+            raise KeyError(f'invalid lib_id "{lib_id}": expected "Library:Symbol"')
         nick, name = lib_id.split(':', 1)
         syms = self._lib(nick)
         if name not in syms:
@@ -130,6 +156,8 @@ def pins(sym):
             continue                       # De Morgan: base style only
         for p in sx.children(sub, 'pin'):
             at = sx.child(p, 'at')
+            if at is None or len(at) < 3:
+                raise ValueError(f'symbol "{sym[1]}": pin {sx.value(p, "number")}: no (at x y) position')
             result.append({
                 'number': sx.value(p, 'number'),
                 'name': sx.value(p, 'name'),

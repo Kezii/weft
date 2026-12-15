@@ -33,20 +33,22 @@ import netlist
 # where swapping the pins shorts the rail.
 SYMMETRIC = re.compile(r'^Device:(R|R_Small|C|C_Small|L|L_Small|FerriteBead|FerriteBead_Small)$')
 
-PREFIX = {'p': 1e-12, 'n': 1e-9, 'u': 1e-6, 'µ': 1e-6, 'm': 1e-3, '': 1.0, 'k': 1e3, 'K': 1e3, 'M': 1e6, 'G': 1e9}
+# 'm' stays milli ('10m' is 0.01, never 10 meg): reading it loosely could make
+# different values compare equal, so the ambiguity is left alone on purpose.
+# Both micro signs are accepted: '\u00b5' MICRO SIGN and '\u03bc' GREEK SMALL LETTER MU.
+PREFIX = {'p': 1e-12, 'n': 1e-9, 'u': 1e-6, 'µ': 1e-6, 'μ': 1e-6, 'm': 1e-3,
+          '': 1.0, 'k': 1e3, 'K': 1e3, 'M': 1e6, 'G': 1e9}
 
 
 def norm_value(v):
-    """'4.7k' == '4k7' == '4700' == '4.7kΩ'; '100nF' == '0.1uF'; otherwise plain text."""
+    """'4.7k' == '4k7' == '4700' == '4.7kΩ'; '4R7' == '4.7'; '100nF' == '0.1µF' == '0.1μF'."""
     s = v.strip().replace('Ω', '').replace('ohm', '').replace(' ', '')
-    m = re.fullmatch(r'(\d+)(?:\.(\d+))?([pnuµmkKMG]?)(\d*)([A-Za-z]*)', s)
+    s = re.sub(r'(?<=\d)[Rr](?=\d)', '.', s)        # RPN notation: 4R7 is 4.7 ohms
+    m = re.fullmatch(r'(\d+)(?:\.(\d+))?([pnuµμmkKMG]?)(\d*)([A-Za-z]*)', s)
     if m:
         ip, fp, pre, tail, unit = m.groups()
         if unit.upper() in ('', 'R', 'F', 'H', 'V', 'A', 'HZ', 'W') and not (fp and tail):
-            if pre == '' and unit.upper() == 'R' and tail:      # 4R7
-                num = float(f'{ip}.{tail}')
-            else:
-                num = float(f'{ip}.{fp or tail or 0}') * PREFIX[pre]
+            num = float(f'{ip}.{fp or tail or 0}') * PREFIX[pre]
             return f'{num:.6g}{unit.upper().replace("R", "")}'
     return v.strip()
 
@@ -113,8 +115,16 @@ def main():
     ap.add_argument('--strict-pins', action='store_true')
     args = ap.parse_args()
 
-    ga = Graph(args.a, not args.no_footprint, args.strict_pins)
-    gb = Graph(args.b, not args.no_footprint, args.strict_pins)
+    def open_graph(path):
+        try:
+            return Graph(path, not args.no_footprint, args.strict_pins)
+        except OSError as e:
+            sys.exit(f'netdiff: cannot read {path}: {e.strerror or e}')
+        except ValueError as e:                       # malformed S-expressions
+            sys.exit(f'netdiff: {path}: {e}')
+
+    ga = open_graph(args.a)
+    gb = open_graph(args.b)
     ok = True
 
     # 1. components
