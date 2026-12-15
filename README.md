@@ -18,7 +18,7 @@ Weft is a domain-specific hardware description language, designed to be isomorph
 
 ### Hello world
 
-```weft
+```c
 use kicad::Device::{R, C, LED};
 use kicad::Regulator_Linear::AMS1117_3_3;
 
@@ -52,7 +52,7 @@ weft bom
 
 ### Series / shunt dipole representation
 
-```weft
+```c
 use kicad::Device::{C, L};
 
 module PiFilter(in, out, gnd){
