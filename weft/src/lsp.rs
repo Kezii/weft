@@ -25,7 +25,8 @@ use crate::nav;
 use crate::parse::{Error, Fix, parse_file};
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Notification as _, PublishDiagnostics,
+    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, LogMessage, Notification as _,
+    PublishDiagnostics,
 };
 use lsp_types::request::{
     CodeActionRequest, Completion, DocumentHighlightRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest, InlayHintRequest,
@@ -37,11 +38,12 @@ use lsp_types::{
     CreateFileOptions, Diagnostic, DiagnosticSeverity, DocumentChangeOperation, DocumentChanges, DocumentHighlight, DocumentHighlightKind,
     DocumentHighlightParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, Documentation, GotoDefinitionParams,
     GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind,
-    InlayHintLabel, InlayHintParams, InlayHintTooltip, Location, MarkupContent, MarkupKind, OneOf, OptionalVersionedTextDocumentIdentifier,
-    ParameterInformation, ParameterLabel, Position, PrepareRenameResponse, PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions,
-    RenameParams, ResourceOp, ServerCapabilities, SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation,
-    SymbolInformation, SymbolKind, TextDocumentEdit, TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextEdit, Url, WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
+    InlayHintLabel, InlayHintParams, InlayHintTooltip, Location, MarkupContent, MarkupKind, MessageType, OneOf,
+    OptionalVersionedTextDocumentIdentifier, ParameterInformation, ParameterLabel, Position, PrepareRenameResponse,
+    PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions, RenameParams, ResourceOp, ServerCapabilities, ShowMessageParams,
+    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind, TextDocumentEdit,
+    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit, WorkspaceSymbolParams,
+    WorkspaceSymbolResponse,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -72,7 +74,6 @@ struct Server {
     cache: compile::ParseCache,
 }
 
-/// A project's main source and top module.
 /// A request that fails with a message for the user (rename refused, ...).
 struct Failed(String);
 
@@ -579,13 +580,13 @@ impl Server {
     fn notification(&mut self, n: Notification) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
         let changed = match n.method.as_str() {
             DidOpenTextDocument::METHOD => {
-                let p: lsp_types::DidOpenTextDocumentParams = serde_json::from_value(n.params)?;
+                let Some(p) = self.params::<lsp_types::DidOpenTextDocumentParams>(&n) else { return Ok(()) };
                 path_of(&p.text_document.uri).inspect(|path| {
                     self.docs.insert(path.clone(), p.text_document.text);
                 })
             }
             DidChangeTextDocument::METHOD => {
-                let p: lsp_types::DidChangeTextDocumentParams = serde_json::from_value(n.params)?;
+                let Some(p) = self.params::<lsp_types::DidChangeTextDocumentParams>(&n) else { return Ok(()) };
                 match (path_of(&p.text_document.uri), p.content_changes.into_iter().last()) {
                     (Some(path), Some(c)) => {
                         self.docs.insert(path.clone(), c.text);
@@ -595,11 +596,11 @@ impl Server {
                 }
             }
             DidSaveTextDocument::METHOD => {
-                let p: lsp_types::DidSaveTextDocumentParams = serde_json::from_value(n.params)?;
+                let Some(p) = self.params::<lsp_types::DidSaveTextDocumentParams>(&n) else { return Ok(()) };
                 path_of(&p.text_document.uri)
             }
             DidCloseTextDocument::METHOD => {
-                let p: lsp_types::DidCloseTextDocumentParams = serde_json::from_value(n.params)?;
+                let Some(p) = self.params::<lsp_types::DidCloseTextDocumentParams>(&n) else { return Ok(()) };
                 if let Some(path) = path_of(&p.text_document.uri) {
                     self.docs.remove(&path);
                 }
@@ -612,6 +613,23 @@ impl Server {
             self.diagnose(&path)?;
         }
         Ok(())
+    }
+
+    /// The parameters of a notification, or None when they do not parse: a
+    /// malformed notification from a buggy client is reported and dropped, so
+    /// that it does not end the server with every open file without
+    /// diagnostics.
+    fn params<P: serde::de::DeserializeOwned>(&mut self, n: &Notification) -> Option<P> {
+        match serde_json::from_value(n.params.clone()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let msg = format!("lsp: bad `{}` notification: {e}", n.method);
+                eprintln!("{msg}");
+                let report = ShowMessageParams { typ: MessageType::LOG, message: msg };
+                let _ = self.conn.sender.send(Notification::new(LogMessage::METHOD.into(), report).into());
+                None
+            }
+        }
     }
 
     /// Checks `path` (through its project when it is part of it) and publishes
@@ -762,5 +780,65 @@ fn symbol_kind(k: nav::SymKind) -> SymbolKind {
         nav::SymKind::Instance => SymbolKind::MODULE,
         nav::SymKind::Signal => SymbolKind::FIELD,
         nav::SymKind::Iface => SymbolKind::INTERFACE,
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsp_types::{DidCloseTextDocumentParams, TextDocumentIdentifier};
+    use serde_json::json;
+
+    /// A server over an in-memory connection: the client end receives what the
+    /// server reports, so the handlers can be exercised without I/O.
+    fn server() -> (Server, Connection) {
+        let (conn, client) = Connection::memory();
+        let s = Server {
+            conn,
+            docs: HashMap::new(),
+            flagged: BTreeSet::new(),
+            last_good: HashMap::new(),
+            footprints: None,
+            root: None,
+            generation: 0,
+            hints: None,
+            bom_fixes: (PathBuf::new(), Vec::new()),
+            cache: Default::default(),
+        };
+        (s, client)
+    }
+
+    #[test]
+    fn malformed_notifications_are_reported_not_fatal() {
+        let (mut s, client) = server();
+        // one malformed notification of every kind the server handles: each is
+        // dropped and reported, and the server goes on (it used to end the
+        // process, taking the diagnostics of every open file with it)
+        for method in
+            [DidOpenTextDocument::METHOD, DidChangeTextDocument::METHOD, DidSaveTextDocument::METHOD, DidCloseTextDocument::METHOD]
+        {
+            let bad = Notification { method: method.into(), params: json!({ "textDocument": 42 }) };
+            s.notification(bad).expect("a malformed notification must not fail the loop");
+        }
+        assert!(s.docs.is_empty(), "a malformed notification changes nothing");
+        // every one was reported to the client as window/logMessage
+        let reports: Vec<_> = client.receiver.try_iter().collect();
+        assert_eq!(reports.len(), 4);
+        for m in reports {
+            let Message::Notification(n) = m else { panic!("not a notification: {m:?}") };
+            assert_eq!(n.method, "window/logMessage");
+            assert!(n.params["message"].as_str().is_some_and(|m| m.contains("notification")));
+        }
+        // and a well-formed one still goes through
+        let closed = Notification::new(
+            DidCloseTextDocument::METHOD.into(),
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri: Url::parse("file:///weft-test-not-open.weft").unwrap() },
+            },
+        );
+        s.notification(closed).expect("a well-formed notification still works");
+        assert!(client.receiver.is_empty(), "a well-formed notification reports nothing");
     }
 }
