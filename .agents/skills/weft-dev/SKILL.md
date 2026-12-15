@@ -224,11 +224,13 @@ bookkeeping of the USB-C bench; the BOM file from footprint-only parts
 - **Style**: `cargo fmt` (`weft/rustfmt.toml`) and `cargo clippy` without
   warnings; `tests/run.sh` checks both.
 - **Tests**: `tests/run.sh` (add `--libs` after `weft lib sync` to check that
-  every stock library loads). Each project under `examples/`
-  has a `Weft.toml` with `[[test]]` entries comparing its netlist with a real
-  schematic; `tests/run.sh` also applies source mutations that must produce a
-  difference or an error. A passing test without negative mutations proves
-  nothing: always add them.
+  every stock library loads). It compiles every project under `examples/`
+  (`weft check`, or `weft build` for the `[sheets]` one), but only
+  `examples/usb_c` has a `[[test]]` entry comparing its netlist with a real
+  schematic (`examples/basic` has one commented out, the others none —
+  `weft test` then prints "no [[test]]" and exits 0). `tests/run.sh` also
+  applies source mutations that must produce a difference or an error. A
+  passing test without negative mutations proves nothing: always add them.
 - **New example from a real schematic**: put the schematic in
   `examples/<name>/tests/`, write the `.weft` (stock libraries via
   `use kicad::...`, project libraries via `[libs]`), add a `Weft.toml` with a

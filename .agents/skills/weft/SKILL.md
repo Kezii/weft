@@ -139,8 +139,9 @@ KiCad's DNP / exclude-from-BOM flags).
 
 - `examples/kicad_project_integration/dcdc/dcdc.weft` — small, idiomatic (+ `bom.weft`).
 - `examples/stm32sdr/` — a full board: MCU, RF, USB-C with interfaces, local libraries.
-- `examples/usb_c/usb_c.weft` — iface-heavy; `tests/chain_ops.weft`, `tests/unconnected.weft` —
-  the exact accepted/rejected forms of chains and pin coverage.
+- `examples/usb_c/usb_c.weft` — iface-heavy.
+- Repo-root `tests/chain_ops.weft`, `tests/unconnected.weft` — the exact
+  accepted/rejected forms of chains and pin coverage.
 
 `design/examples/*` are aspirational and mostly **do not compile**.
 

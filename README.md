@@ -10,7 +10,7 @@ Weft is a domain-specific hardware description language, designed to be isomorph
 - full fledged LSP server
 - single-binary cli tool
 - kicad library interop, can include global and local symbols (i.e. easyeda2kicad)
-- compile-time ERC checks
+- compile-time connectivity and pin-direction checks
 - compile into a single .kicad_sch
 - or to several .kicad_sch for kicad interop, settings in Weft.toml
 
@@ -53,6 +53,8 @@ weft bom
 ### Series / shunt dipole representation
 
 ```weft
+use kicad::Device::{C, L};
+
 module PiFilter(in, out, gnd){
   in -- [C(1uF) -- gnd] -- L(1uH) -- [C(1uF) -- gnd] -- out;
 
@@ -64,6 +66,14 @@ module PiFilter(in, out, gnd){
   //       gnd       gnd
 }
 ```
+
+### Requirements
+
+`python3` and `kicad-cli` (KiCad 9 or newer). The emitted schematics pin
+S-expression format version 20250114, which KiCad 8 cannot open; `kicad-cli`
+is the only way weft gets netlists. `$WEFT_HOME` (converted libraries,
+extracted scripts, build outputs) defaults to `/tmp/weft`, overridable via the
+env var.
 
 ### Installation
 
