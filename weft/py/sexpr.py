@@ -17,11 +17,11 @@ _TOKEN = re.compile(r'\s*(?:(\()|(\))|"((?:[^"\\]|\\.)*)"|([^\s()"]+))')
 
 
 def _unescape(s):
-    return re.sub(r'\\(.)', lambda m: {'n': '\n', 't': '\t'}.get(m.group(1), m.group(1)), s)
+    return re.sub(r'\\(.)', lambda m: {'n': '\n', 'r': '\r', 't': '\t'}.get(m.group(1), m.group(1)), s)
 
 
 def _escape(s):
-    return s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+    return s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
 
 
 def loads(text):
@@ -38,6 +38,8 @@ def loads(text):
             stack.append(cur)
             cur = []
         elif m.group(2):
+            if not stack:
+                raise ValueError('sexpr: unexpected closing parenthesis')
             node, cur = cur, stack.pop()
             cur.append(node)
         elif m.group(3) is not None:
@@ -98,10 +100,14 @@ def head(node):
 
 
 def children(node, name):
+    if not isinstance(node, list):
+        return []
     return [c for c in node if isinstance(c, list) and c and c[0] == name]
 
 
 def child(node, name):
+    if not isinstance(node, list):
+        return None
     for c in node:
         if isinstance(c, list) and c and c[0] == name:
             return c

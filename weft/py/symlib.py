@@ -30,9 +30,14 @@ def _expand(uri):
     return re.sub(r'\$\{([^}]+)\}', env, uri)
 
 
+def _kicad_ver_key(path):
+    ver = os.path.basename(os.path.dirname(path))
+    return ([int(x) for x in re.findall(r'\d+', ver)], ver)
+
+
 def _user_table():
     table = {}
-    for path in sorted(glob.glob(os.path.expanduser('~/.config/kicad/*/sym-lib-table'))):
+    for path in sorted(glob.glob(os.path.expanduser('~/.config/kicad/*/sym-lib-table')), key=_kicad_ver_key):
         try:
             root = sx.load(path)
         except (OSError, ValueError):
@@ -40,7 +45,10 @@ def _user_table():
         for lib in sx.children(root, 'lib'):
             if any(isinstance(c, list) and c[0] == 'disabled' for c in lib):
                 continue
-            table[sx.value(lib, 'name')] = _expand(sx.value(lib, 'uri'))
+            name = sx.value(lib, 'name')
+            uri = sx.value(lib, 'uri')
+            if name and uri:
+                table[name] = _expand(uri)
     return table
 
 
@@ -107,7 +115,7 @@ class SymbolLib:
     def names(self, nick):
         """Symbol names in a library, excluding `power` symbols."""
         syms = self._lib(nick)
-        return [n for n, s in syms.items() if sx.child(s, 'power') is None]
+        return [n for n in syms if not _is_power(syms, n)]
 
     def get(self, lib_id):
         """A copy of the symbol, flattened and renamed "Lib:Sym"."""
@@ -122,25 +130,62 @@ class SymbolLib:
         return _flatten(syms, name, lib_id)
 
 
-def _flatten(syms, name, lib_id):
+def _is_power(syms, name, seen=None):
+    if seen is None:
+        seen = set()
+    if name in seen or name not in syms:
+        return False
+    seen.add(name)
+    s = syms[name]
+    if sx.child(s, 'power') is not None:
+        return True
+    parent = sx.value(s, 'extends')
+    return _is_power(syms, parent, seen) if parent is not None else False
+
+
+def _flatten(syms, name, lib_id, seen=None):
+    if seen is None:
+        seen = set()
+    if name in seen:
+        raise KeyError(f'cyclic extends on symbol "{name}"')
+    seen.add(name)
     sym = syms[name]
     parent_name = sx.value(sym, 'extends')
     if parent_name is None:
         out = copy.deepcopy(sym)
     else:
-        parent = _flatten(syms, parent_name, parent_name)
+        if parent_name not in syms:
+            raise KeyError(f'symbol "{name}" extends missing symbol "{parent_name}"')
+        parent = _flatten(syms, parent_name, parent_name, seen)
         out = [sx.Atom('symbol'), name]
-        own_props = {p[1]: p for p in sx.children(sym, 'property')}
+        own_props = {p[1]: p for p in sx.children(sym, 'property') if len(p) >= 2}
+        own_attrs = {}
+        own_subs = {}
+        for c in sym[2:]:
+            if not isinstance(c, list) or not c or c[0] in ('extends', 'property'):
+                continue
+            if c[0] == 'symbol' and len(c) >= 2:
+                own_subs[c[1]] = c
+            else:
+                own_attrs[c[0]] = c
         for c in parent[2:]:
-            if isinstance(c, list) and c[0] == 'property' and c[1] in own_props:
+            if isinstance(c, list) and len(c) >= 2 and c[0] == 'property' and c[1] in own_props:
                 out.append(copy.deepcopy(own_props.pop(c[1])))
-            elif isinstance(c, list) and c[0] == 'symbol':
+            elif isinstance(c, list) and len(c) >= 2 and c[0] == 'symbol':
                 sub = copy.deepcopy(c)
-                sub[1] = name + sub[1][len(parent_name):]
-                out.append(sub)
+                if isinstance(sub[1], str) and sub[1].startswith(parent_name):
+                    sub[1] = name + sub[1][len(parent_name):]
+                if sub[1] in own_subs:
+                    out.append(copy.deepcopy(own_subs.pop(sub[1])))
+                else:
+                    out.append(sub)
+            elif isinstance(c, list) and c and c[0] in own_attrs:
+                out.append(copy.deepcopy(own_attrs.pop(c[0])))
             else:
                 out.append(copy.deepcopy(c))
         out.extend(copy.deepcopy(p) for p in own_props.values())
+        out.extend(copy.deepcopy(a) for a in own_attrs.values())
+        out.extend(copy.deepcopy(s) for s in own_subs.values())
     out[1] = lib_id
     return out
 

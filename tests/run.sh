@@ -747,6 +747,39 @@ else
   bad "lock: --top does not overwrite weft.lock" "$tmp/log"
 fi
 
+# sexpr/symlib: stray ')', KiCad 10 version sort, cyclic extends, inherited overrides.
+if python3 - "$root/weft/py" > "$tmp/log" 2>&1 <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import sexpr as sx, symlib
+try:
+    sx.loads(')')
+    raise AssertionError('expected ValueError')
+except ValueError:
+    pass
+for s in ['a\tb', 'a\rb', 'a\nb', 'a"b\\c']:
+    assert sx.loads(sx.dumps(s)) == s
+paths = ['/x/10.0/sym-lib-table', '/x/9.0/sym-lib-table', '/x/8.0/sym-lib-table']
+assert [p.split('/')[-2] for p in sorted(paths, key=symlib._kicad_ver_key)] == ['8.0', '9.0', '10.0']
+cyc = {'A': sx.loads('(symbol "A" (extends "B"))'), 'B': sx.loads('(symbol "B" (extends "A"))')}
+try:
+    symlib._flatten(cyc, 'A', 'L:A')
+    raise AssertionError('expected KeyError')
+except KeyError:
+    pass
+syms = {
+    'Base': sx.loads('(symbol "Base" (in_bom yes) (power) (property "Value" "Base") (symbol "Base_1_1"))'),
+    'Child': sx.loads('(symbol "Child" (extends "Base") (in_bom no) (property "Value" "Child"))'),
+}
+assert symlib._is_power(syms, 'Child')
+assert sx.value(symlib._flatten(syms, 'Child', 'L:Child'), 'in_bom') == 'no'
+PY
+then
+  ok "symlib/sexpr: version sort, extends overrides/cycles, stray ')'"
+else
+  bad "symlib/sexpr: version sort, extends overrides/cycles, stray ')'" "$tmp/log"
+fi
+
 # ---- 4. lexer: weft and rustc agree ----
 # Every value in tests/lex/cases.txt is accepted or rejected by both (rustc
 # sees the file as the input of a macro, like a future `weft!`).
