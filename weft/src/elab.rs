@@ -410,6 +410,9 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
     }
     let mut defs = Defs { files, locals, parts: HashMap::new(), ifaces: HashMap::new(), modules };
     for (id, i) in raw_ifaces {
+        if i.signals.is_empty() {
+            return Err(Error::at(&i.loc, format!("interface `{}` has no signals", i.name)));
+        }
         let mut sigs: Vec<String> = Vec::new();
         for (s, _) in &i.signals {
             if sigs.contains(s) {
@@ -901,12 +904,25 @@ impl<'a> Elab<'a> {
                             "`[p, q]` names the two ends of a part in a chain; this call is alone in its statement",
                         ));
                     }
+                    if let Some(n) = name
+                        && scope.binds.contains_key(n.as_str())
+                    {
+                        return Err(Error::at(&n.loc, format!("`{n}` is already defined in this module")));
+                    }
                     let b = self.call(call, name.as_ref().map(|n| n.as_str()), scope)?;
                     if let Some(n) = name {
                         scope.binds.insert(n.to_string(), b);
                     }
+                } else if matches!(ch.elems.as_slice(), [Elem::Node(_) | Elem::Tuple(..)]) {
+                    return Err(Error::at(&ch.loc, "a node alone connects nothing"));
                 } else {
                     let tree = self.pre(&ch.elems, scope)?;
+                    if let Some(R::Call(_, call)) = tree.first() {
+                        return Err(Error::at(
+                            &call.loc,
+                            format!("the chain starts on `{}`: its first end is left unconnected", show(&call.callee)),
+                        ));
+                    }
                     let width = self.width(&tree, &ch.loc)?;
                     for k in 0..width {
                         self.emit(&tree, None, k, width, scope)?;
@@ -955,6 +971,9 @@ impl<'a> Elab<'a> {
                 return Err(Error::at(loc, format!("part `{}` has no field `{k}`", part.name)));
             }
             if k == "ref" {
+                if text.is_empty() || text.chars().any(char::is_whitespace) {
+                    return Err(Error::at(loc, format!("invalid designator `{text}`")));
+                }
                 ref_ = Some(text);
             } else {
                 part.set_field(&k, &text);
@@ -1604,7 +1623,7 @@ impl<'a> Elab<'a> {
             let show =
                 |v: &[&(usize, String, String, &str)]| v.iter().map(|(_, n, _, d)| format!("{n} ({d})")).collect::<Vec<_>>().join(", ");
             let of = |ds: &[&str]| pins.iter().filter(|p| ds.contains(&p.3)).collect::<Vec<_>>();
-            if pins.len() > 1 {
+            if pins.len() > 1 || external.contains(r) {
                 // one error per pin name: `NC = 1, 2, 13, 14` is one group
                 let mut groups: Vec<(usize, &str, Vec<&str>)> = Vec::new();
                 for nc in of(&["Nc"]) {
@@ -1624,7 +1643,17 @@ impl<'a> Elab<'a> {
             }
             let push_pull = of(&["Out", "PowerOut"]);
             let open = of(&["Od", "Oe"]);
-            if push_pull.len() > 1 || (!push_pull.is_empty() && !open.is_empty()) {
+            // Multiple pins from the same named group on the same component
+            // (e.g. `pin VOUT = 2, 3 : PowerOut;`) are paralleled by the symbol,
+            // not fighting outputs.
+            let mut pp_drivers: Vec<(usize, &str)> = Vec::new();
+            for p in &push_pull {
+                let key = (p.0, p.1.as_str());
+                if !pp_drivers.contains(&key) {
+                    pp_drivers.push(key);
+                }
+            }
+            if pp_drivers.len() > 1 || (!pp_drivers.is_empty() && !open.is_empty()) {
                 let all: Vec<_> = push_pull.iter().chain(&open).copied().collect();
                 errs.push(Error::at(&self.comps[all[1].0].loc, format!("net {net} has several outputs driving it: {}", show(&all))));
             }
@@ -1646,25 +1675,43 @@ impl<'a> Elab<'a> {
     /// something, marked `nc`, or `Nc`/`Free` in its symbol (a net with a
     /// single connection is checked apart). Pins sharing a name count once; a module
     /// instantiated several times reports its components once.
-    fn check_unconnected(&self) -> Result<()> {
+    fn check_unconnected(&mut self, members: &BTreeMap<usize, Vec<(usize, String)>>, external: &BTreeSet<usize>) -> Result<()> {
         let mut errs = Vec::new();
         let mut seen = BTreeSet::new();
         for c in &self.comps {
+            let who = match &c.name {
+                Some(n) => format!("`{n}` ({})", c.part.name),
+                None => format!("`{}`", c.part.name),
+            };
             let mut missing: Vec<String> = Vec::new();
+            let mut nc_conflict: Vec<String> = Vec::new();
             for p in &c.part.pins {
-                let used = p.dir == "Nc" || p.dir == "Free" || c.nc.contains(&p.number) || c.pin_net.contains_key(&p.number);
+                let connected = c.pin_net.get(&p.number).is_some_and(|&n| {
+                    let r = self.nets.find(n);
+                    members.get(&r).is_some_and(|m| m.len() >= 2) || self.nets.explicit[r] || external.contains(&r)
+                });
                 let label = p.name.clone().filter(|n| !n.is_empty() && n != "~").unwrap_or(p.number.clone());
+                if c.nc.contains(&p.number) && c.pin_net.contains_key(&p.number) {
+                    if !nc_conflict.contains(&label) {
+                        nc_conflict.push(label);
+                    }
+                    continue;
+                }
+                let used = p.dir == "Nc" || p.dir == "Free" || c.nc.contains(&p.number) || connected;
                 if !used && !missing.contains(&label) {
                     missing.push(label);
+                }
+            }
+            if !nc_conflict.is_empty() {
+                let s = if nc_conflict.len() > 1 { "s" } else { "" };
+                let msg = format!("{who}: pin{s} {} marked `nc` and also connected", nc_conflict.join(", "));
+                if seen.insert(format!("{:?} {msg}", c.loc)) {
+                    errs.push(Error::at(&c.loc, msg));
                 }
             }
             if missing.is_empty() {
                 continue;
             }
-            let who = match &c.name {
-                Some(n) => format!("`{n}` ({})", c.part.name),
-                None => format!("`{}`", c.part.name),
-            };
             let node = |pin: &String| {
                 let pin = if crate::ide::is_ident(pin) { format!(".{pin}") } else { format!("[{pin:?}]") };
                 format!("{}{pin}", c.name.as_deref().unwrap_or("_"))
@@ -1711,7 +1758,16 @@ impl<'a> Elab<'a> {
                 }
             }
         }
-        self.check_unconnected()?;
+        let external: BTreeSet<usize> = self.top_ports.clone().into_iter().map(|n| self.nets.find(n)).collect();
+        self.check_unconnected(&members, &external)?;
+        let mut explicit_refs: BTreeSet<&str> = BTreeSet::new();
+        for c in &self.comps {
+            if let Some(r) = &c.ref_
+                && !explicit_refs.insert(r.as_str())
+            {
+                return Err(Error::at(&c.loc, format!("duplicate designator `{r}`")));
+            }
+        }
         // names
         let mut names: HashMap<usize, String> = HashMap::new();
         let mut used: BTreeSet<String> = BTreeSet::new();
@@ -1952,4 +2008,80 @@ fn js(s: &str) -> String {
     }
     o.push('"');
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse_file;
+    use std::sync::Arc;
+
+    const PARTS: &str = r#"
+part R = kicad "Device:R" { prefix = "R"; pins 1, 2 : Passive; }
+part Reg = kicad "Lib:Reg" {
+  prefix = "U";
+  pin VIN = 1 : PowerIn;
+  pin VOUT = 2, 3 : PowerOut;
+  pin GND = 4 : PowerIn;
+  pin NC = 5 : Nc;
+}
+"#;
+
+    fn run(src: &str) -> Result<Design> {
+        let full = format!("{PARTS}\n{src}");
+        let items = Arc::new(parse_file(&full, "t.weft")?);
+        let files = vec![SourceFile { path: "t.weft".into(), label: "t".into(), items, imports: Vec::new() }];
+        let defs = collect(&files)?;
+        let top_id = defs.top("Root")?;
+        let mut e = Elab::new(&defs);
+        e.top(&top_id)?;
+        e.finish("Root")
+    }
+
+    fn err(src: &str) -> String {
+        match run(src) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected elaboration error for:\n{src}"),
+        }
+    }
+
+    #[test]
+    fn rejects_floating_chain_start_and_standalone_or_self_loop_pins() {
+        assert!(err("module Root() { net GND; R(1k) -- GND; }").contains("starts on `R`"));
+        assert!(err("module Root() { net VCC; r = R(1k); r.1; r.2 ~ VCC; }").contains("connects nothing"));
+        assert!(err("module Root() { net VCC; r = R(1k); r.1 ~ r.1; r.2 ~ VCC; }").contains("unconnected pin"));
+        // connecting two distinct pins of the same component is allowed
+        assert!(run("module Root() { r = R(1k); r.1 ~ r.2; }").is_ok());
+    }
+
+    #[test]
+    fn rejects_shadowing_duplicate_refs_nc_conflict_and_empty_interface() {
+        assert!(err("module Root() { net x, GND; x: R(1k); x.1 ~ GND; x.2 ~ GND; }").contains("already defined"));
+        assert!(
+            err("module Root() { net A, B; A -- R(1k, ref = \"R1\") -- B; A -- R(2k, ref = \"R1\") -- B; }")
+                .contains("duplicate designator `R1`")
+        );
+        assert!(err("module Root() { net A, B; A -- R(1k, ref = \"R 1\") -- B; }").contains("invalid designator"));
+        assert!(err("module Root() { net A; r = R(1k); nc r.1; r.1 ~ A; r.2 ~ A; }").contains("marked `nc` and also connected"));
+        assert!(err("interface Empty {} module Root() {}").contains("has no signals"));
+    }
+
+    #[test]
+    fn direction_checks_handle_port_nc_and_multipin_power_out() {
+        // Nc pin wired directly to a top-level port is caught
+        assert!(
+            err("module Root(VIN, VOUT, GND, P) { u = Reg(); u.VIN ~ VIN; u.VOUT ~ VOUT; u.GND ~ GND; u.NC ~ P; }")
+                .contains("marked not connected (Nc)")
+        );
+        // Single regulator with multi-pin VOUT = 2, 3 : PowerOut does not fight itself
+        assert!(run("module Root(VIN, VOUT, GND) { u = Reg(); u.VIN ~ VIN; u.VOUT ~ VOUT; u.GND ~ GND; }").is_ok());
+        // Two separate regulators driving VOUT still fail
+        assert!(
+            err("module Root(VIN, VOUT, GND) {
+               a = Reg(); a.VIN ~ VIN; a.VOUT ~ VOUT; a.GND ~ GND;
+               b = Reg(); b.VIN ~ VIN; b.VOUT ~ VOUT; b.GND ~ GND;
+             }")
+            .contains("several outputs driving it")
+        );
+    }
 }
