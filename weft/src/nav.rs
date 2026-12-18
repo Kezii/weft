@@ -100,8 +100,9 @@ pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
             found.sort_by_key(|s| (s.line, s.s));
             spans.extend(found);
         }
-        // the declaration (not found above when it is in a library)
-        let at_def = decl.1.as_ref().map(|n| span(&def.path, n));
+        // the declaration (not found above when it is in a library), only if it
+        // actually names this symbol (not a fallback to a part name for an unnamed pin)
+        let at_def = decl.1.as_ref().filter(|n| n.text == o.name.text).map(|n| span(&def.path, n));
         spans.retain(|x| include_decl || at_def.as_ref().is_none_or(|d| x != d));
         if let Some(d) = at_def.filter(|_| include_decl)
             && !spans.contains(&d)
@@ -145,7 +146,7 @@ fn check_renamable(r: &Refs) -> Result<(), String> {
         ));
     }
     if !r.spans.iter().any(|s| s.path == r.def.path && s.line == r.def.line && s.s == r.def.col) {
-        return Err(format!("`{}` names a file: rename the file instead", r.name));
+        return Err(format!("`{}` cannot be renamed (not a named declaration)", r.name));
     }
     Ok(())
 }
@@ -161,7 +162,7 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
     if new == r.name {
         return Ok(Vec::new());
     }
-    if new.is_empty() || new.chars().any(|c| c == '"' || c.is_whitespace()) {
+    if new.is_empty() || new.chars().any(|c| c == '"' || c == '\\' || c.is_whitespace()) {
         return Err(format!("`{new}` is not a valid name"));
     }
     if !ide::is_ident(new) && r.spans.iter().any(|s| !s.quoted) {
@@ -262,7 +263,9 @@ fn apply(text: &str, spans: &[Span], new: &str) -> String {
     for s in sorted {
         if let Some(l) = lines.get_mut(s.line) {
             let c: Vec<char> = l.chars().collect();
-            *l = format!("{}{new}{}", c[..s.s].iter().collect::<String>(), c[s.e..].iter().collect::<String>());
+            if s.s <= s.e && s.e <= c.len() {
+                *l = format!("{}{new}{}", c[..s.s].iter().collect::<String>(), c[s.e..].iter().collect::<String>());
+            }
         }
     }
     lines.join("\n")

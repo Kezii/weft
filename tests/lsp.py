@@ -522,6 +522,24 @@ hint_labels = [h['label'] for h in (hints or [])]
 check('sheets project: inlay hints show sheet designators', any(l.startswith('R') or l.startswith('C') for l in hint_labels), hint_labels)
 send('textDocument/didClose', {'textDocument': {'uri': dcdc.as_uri()}})
 
+# ---- unnamed pin number cannot be renamed (must not rename the part itself) ----
+upin = proj / 'unnamed_pin.weft'
+upin_src = 'part MyR = kicad "Device:R" { pins 1, 2 : Passive; }\nmodule Root() { net A, B; r = MyR(); r.1 ~ A; r.2 ~ B; }\n'
+upin.write_text(upin_src)
+send('textDocument/didOpen', {'textDocument': {
+    'uri': upin.as_uri(), 'languageId': 'weft', 'version': 1, 'text': upin_src,
+}})
+_ = diagnostics(upin)
+col = upin_src.splitlines()[1].index('r.1') + 2
+send('textDocument/rename', {
+    'textDocument': {'uri': upin.as_uri()},
+    'position': {'line': 1, 'character': col},
+    'newName': 'X',
+}, request=True)
+m = recv()
+check('unnamed pin number cannot be renamed', 'error' in m, m)
+send('textDocument/didClose', {'textDocument': {'uri': upin.as_uri()}})
+
 send('shutdown', None, request=True)
 recv()
 send('exit', None)

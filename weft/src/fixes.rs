@@ -62,7 +62,7 @@ fn pos(chars: &[char], off: usize) -> (usize, usize) {
     (line, col)
 }
 
-/// The `;` that ends the statement starting at `start`.
+/// The `;` that ends the statement starting at `start`, skipping strings and comments.
 fn stmt_end(chars: &[char], start: usize) -> Option<usize> {
     let mut i = start;
     while i < chars.len() {
@@ -71,8 +71,32 @@ fn stmt_end(chars: &[char], start: usize) -> Option<usize> {
             '"' => {
                 i += 1;
                 while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
                     i += 1;
                 }
+            }
+            '/' if chars.get(i + 1) == Some(&'/') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < chars.len() && depth > 0 {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
             }
             _ => {}
         }
@@ -163,6 +187,46 @@ fn alias_for(items: &[Item], module: &[String], item: &str) -> Option<String> {
     None
 }
 
+/// Insertion into an existing `use module::{...};` list, handling empty `{}` and
+/// trailing commas cleanly.
+fn insert_into_braces(chars: &[char], start: usize, items_text: &str) -> Option<Ins> {
+    let semi = stmt_end(chars, start)?;
+    let close = (start..semi).rev().find(|&i| chars[i] == '}')?;
+    let mut at = close;
+    while at > start && chars[at - 1].is_whitespace() {
+        at -= 1;
+    }
+    let prefix = match at.checked_sub(1).map(|i| chars[i]) {
+        Some('{') => "",
+        Some(',') => " ",
+        _ => ", ",
+    };
+    let (line, col) = pos(chars, at);
+    Some(Ins { line, col, text: format!("{prefix}{items_text}") })
+}
+
+/// Insertion of one or more `use` lines after the last existing `use`, or after
+/// leading comments when the file has no `use` yet.
+fn insert_use_lines(text: &str, chars: &[char], all: &[(&crate::parse::Path, &UseKind, &Loc)], lines_to_add: &[String]) -> Ins {
+    let joined = lines_to_add.join("\n");
+    let last = all.iter().filter_map(|(_, _, loc)| stmt_end(chars, offset(chars, loc.line, loc.col))).max();
+    if let Some(semi) = last {
+        let (l, _) = pos(chars, semi);
+        if l == chars.iter().filter(|&&c| c == '\n').count() {
+            // the last line has no newline
+            let (el, ec) = pos(chars, chars.len());
+            return Ins { line: el, col: ec, text: format!("\n{joined}") };
+        }
+        return Ins { line: l + 1, col: 0, text: format!("{joined}\n") };
+    }
+    // no `use` yet: after the leading comments and blank lines
+    let lines: Vec<&str> = text.lines().collect();
+    match lines.iter().position(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//")) {
+        Some(i) => Ins { line: i, col: 0, text: format!("{joined}\n\n") },
+        None => append(text, &format!("{joined}\n")),
+    }
+}
+
 /// Where and what to insert to bring `item` (or the whole file) of `module`
 /// in: into the braces of a `use` of the same file, else a new line after the
 /// last `use`, else at the top (after the leading comments).
@@ -172,38 +236,15 @@ pub fn add_use(text: &str, path: &Path, module: &[String], item: Option<&str>) -
     let all = uses(&items);
     if let Some(it) = item {
         for (p, kind, loc) in &all {
-            if p.segs == module && matches!(kind, UseKind::Names(_)) {
-                let start = offset(&chars, loc.line, loc.col);
-                if let Some(semi) = stmt_end(&chars, start)
-                    && let Some(close) = (start..semi).rev().find(|&i| chars[i] == '}')
-                {
-                    let mut at = close;
-                    while at > start && chars[at - 1].is_whitespace() {
-                        at -= 1;
-                    }
-                    let (line, col) = pos(&chars, at);
-                    return Ins { line, col, text: format!(", {}", seg(it)) };
-                }
+            if p.segs == module
+                && matches!(kind, UseKind::Names(_))
+                && let Some(ins) = insert_into_braces(&chars, offset(&chars, loc.line, loc.col), &seg(it))
+            {
+                return ins;
             }
         }
     }
-    let line = use_line(module, item);
-    let last = all.iter().filter_map(|(_, _, loc)| stmt_end(&chars, offset(&chars, loc.line, loc.col))).max();
-    if let Some(semi) = last {
-        let (l, _) = pos(&chars, semi);
-        if l == chars.iter().filter(|&&c| c == '\n').count() {
-            // the last line has no newline
-            let (el, ec) = pos(&chars, chars.len());
-            return Ins { line: el, col: ec, text: format!("\n{line}") };
-        }
-        return Ins { line: l + 1, col: 0, text: format!("{line}\n") };
-    }
-    // no `use` yet: after the leading comments and blank lines
-    let lines: Vec<&str> = text.lines().collect();
-    match lines.iter().position(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//")) {
-        Some(i) => Ins { line: i, col: 0, text: format!("{line}\n\n") },
-        None => append(text, &format!("{line}\n")),
-    }
+    insert_use_lines(text, &chars, &all, &[use_line(module, item)])
 }
 
 // ---------------------------------------------------------------- bom
@@ -214,13 +255,32 @@ fn value_text(v: &str) -> String {
     if bare { v.to_string() } else { format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")) }
 }
 
-/// The edits that add an entry to the BOM file's text for each `BomEntry` fix
-/// (other fixes are ignored): their `use`s, then the entries, one per group,
-/// with the missing fields empty for the user to fill in.
+/// Finds an existing `BomEntry` in `items` that already matches `(part_name, value)`.
+fn find_bom_entry<'a>(items: &'a [Item], part_name: &str, value: Option<&str>) -> Option<&'a crate::parse::BomEntry> {
+    let want_val = value.map(crate::bom::value_key);
+    for it in items {
+        let Item::Bom(b) = it else { continue };
+        for e in &b.entries {
+            let entry_part = show(&e.part.segs);
+            let entry_val = e.value.as_deref().map(crate::bom::value_key);
+            if entry_part == part_name && entry_val == want_val {
+                return Some(e);
+            }
+        }
+    }
+    None
+}
+
+/// The edits that add an entry (or missing fields to an existing matching
+/// entry) to the BOM file's text for each `BomEntry` fix (other fixes are
+/// ignored): their `use`s, then the entries, one per group, with the missing
+/// fields empty for the user to fill in.
 pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
     let items = ide::parse(path, text);
+    let chars: Vec<char> = text.chars().collect();
     let mut new_uses: Vec<(Vec<String>, String)> = Vec::new();
     let mut entries: Vec<String> = Vec::new();
+    let mut out: Vec<Ins> = Vec::new();
     for f in fixes {
         let Fix::BomEntry { part, file, value, missing } = f else { continue };
         let module: Vec<String> = file.split("::").map(str::to_string).collect();
@@ -231,6 +291,31 @@ pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
             part.clone()
         });
         let name = if name.contains("::") { name } else { seg(&name) };
+        // If an entry for this (part, value) already exists in bom.weft, add
+        // only the missing fields to it rather than creating a duplicate entry
+        // that would fail compilation with an ambiguity error.
+        if let Some(existing) = find_bom_entry(&items, &name, value.as_deref()) {
+            let need: Vec<String> = missing
+                .iter()
+                .filter(|m| !existing.fields.iter().any(|(k, _)| k.text == **m))
+                .map(|m| format!("{} = \"\";", seg(m)))
+                .collect();
+            if !need.is_empty()
+                && let Some(c) = block_end(&chars, offset(&chars, existing.loc.line, existing.loc.col))
+            {
+                let (line, col) = pos(&chars, c);
+                let alone = chars[c - col..c].iter().all(|ch| ch.is_whitespace());
+                if alone {
+                    let indent = if col >= 2 { " ".repeat(col + 2) } else { "    ".to_string() };
+                    let block: String = need.iter().map(|s| format!("{indent}{s}\n")).collect();
+                    out.push(Ins { line, col: 0, text: block });
+                } else {
+                    let lead = if c > 0 && chars[c - 1].is_whitespace() { "" } else { " " };
+                    out.push(Ins { line, col, text: format!("{lead}{} ", need.join(" ")) });
+                }
+            }
+            continue;
+        }
         let head = match value {
             Some(v) => format!("{name}({})", value_text(v)),
             None => name,
@@ -238,7 +323,7 @@ pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
         let fields: Vec<String> = missing.iter().map(|m| format!("{} = \"\";", seg(m))).collect();
         entries.push(format!("  {head} {{ {} }}", fields.join(" ")));
     }
-    if entries.is_empty() {
+    if entries.is_empty() && out.is_empty() {
         return Vec::new();
     }
     let block_text = |entries: &[String]| format!("bom {{\n{}\n}}\n", entries.join("\n"));
@@ -250,25 +335,60 @@ pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
         s.push_str(&block_text(&entries));
         return vec![Ins { line: 0, col: 0, text: s }];
     }
-    let mut out: Vec<Ins> = new_uses.iter().map(|(m, i)| add_use(text, path, m, Some(i))).collect();
-    let chars: Vec<char> = text.chars().collect();
-    let close = items.iter().rev().find_map(|it| match it {
-        Item::Bom(b) => block_end(&chars, offset(&chars, b.loc.line, b.loc.col)),
-        _ => None,
-    });
-    match close {
-        Some(c) => {
-            let (line, col) = pos(&chars, c);
-            let alone = chars[c - col..c].iter().all(|ch| ch.is_whitespace());
-            if alone {
-                out.push(Ins { line, col: 0, text: entries.iter().map(|e| format!("{e}\n")).collect() });
-            } else {
-                out.push(Ins { line, col, text: format!("\n{}\n", entries.join("\n")) });
+    // Group new uses by module so multiple additions never emit colliding edits
+    // at the same offset.
+    let all = uses(&items);
+    let mut by_mod: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    for (m, it) in new_uses {
+        match by_mod.iter_mut().find(|(k, _)| *k == m) {
+            Some((_, v)) => v.push(it),
+            None => by_mod.push((m, vec![it])),
+        }
+    }
+    let mut standalone_uses: Vec<String> = Vec::new();
+    for (m, its) in by_mod {
+        let mut merged = false;
+        for (p, kind, loc) in &all {
+            if p.segs == m && matches!(kind, UseKind::Names(_)) {
+                let joined = its.iter().map(|i| seg(i)).collect::<Vec<_>>().join(", ");
+                if let Some(ins) = insert_into_braces(&chars, offset(&chars, loc.line, loc.col), &joined) {
+                    out.push(ins);
+                    merged = true;
+                    break;
+                }
             }
         }
-        None => {
-            let lead = if text.ends_with("\n\n") { "" } else { "\n" };
-            out.push(append(text, &format!("{lead}{}", block_text(&entries))));
+        if !merged {
+            if its.len() == 1 {
+                standalone_uses.push(use_line(&m, Some(&its[0])));
+            } else {
+                let list = its.iter().map(|i| seg(i)).collect::<Vec<_>>().join(", ");
+                standalone_uses.push(format!("use {}::{{{list}}};", show(&m)));
+            }
+        }
+    }
+    if !standalone_uses.is_empty() {
+        out.push(insert_use_lines(text, &chars, &all, &standalone_uses));
+    }
+    if !entries.is_empty() {
+        let close = items.iter().rev().find_map(|it| match it {
+            Item::Bom(b) => block_end(&chars, offset(&chars, b.loc.line, b.loc.col)),
+            _ => None,
+        });
+        match close {
+            Some(c) => {
+                let (line, col) = pos(&chars, c);
+                let alone = chars[c - col..c].iter().all(|ch| ch.is_whitespace());
+                if alone {
+                    out.push(Ins { line, col: 0, text: entries.iter().map(|e| format!("{e}\n")).collect() });
+                } else {
+                    out.push(Ins { line, col, text: format!("\n{}\n", entries.join("\n")) });
+                }
+            }
+            None => {
+                let lead = if text.ends_with("\n\n") { "" } else { "\n" };
+                out.push(append(text, &format!("{lead}{}", block_text(&entries))));
+            }
         }
     }
     out
@@ -350,4 +470,56 @@ pub fn named(root: &Path, except: &[&Path], opts: &Options, ns: &str) -> Vec<Vec
         modules(root, except, opts).into_iter().map(|(m, _)| m).filter(|m| m.last().is_some_and(|l| l == ns)).collect();
     v.truncate(10);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply_ins(src: &str, mut edits: Vec<Ins>) -> String {
+        edits.sort_by_key(|e| std::cmp::Reverse((e.line, e.col)));
+        let mut lines: Vec<String> = src.split('\n').map(str::to_string).collect();
+        for e in edits {
+            if let Some(l) = lines.get_mut(e.line) {
+                let c: Vec<char> = l.chars().collect();
+                let col = e.col.min(c.len());
+                *l = format!("{}{}{}", c[..col].iter().collect::<String>(), e.text, c[col..].iter().collect::<String>());
+            }
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn add_use_handles_empty_braces_and_trailing_comma() {
+        let p = Path::new("t.weft");
+        let empty = "use kicad::Device::{};\n";
+        let got = apply_ins(empty, vec![add_use(empty, p, &["kicad".into(), "Device".into()], Some("R"))]);
+        assert_eq!(got, "use kicad::Device::{R};\n");
+
+        let trailing = "use kicad::Device::{C,};\n";
+        let got = apply_ins(trailing, vec![add_use(trailing, p, &["kicad".into(), "Device".into()], Some("R"))]);
+        assert_eq!(got, "use kicad::Device::{C, R};\n");
+    }
+
+    #[test]
+    fn bom_edits_merges_into_existing_entry_and_groups_uses() {
+        let p = Path::new("bom.weft");
+        let src = "use kicad::Device::R;\n\nbom {\n  R(10k) { footprint = \"0402\"; }\n}\n";
+        let fixes =
+            vec![Fix::BomEntry { part: "R".into(), file: "kicad::Device".into(), value: Some("10k".into()), missing: vec!["LCSC".into()] }];
+        let got = apply_ins(src, bom_edits(src, p, &fixes));
+        assert_eq!(got.matches("R(10k)").count(), 1, "must not duplicate existing entry:\n{got}");
+        assert!(got.contains("LCSC = \"\";"), "{got}");
+        assert!(crate::parse::parse_file(&got, "bom.weft").is_ok(), "result must parse:\n{got}");
+
+        // Multiple new uses from the same module into an existing brace list produce one clean edit.
+        let src2 = "use kicad::Device::{L};\n\nbom {\n}\n";
+        let fixes2 = vec![
+            Fix::BomEntry { part: "R".into(), file: "kicad::Device".into(), value: Some("10k".into()), missing: vec!["footprint".into()] },
+            Fix::BomEntry { part: "C".into(), file: "kicad::Device".into(), value: Some("1uF".into()), missing: vec!["footprint".into()] },
+        ];
+        let got2 = apply_ins(src2, bom_edits(src2, p, &fixes2));
+        assert!(got2.starts_with("use kicad::Device::{L, R, C};\n"), "{got2}");
+        assert!(crate::parse::parse_file(&got2, "bom.weft").is_ok(), "result must parse:\n{got2}");
+    }
 }

@@ -131,7 +131,7 @@ pub struct Name {
 impl Name {
     /// Columns (0-based, in characters) of the text, without the quotes.
     pub fn span(&self) -> (usize, usize) {
-        let s = self.loc.col - 1 + usize::from(self.quoted);
+        let s = self.loc.col.saturating_sub(1) + usize::from(self.quoted);
         (s, s + self.text.chars().count())
     }
 }
