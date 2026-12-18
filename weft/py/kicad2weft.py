@@ -24,11 +24,17 @@ DIRS = {
 }
 
 IDENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*$')
-KEYWORDS = {'part', 'pin', 'pins', 'module', 'net', 'nc', 'use', 'kicad', 'self', 'super', 'crate', 'Self'}
+KEYWORDS = {
+    'part', 'pin', 'pins', 'module', 'interface', 'iface', 'net', 'nc',
+    'use', 'as', 'bom', 'ends', 'polarized', 'true', 'false',
+    'kicad', 'self', 'super', 'crate', 'Self',
+}
 
 
 def quote(s):
-    return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    s = (s.replace('\\', '\\\\').replace('"', '\\"')
+          .replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t'))
+    return '"' + s + '"'
 
 
 def tok(s):
@@ -44,39 +50,73 @@ def part_name(lib_id):
     if ':' not in lib_id:
         raise ValueError(f'invalid symbol id "{lib_id}": expected "Library:Symbol"')
     name = re.sub(r'[^A-Za-z0-9_]', '_', lib_id.split(':', 1)[1])
-    return name if IDENT.match(name) else '_' + name
+    if not IDENT.match(name):
+        name = '_' + name
+    if name in KEYWORDS:
+        name = name + '_'
+    return name
 
 
 def emit(lib, lib_id, out, name=None):
     sym = lib.get(lib_id)
     pins = symlib.pins(sym)
-    named = OrderedDict()       # (name, dir) -> [numbers]
-    unnamed = OrderedDict()     # dir -> [numbers]
+    uniq = []
     seen = set()
     for p in pins:
         if p['number'] in seen:
             continue
         seen.add(p['number'])
+        uniq.append(p)
+
+    # Group named pins per (name, unit, dir) so pins from distinct units of a
+    # multi-unit symbol (e.g. dual flip-flop Q on unit 1 and unit 2) are never
+    # collapsed onto one pin name and silently shorted together. Pins sharing a
+    # name within the same unit (e.g. KiCad KLC stacked GND: one PowerIn, rest
+    # Passive) keep their shared name so `u.GND` connects all of them.
+    unnamed = OrderedDict()     # dir -> [numbers]
+    grouped = OrderedDict()     # (name, unit, dir) -> [numbers]
+    units_by_name = {}
+    for p in uniq:
         d = DIRS.get(p['type'], 'Unspecified')
         if p['name'] in ('~', '', None) or p['name'] == p['number']:
             unnamed.setdefault(d, []).append(p['number'])
         else:
-            named.setdefault((p['name'], d), []).append(p['number'])
+            n, u = p['name'], p['unit']
+            grouped.setdefault((n, u, d), []).append(p['number'])
+            units_by_name.setdefault(n, set()).add(u)
+
+    # Reserve names that do not need disambiguation so suffixed names never
+    # collide with an existing pin name on the same symbol.
+    used_names = {n for (n, _u, _d) in grouped if len(units_by_name[n]) == 1}
+    unit_names = {}             # (name, unit) -> final_name
+    named = []                  # [(final_name, dir, [numbers])]
+    for (n, u, d), nums in grouped.items():
+        if len(units_by_name[n]) == 1:
+            final = n
+        else:
+            final = unit_names.get((n, u))
+            if final is None:
+                cand = f'{n}_{u}'
+                while cand in used_names:
+                    cand += '_'
+                used_names.add(cand)
+                unit_names[(n, u)] = cand
+                final = cand
+        named.append((final, d, nums))
 
     out.write(f'part {name or part_name(lib_id)} = kicad "{lib_id}" {{\n')
-    out.write(f'  prefix = "{symlib.prop(sym, "Reference", "U").rstrip("?")}";\n')
+    out.write(f'  prefix = {quote(symlib.prop(sym, "Reference", "U").rstrip("?"))};\n')
     for field, key in (('value', 'Value'), ('footprint', 'Footprint'), ('datasheet', 'Datasheet')):
         v = symlib.prop(sym, key)
         if v and v != '~':
             out.write(f'  {field} = {quote(v)};\n')
     for d, nums in unnamed.items():
         out.write(f'  pins {", ".join(tok(n) for n in nums)} : {d};\n')
-    width = max((len(tok(n)) for (n, _) in named), default=0)
-    for (name, d), nums in named.items():
-        out.write(f'  pin {tok(name):<{width}} = {", ".join(tok(n) for n in nums)} : {d};\n')
+    width = max((len(tok(n)) for (n, _, _) in named), default=0)
+    for pin_name, d, nums in named:
+        out.write(f'  pin {tok(pin_name):<{width}} = {", ".join(tok(n) for n in nums)} : {d};\n')
     # A diode: two pins, named A and K. Its forward direction is A -> K, so a
     # chain places it without guessing, and it has to name its ends there.
-    uniq = list(OrderedDict((p['number'], p) for p in pins).values())
     if len(uniq) == 2 and {p['name'] for p in uniq} == {'A', 'K'}:
         out.write('  polarized = true;\n')
         out.write('  ends = (A, K);\n')

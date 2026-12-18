@@ -698,6 +698,20 @@ else
   cat "$tmp/names" >> "$tmp/log"; bad "net names: from the outermost pin reference" "$tmp/log"
 fi
 
+# Multi-unit symbols: pins with the same name on distinct units must stay
+# distinct (never merged onto one pin name that would short the units).
+if python3 "$root/weft/py/kicad2weft.py" 4xxx:4013 Amplifier_Operational:LM358 > "$tmp/multi.weft" 2> "$tmp/log" \
+   && grep -q 'pin Q_1 *= *1 : Out;' "$tmp/multi.weft" \
+   && grep -q 'pin Q_2 *= *13 : Out;' "$tmp/multi.weft" \
+   && grep -q 'pin "-_1" *= *2 : In;' "$tmp/multi.weft" \
+   && grep -q 'pin "-_2" *= *6 : In;' "$tmp/multi.weft" \
+   && printf '\nmodule Root() {}\n' >> "$tmp/multi.weft" \
+   && "$weft" check "$tmp/multi.weft" > "$tmp/log" 2>&1; then
+  ok "kicad2weft: multi-unit pins stay distinct per unit"
+else
+  bad "kicad2weft: multi-unit pins stay distinct per unit" "$tmp/log"
+fi
+
 # ---- 4. lexer: weft and rustc agree ----
 # Every value in tests/lex/cases.txt is accepted or rejected by both (rustc
 # sees the file as the input of a macro, like a future `weft!`).
