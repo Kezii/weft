@@ -712,6 +712,32 @@ else
   bad "kicad2weft: multi-unit pins stay distinct per unit" "$tmp/log"
 fi
 
+# Stacked pins in KiCad symbols (Crystal_GND24 pins 2 and 4 share (0, -5.08)):
+# same net succeeds, conflicting nets or net/nc fails loudly instead of shorting.
+cat > "$tmp/stacked_ok.weft" <<'EOF'
+use kicad::Device::Crystal_GND24;
+module Root() {
+  net X1, X2, GND;
+  y = Crystal_GND24();
+  y.1 ~ X1; y.3 ~ X2; y.G ~ GND;
+}
+EOF
+cat > "$tmp/stacked_bad.weft" <<'EOF'
+use kicad::Device::Crystal_GND24;
+module Root() {
+  net X1, X2, A, B;
+  y = Crystal_GND24();
+  y.1 ~ X1; y.3 ~ X2; y.2 ~ A; y.4 ~ B;
+}
+EOF
+if "$weft" build "$tmp/stacked_ok.weft" -o "$tmp/stacked_ok.kicad_sch" > "$tmp/log" 2>&1 \
+   && ! "$weft" build "$tmp/stacked_bad.weft" -o "$tmp/stacked_bad.kicad_sch" > "$tmp/log" 2>&1 \
+   && grep -q 'stacked' "$tmp/log"; then
+  ok "ir2sch: stacked pins reject conflicting nets and allow shared net"
+else
+  bad "ir2sch: stacked pins reject conflicting nets and allow shared net" "$tmp/log"
+fi
+
 # ---- 4. lexer: weft and rustc agree ----
 # Every value in tests/lex/cases.txt is accepted or rejected by both (rustc
 # sees the file as the input of a macro, like a future `weft!`).

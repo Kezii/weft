@@ -183,7 +183,11 @@ def main():
                     [A('dnp'), A('no' if fitted else 'yes')], [A('uuid'), uid(key)]]
             for i, (k, v, hide) in enumerate(props):
                 node.append([A('property'), k, v, [A('at'), ox, oy + 2.54 * (i - 2), 0], hidden() if hide else font()])
+            seen_pins = set()
             for p in upins:
+                if p['number'] in seen_pins:
+                    continue
+                seen_pins.add(p['number'])
                 node.append([A('pin'), p['number'], [A('uuid'), uid(key, 'pin', p['number'])]])
             # a sheet has no instances: KiCad annotates it where it is placed
             if not args.sheet:
@@ -193,9 +197,34 @@ def main():
                 node.append([A('instances'), inst])
             items.append(node)
 
+            # KiCad connects every pin at the exact same (x, y) geometrically.
+            # Refuse to emit silently shorted nets or net/nc conflicts on stacked
+            # pins, and avoid emitting duplicate overlapping labels when stacked
+            # pins share the same net.
+            at_pos = {}
+            def _conn_desc(st):
+                return f'net "{st[1]}"' if st[0] == 'net' else st[0]
+
             for p in upins:
                 px, py = round(ox + p['x'], 4), round(oy - p['y'], 4)
                 net = c['pins'].get(p['number'])
+                if net is not None:
+                    state = ('net', net)
+                elif p['number'] in c['nc']:
+                    state = ('nc', None)
+                else:
+                    state = ('unconnected', None)
+                prev = at_pos.get((px, py))
+                if prev is not None:
+                    prev_num, prev_state = prev
+                    if prev_state != state:
+                        sys.exit(
+                            f"ir2sch: {c['ref']} ({c['lib_id']}): pins {prev_num} and {p['number']} are stacked "
+                            f"at ({p['x']}, {p['y']}) in the KiCad symbol and cannot have different connections "
+                            f"({_conn_desc(prev_state)} vs {_conn_desc(state)})"
+                        )
+                    continue
+                at_pos[(px, py)] = (p['number'], state)
                 if net is not None:
                     kind = 'hierarchical_label' if net in ports else 'label'
                     items.append(label(kind, net, px, py, p['angle'], f"{key}/{p['number']}"))
