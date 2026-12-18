@@ -181,37 +181,45 @@ pub fn rename(ctx: &Ctx, new: &str) -> Result<Vec<(PathBuf, FileEdit)>, String> 
 
     // check the result, and carry designators over
     let Some(main) = &ctx.main else { return Ok(edits) };
-    let Ok(before) = compile::design(main, None, ctx.opts) else {
-        return Ok(edits); // nothing to compare with: a plain textual rename
-    };
-    let after_opts = Options {
-        libs: ctx.opts.libs.clone(),
-        ref_base: ctx.opts.ref_base,
-        lock: ctx.opts.lock.as_ref().map(|l| crate::lock::Config { path: l.path.clone(), write: false }),
-        bom: ctx.opts.bom.clone(),
-        cache: ctx.opts.cache.clone(),
-        overlay,
-        entries: None,
-    };
-    let after = compile::design(main, None, &after_opts)
-        .map_err(|e| format!("renaming `{}` to `{new}` would break the design: {}", r.name, e.msg))?;
-    if !same_circuit(&before, &after) {
-        return Err(format!("renaming `{}` to `{new}` would change the circuit: is `{new}` already used there?", r.name));
+    let targets: Vec<Option<&str>> =
+        if ctx.opts.tops.is_empty() { vec![None] } else { ctx.opts.tops.iter().map(|t| t.as_deref()).collect() };
+    let mut before_designs = Vec::new();
+    for top in &targets {
+        let o = ctx.opts.for_target(*top, false);
+        let Ok(d) = compile::design(main, *top, &o) else {
+            return Ok(edits); // nothing to compare with: a plain textual rename
+        };
+        before_designs.push((*top, d));
     }
-    // components come out in the same order: pair them
-    let mut ids: HashMap<&str, &str> = HashMap::new();
-    for (a, b) in before.comps.iter().zip(&after.comps) {
-        if a.path != b.path {
-            ids.insert(&a.path, &b.path);
+    let mut after_base = ctx.opts.clone();
+    after_base.overlay = overlay;
+    after_base.entries = None;
+    let mut ids: HashMap<String, String> = HashMap::new();
+    for (top, before) in &before_designs {
+        let after_opts = after_base.for_target(*top, false);
+        let after = compile::design(main, *top, &after_opts)
+            .map_err(|e| format!("renaming `{}` to `{new}` would break the design: {}", r.name, e.msg))?;
+        if !same_circuit(before, &after) {
+            return Err(format!("renaming `{}` to `{new}` would change the circuit: is `{new}` already used there?", r.name));
+        }
+        // components come out in the same order: pair them (lock applies to Root)
+        if top.is_none() {
+            for (a, b) in before.comps.iter().zip(&after.comps) {
+                if a.path != b.path {
+                    ids.insert(a.path.clone(), b.path.clone());
+                }
+            }
         }
     }
-    if let Some(lock) = &ctx.opts.lock {
+    if !ids.is_empty()
+        && let Some(lock) = &ctx.opts.lock
+    {
         let text = read(&lock.path);
         let mut changed = false;
         let mut out = String::new();
         for l in text.lines() {
-            match l.split_once(char::is_whitespace) {
-                Some((r, k)) if !l.starts_with('#') && ids.contains_key(k.trim()) => {
+            match l.trim_start().split_once(char::is_whitespace) {
+                Some((r, k)) if !l.trim_start().starts_with('#') && ids.contains_key(k.trim()) => {
                     out.push_str(&format!("{r} {}\n", ids[k.trim()]));
                     changed = true;
                 }
@@ -525,11 +533,19 @@ pub struct Hint {
 /// written). A call inside a module used n times creates n components.
 pub fn designators(main: &Path, opts: &Options) -> HashMap<PathBuf, Vec<Hint>> {
     let mut out: HashMap<PathBuf, Vec<Hint>> = HashMap::new();
-    let Ok(d) = compile::design(main, None, opts) else { return out };
+    let targets: Vec<Option<&str>> = if opts.tops.is_empty() { vec![None] } else { opts.tops.iter().map(|t| t.as_deref()).collect() };
     let mut at: BTreeMap<(PathBuf, usize, usize), Vec<String>> = BTreeMap::new();
-    // after the `)` of the call
-    for c in &d.comps {
-        at.entry((canon(&c.end.file), c.end.line - 1, c.end.col)).or_default().push(c.ref_.clone());
+    let mut bom_at: BTreeMap<(PathBuf, usize, usize), Vec<String>> = BTreeMap::new();
+    for top in targets {
+        let o = opts.for_target(top, false);
+        let Ok(d) = compile::design(main, top, &o) else { continue };
+        // after the `)` of the call
+        for c in &d.comps {
+            at.entry((canon(&c.end.file), c.end.line - 1, c.end.col)).or_default().push(c.ref_.clone());
+        }
+        for (end, refs) in &d.bom_hits {
+            bom_at.entry((canon(&end.file), end.line - 1, end.col)).or_default().extend(refs.iter().cloned());
+        }
     }
     const SHOWN: usize = 4;
     let cut = |refs: &[String]| {
@@ -545,10 +561,11 @@ pub fn designators(main: &Path, opts: &Options) -> HashMap<PathBuf, Vec<Hint>> {
         out.entry(path).or_default().push(Hint { is_type: false, line, col, label, tooltip });
     }
     // BOM entries: how many components they match, and which
-    for (end, refs) in &d.bom_hits {
-        let (label, tooltip) = cut(refs);
+    for ((path, line, col), mut refs) in bom_at {
+        refs.sort_by_key(|r| crate::bom::ref_order(r));
+        let (label, tooltip) = cut(&refs);
         let label = format!("{}× {label}", refs.len());
-        out.entry(canon(&end.file)).or_default().push(Hint { is_type: false, line: end.line - 1, col: end.col, label, tooltip });
+        out.entry(path).or_default().push(Hint { is_type: false, line, col, label, tooltip });
     }
     out
 }

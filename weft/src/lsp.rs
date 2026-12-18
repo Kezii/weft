@@ -193,10 +193,21 @@ impl Server {
         opts.ref_base = p.m.package.ref_base;
         let bom = p.bom();
         opts.bom = Some(bom.clone());
-        opts.lock = Some(crate::lock::Config { path: p.path("weft.lock"), write: false });
+        let lock = p.path("weft.lock");
+        opts.lock = Some(crate::lock::Config { path: lock.canonicalize().unwrap_or(lock), write: false });
         // the modules [sheets] writes are entry points too: what no entry
         // point reaches is dead code
-        opts.entries = Some(p.m.sheets.keys().cloned().collect());
+        let mut sheets: Vec<String> = p.m.sheets.keys().cloned().collect();
+        sheets.sort();
+        let mut tops = Vec::new();
+        if p.builds_top() {
+            tops.push(None);
+        }
+        for m in &sheets {
+            tops.push(Some(m.clone()));
+        }
+        opts.tops = tops;
+        opts.entries = Some(sheets);
         let main = p.path(&p.m.package.source);
         let main = main.canonicalize().unwrap_or(main);
         (opts, Some(bom.path), Some(main))
@@ -638,7 +649,7 @@ impl Server {
         let (opts, bom, main) = self.project(path);
         let mut result = None;
         if let Some(main) = &main {
-            let (seen, r) = compile::check(main, None, &opts);
+            let (seen, r) = compile::check_all(main, &opts);
             if seen.iter().any(|s| s == path) {
                 result = Some((seen, r));
             }

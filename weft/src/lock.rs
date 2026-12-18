@@ -10,6 +10,7 @@ use crate::elab::Design;
 use crate::parse::Error;
 use std::path::PathBuf;
 
+#[derive(Clone)]
 pub struct Config {
     pub path: PathBuf,
     pub write: bool,

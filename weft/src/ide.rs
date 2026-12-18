@@ -997,15 +997,23 @@ pub fn hover(ctx: &Ctx) -> Option<String> {
 fn bom_fields(ctx: &Ctx, call: &Call) -> Option<String> {
     let main = ctx.main.as_ref()?;
     let bom = ctx.opts.bom.as_ref()?;
-    let d = compile::design(main, None, ctx.opts).ok()?;
     let here = |l: &parse::Loc| PathBuf::from(&*l.file).canonicalize().ok().as_deref() == Some(ctx.path);
-    let c = d.comps.iter().find(|c| c.end.line == call.end.line && c.end.col == call.end.col && here(&c.end))?;
+    let targets: Vec<Option<&str>> =
+        if ctx.opts.tops.is_empty() { vec![None] } else { ctx.opts.tops.iter().map(|t| t.as_deref()).collect() };
     let name = bom.path.file_name()?.to_string_lossy();
-    if c.bom_fields.is_empty() {
-        return Some(format!("\n\n**{name}**: nothing"));
+    for top in targets {
+        let o = ctx.opts.for_target(top, false);
+        let Ok(d) = compile::design(main, top, &o) else { continue };
+        let Some(c) = d.comps.iter().find(|c| c.end.line == call.end.line && c.end.col == call.end.col && here(&c.end)) else {
+            continue;
+        };
+        if c.bom_fields.is_empty() {
+            return Some(format!("\n\n**{name}**: nothing"));
+        }
+        let shown: Vec<String> = c.bom_fields.iter().map(|k| format!("{k} `{}`", c.field(k).unwrap_or(""))).collect();
+        return Some(format!("\n\n**{name}**: {}", shown.join(" · ")));
     }
-    let shown: Vec<String> = c.bom_fields.iter().map(|k| format!("{k} `{}`", c.field(k).unwrap_or(""))).collect();
-    Some(format!("\n\n**{name}**: {}", shown.join(" · ")))
+    None
 }
 
 // ---------------------------------------------------------------- definition

@@ -56,6 +56,7 @@ impl ParseCache {
 }
 
 /// Compile options that come from the project.
+#[derive(Clone)]
 pub struct Options {
     /// Local KiCad libraries: nickname -> .kicad_sym. They win over global
     /// libraries with the same nickname.
@@ -77,6 +78,9 @@ pub struct Options {
     /// `None` does not warn (the per-sheet compilations of a project, so that
     /// each dead module is reported once).
     pub entries: Option<Vec<String>>,
+    /// Entry targets for multi-target project checks in the language server:
+    /// `None` means `Root`, `Some(m)` means a `[sheets]` module.
+    pub tops: Vec<Option<String>>,
 }
 
 impl Default for Options {
@@ -89,7 +93,24 @@ impl Default for Options {
             overlay: HashMap::new(),
             cache: ParseCache::default(),
             entries: Some(Vec::new()),
+            tops: vec![None],
         }
+    }
+}
+
+impl Options {
+    /// Options adjusted for elaborating one entry target (`None` = `Root`,
+    /// `Some(m)` = a `[sheets]` module). Sheets do not use `weft.lock`, and
+    /// dead-code warnings are emitted only when `report_dead` is true.
+    pub fn for_target(&self, top: Option<&str>, report_dead: bool) -> Options {
+        let mut o = self.clone();
+        if top.is_some() {
+            o.lock = None;
+        }
+        if !report_dead {
+            o.entries = None;
+        }
+        o
     }
 }
 
@@ -224,6 +245,52 @@ pub fn check(file: &Path, top: Option<&str>, opts: &Options) -> (Vec<PathBuf>, R
     let mut seen = Vec::new();
     let r = elaborate(file, top, opts, &mut seen).map(|d| d.warnings.into_iter().chain(d.bom_missing).collect());
     (seen, r)
+}
+
+/// Checks every entry target in `opts.tops` (`Root` when built, plus each
+/// `[sheets]` module) without writing anything, merging seen files and
+/// diagnostics.
+pub fn check_all(file: &Path, opts: &Options) -> (Vec<PathBuf>, Result<Vec<Error>, Error>) {
+    let targets: Vec<Option<&str>> = if opts.tops.is_empty() { vec![None] } else { opts.tops.iter().map(|t| t.as_deref()).collect() };
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut warnings: Vec<Error> = Vec::new();
+    let mut errors: Vec<Error> = Vec::new();
+    let mut seen_warn = Vec::new();
+    for (i, top) in targets.into_iter().enumerate() {
+        let o = opts.for_target(top, i == 0);
+        let (s, r) = check(file, top, &o);
+        for p in s {
+            if !seen.contains(&p) {
+                seen.push(p);
+            }
+        }
+        match r {
+            Ok(ws) => {
+                for w in ws {
+                    let key = (w.loc.as_ref().map(|l| (l.file.to_string(), l.line, l.col)), w.msg.clone());
+                    if !seen_warn.contains(&key) {
+                        seen_warn.push(key);
+                        warnings.push(w);
+                    }
+                }
+            }
+            Err(mut e) => {
+                let also = std::mem::take(&mut e.also);
+                errors.push(e);
+                errors.extend(also);
+                // If parsing/loading failed on the first target, every target
+                // would report the exact same parse/load error.
+                if i == 0 && targets_parse_or_load_failed(&errors) {
+                    break;
+                }
+            }
+        }
+    }
+    if errors.is_empty() { (seen, Ok(warnings)) } else { (seen, Err(Error::many(errors))) }
+}
+
+fn targets_parse_or_load_failed(errors: &[Error]) -> bool {
+    errors.iter().any(|e| e.loc.is_some() && !e.msg.starts_with("module ") && !e.msg.contains("unconnected") && !e.msg.contains("net "))
 }
 
 /// Elaborates without writing anything (the lock is read, not updated):

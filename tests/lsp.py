@@ -505,6 +505,23 @@ check('dead code: a module no entry point reaches is a warning',
       any(d.get('severity') == 2 and 'module `Spare` is dead code' in d['message'] and d['range']['start']['line'] == 7 for d in ds), ds)
 send('textDocument/didClose', {'textDocument': {'uri': main.as_uri()}})
 
+# ---- [sheets]-only project (no `Root` module) ----
+dcdc = (root / 'examples' / 'kicad_project_integration' / 'dcdc' / 'dcdc.weft').resolve()
+dcdc_src = dcdc.read_text()
+send('textDocument/didOpen', {'textDocument': {
+    'uri': dcdc.as_uri(), 'languageId': 'weft', 'version': 1, 'text': dcdc_src,
+}})
+ds = diagnostics(dcdc)
+check('sheets project: compiles without a Root module', not any('Root' in m for _, m in ds), ds)
+send('textDocument/inlayHint', {
+    'textDocument': {'uri': dcdc.as_uri()},
+    'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': len(dcdc_src.splitlines()), 'character': 0}},
+}, request=True)
+hints = recv()['result']
+hint_labels = [h['label'] for h in (hints or [])]
+check('sheets project: inlay hints show sheet designators', any(l.startswith('R') or l.startswith('C') for l in hint_labels), hint_labels)
+send('textDocument/didClose', {'textDocument': {'uri': dcdc.as_uri()}})
+
 send('shutdown', None, request=True)
 recv()
 send('exit', None)
