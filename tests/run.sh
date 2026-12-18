@@ -738,6 +738,15 @@ else
   bad "ir2sch: stacked pins reject conflicting nets and allow shared net" "$tmp/log"
 fi
 
+# --top on a project submodule must never overwrite weft.lock.
+rm -rf "$tmp/top-lock" && cp -r "$root/examples/usb_c" "$tmp/top-lock"
+if (cd "$tmp/top-lock" && "$weft" check --top AcCouple && "$weft" build --top AcCouple -o "$tmp/sub.kicad_sch") > "$tmp/log" 2>&1 \
+   && cmp -s "$root/examples/usb_c/weft.lock" "$tmp/top-lock/weft.lock"; then
+  ok "lock: --top does not overwrite weft.lock"
+else
+  bad "lock: --top does not overwrite weft.lock" "$tmp/log"
+fi
+
 # ---- 4. lexer: weft and rustc agree ----
 # Every value in tests/lex/cases.txt is accepted or rejected by both (rustc
 # sees the file as the input of a macro, like a future `weft!`).

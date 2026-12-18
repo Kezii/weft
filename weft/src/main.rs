@@ -271,7 +271,9 @@ fn run(mut args: Args) -> Result<bool, Error> {
                         build(&Build {
                             src: p.path(&p.m.package.source),
                             top: top.clone(),
-                            opts: project_opts(&p, true)?,
+                            // `--top` builds a single submodule: never overwrite
+                            // the full project's weft.lock with a partial design.
+                            opts: project_opts(&p, top.is_none())?,
                             symbols: symbols.clone(),
                             out: out.clone(),
                             sheet: false,
@@ -279,7 +281,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                         })?;
                         println!("   wrote {}", out.display());
                     }
-                    let sheets = p.sheets();
+                    let sheets = if top.is_none() { p.sheets() } else { Vec::new() };
                     // with [sheets] only, the first sheet reports the dead modules
                     let mut report = !built;
                     for (module, file) in &sheets {
@@ -304,16 +306,15 @@ fn run(mut args: Args) -> Result<bool, Error> {
 
         "check" | "ir" => {
             let top = args.opt("--top")?;
-            let from_project = args.v.is_empty();
-            let (src, top, opts) = match args.pos() {
-                Some(s) => (PathBuf::from(s), top, Options::default()),
+            let (src, project, opts) = match args.pos() {
+                Some(s) => (PathBuf::from(s), None, Options::default()),
                 None => {
                     let p = Project::find()?;
-                    (p.path(&p.m.package.source), top, project_opts(&p, cmd == "check")?)
+                    let opts = project_opts(&p, cmd == "check" && top.is_none())?;
+                    (p.path(&p.m.package.source), Some(p), opts)
                 }
             };
             args.done()?;
-            let project = if from_project { Some(Project::find()?) } else { None };
             let built = project.as_ref().is_none_or(|p| p.builds_top() || top.is_some() || cmd == "ir");
             if built {
                 let d = compile::compile(&src, top.as_deref(), &opts)?;
@@ -323,7 +324,9 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 }
             }
             // the modules of [sheets], each on its own
-            if let Some(p) = &project {
+            if top.is_none()
+                && let Some(p) = &project
+            {
                 let sheets: Vec<String> = p.sheets().into_iter().map(|(m, _)| m).collect();
                 // with [sheets] only, the first sheet reports the dead modules
                 let mut report = !built;
