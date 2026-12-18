@@ -54,7 +54,7 @@ pub fn write(d: &Design, cfg: &Config) -> Result<(), Error> {
     for n in &d.lock_notes {
         eprintln!("warning: {file}: {n}");
     }
-    std::fs::write(&cfg.path, &out).map_err(|e| Error::bare(format!("{file}: {e}")))?;
+    crate::home::atomic_write(&cfg.path, out.as_bytes(), false).map_err(|e| Error::bare(format!("{file}: {}", e.msg)))?;
     eprintln!("   updated {file}");
     Ok(())
 }

@@ -1,19 +1,74 @@
 //! The global weft directory (like ~/.cargo): embedded Python scripts and the
-//! converted KiCad library. Currently /tmp/weft; `WEFT_HOME` overrides it.
+//! converted KiCad library. `WEFT_HOME` overrides the OS cache directory default.
 
 use crate::parse::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn non_empty_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
 
 pub fn home() -> PathBuf {
-    std::env::var_os("WEFT_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp/weft"))
+    if let Some(p) = non_empty_env("WEFT_HOME") {
+        return p;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(p) = non_empty_env("LOCALAPPDATA") {
+        return p.join("weft");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(p) = non_empty_env("HOME") {
+        return p.join("Library").join("Caches").join("weft");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(p) = non_empty_env("XDG_CACHE_HOME") {
+            return p.join("weft");
+        }
+        if let Some(p) = non_empty_env("HOME") {
+            return p.join(".cache").join("weft");
+        }
+    }
+    std::env::temp_dir().join("weft")
+}
+
+/// Rejects path separators and traversal components in library nicknames.
+pub fn validate_lib_name(nick: &str) -> Result<(), Error> {
+    if nick.is_empty() || nick == "." || nick == ".." || nick.contains('/') || nick.contains('\\') || nick.contains('\0') {
+        return Err(Error::bare(format!("invalid library name `{nick}`")));
+    }
+    Ok(())
+}
+
+/// Writes `data` to a unique sibling temporary file and atomically renames it
+/// onto `path`, optionally marking it read-only first.
+pub fn atomic_write(path: &Path, data: &[u8], readonly: bool) -> Result<(), Error> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, data).map_err(|e| Error::bare(format!("{}: {e}", path.display())))?;
+    if readonly {
+        read_only(&tmp);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::bare(format!("{}: {e}", path.display())));
+    }
+    Ok(())
 }
 
 /// Files under WEFT_HOME (std, converted libraries) are generated: read-only
 /// for the session, so their parsed form can be shared between compilations.
 pub fn generated(p: &Path) -> bool {
     let h = home();
-    p.starts_with(h.canonicalize().unwrap_or(h))
+    let h = h.canonicalize().unwrap_or(h);
+    let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    p.starts_with(h)
 }
 
 /// Python scripts embedded in the binary: all KiCad I/O.
@@ -49,15 +104,10 @@ fn script_dir() -> Result<PathBuf, Error> {
     let dir = home().join("py").join(format!("{h:016x}"));
     if !dir.join(".ok").exists() {
         mkdir(&dir)?;
-        // Temporary name unique to this process and thread, then an atomic
-        // rename: a concurrent reader never sees a half-written script.
-        let id = format!("{}.{:?}", std::process::id(), std::thread::current().id());
         for (n, s) in SCRIPTS {
-            let tmp = dir.join(format!("{n}.{id}.tmp"));
-            std::fs::write(&tmp, s).map_err(|e| Error::bare(format!("{n}: {e}")))?;
-            std::fs::rename(&tmp, dir.join(n)).map_err(|e| Error::bare(format!("{n}: {e}")))?;
+            atomic_write(&dir.join(n), s.as_bytes(), false)?;
         }
-        std::fs::write(dir.join(".ok"), "").ok();
+        atomic_write(&dir.join(".ok"), b"", false).ok();
     }
     Ok(dir)
 }
@@ -93,12 +143,7 @@ fn converted_by_this_version(file: &Path) -> bool {
 
 fn mark_converted(file: &Path) {
     read_only(file);
-    std::fs::write(stamp_path(file), converter_stamp()).ok();
-}
-
-/// Removes a generated file before regenerating it (it is read-only).
-fn remove_generated(p: &Path) {
-    std::fs::remove_file(p).ok();
+    atomic_write(&stamp_path(file), converter_stamp().as_bytes(), false).ok();
 }
 
 fn python_command(script: &str, args: &[String]) -> Result<(Command, String), Error> {
@@ -192,8 +237,7 @@ pub fn std_file(name: &str) -> Result<PathBuf, Error> {
     let file = dir.join(format!("{name}.weft"));
     if !file.exists() {
         mkdir(&dir)?;
-        std::fs::write(&file, text).map_err(|e| Error::bare(format!("{}: {e}", file.display())))?;
-        read_only(&file);
+        atomic_write(&file, text.as_bytes(), true)?;
     }
     Ok(file)
 }
@@ -217,12 +261,12 @@ pub fn kicad_lib_captured(nick: &str, force: bool) -> (Result<PathBuf, Error>, S
 }
 
 fn convert_kicad_lib(nick: &str, force: bool, log: &mut String, capture: bool) -> Result<PathBuf, Error> {
+    validate_lib_name(nick)?;
     let dir = home().join("kicad");
     let file = dir.join(format!("{nick}.weft"));
     if force || !file.exists() || !converted_by_this_version(&file) {
         mkdir(&dir)?;
         log.push_str(&format!("   converting KiCad library `{nick}` -> {}\n", file.display()));
-        remove_generated(&file);
         let args = ["--lib".into(), nick.into(), "-o".into(), file.display().to_string()];
         // Always capture child stdout/stderr so background library conversions
         // during `weft lsp` or `weft ir` can never write to protocol stdout.
@@ -246,6 +290,7 @@ fn convert_kicad_lib(nick: &str, force: bool, log: &mut String, capture: bool) -
 /// path: copies of a project share one conversion, and an edited .kicad_sym
 /// gets a new one.
 pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
+    validate_lib_name(nick)?;
     let abs = sym.canonicalize().map_err(|e| Error::bare(format!("library `{nick}`: {}: {e}", sym.display())))?;
     let bytes = std::fs::read(&abs).map_err(|e| Error::bare(format!("library `{nick}`: {}: {e}", abs.display())))?;
     let h = fnv(nick.bytes().chain(bytes.iter().copied()));
@@ -255,7 +300,6 @@ pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
         mkdir(&dir)?;
         eprintln!("   converting local library `{nick}` ({})", abs.display());
         let args = ["-s".into(), format!("{nick}={}", abs.display()), "--lib".into(), nick.into(), "-o".into(), file.display().to_string()];
-        remove_generated(&file);
         let mut child_log = String::new();
         let ok = python_captured("kicad2weft.py", &args, &mut child_log)?;
         eprint!("{child_log}");
@@ -283,4 +327,19 @@ pub fn export_net(sch: &Path, out: &Path) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_traversal_lib_names() {
+        assert!(validate_lib_name("Device").is_ok());
+        assert!(validate_lib_name("74xx").is_ok());
+        assert!(validate_lib_name("PCM_JLCPCB-Resistors").is_ok());
+        for bad in ["", ".", "..", "../Device", "a/b", "a\\b", "x\0y"] {
+            assert!(validate_lib_name(bad).is_err(), "expected `{bad}` to be rejected");
+        }
+    }
 }

@@ -56,7 +56,7 @@ Designators are kept in weft.lock, keyed by what each component connects, so
 reordering the source does not renumber anything; delete it to renumber.
 Inside a KiCad project, [sheets] in Weft.toml writes modules as sheets for
 KiCad to place and annotate (examples/kicad_project_integration).
-Global directory: $WEFT_HOME, default /tmp/weft. Requires python3 and kicad-cli.
+Global directory: $WEFT_HOME (default: OS cache dir, e.g. ~/.cache/weft). Requires python3 and kicad-cli.
 ";
 
 struct Args {

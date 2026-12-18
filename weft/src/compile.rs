@@ -119,14 +119,26 @@ impl Loader<'_> {
                 Ok((f, format!("std::{name}"), rest.to_vec()))
             }
             _ => {
+                for seg in path {
+                    if seg.is_empty() || seg == "." || seg == ".." || seg.contains('/') || seg.contains('\\') || seg.contains('\0') {
+                        return Err(Error::at(loc, format!("`use {}`: invalid path segment `{seg}`", show(path))));
+                    }
+                }
+                let with_weft = |segs: &[String]| -> PathBuf {
+                    let mut rel: PathBuf = segs.iter().collect();
+                    let mut os = rel.into_os_string();
+                    os.push(".weft");
+                    rel = PathBuf::from(os);
+                    rel
+                };
                 for k in (1..=path.len()).rev() {
-                    let rel: PathBuf = path[..k].iter().collect::<PathBuf>().with_extension("weft");
+                    let rel = with_weft(&path[..k]);
                     let f = self.root.join(&rel);
-                    if f.exists() {
+                    if f.is_file() {
                         return Ok((f, show(&path[..k]), path[k..].to_vec()));
                     }
                 }
-                let rel: PathBuf = path.iter().collect::<PathBuf>().with_extension("weft");
+                let rel = with_weft(path);
                 Err(Error::at(loc, format!("`use {}`: file {} not found", show(path), rel.display())))
             }
         }
