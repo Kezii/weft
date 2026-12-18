@@ -110,9 +110,11 @@ fn python_command(script: &str, args: &[String]) -> Result<(Command, String), Er
 }
 
 /// Runs an embedded script; returns whether it succeeded.
+/// Stdin is always closed so a helper script cannot steal input from a
+/// caller such as `weft lsp`.
 pub fn python(script: &str, args: &[String]) -> Result<bool, Error> {
     let (mut c, py) = python_command(script, args)?;
-    let status = c.status().map_err(|e| Error::bare(format!("cannot run {py}: {e}")))?;
+    let status = c.stdin(std::process::Stdio::null()).status().map_err(|e| Error::bare(format!("cannot run {py}: {e}")))?;
     Ok(status.success())
 }
 
@@ -222,7 +224,15 @@ fn convert_kicad_lib(nick: &str, force: bool, log: &mut String, capture: bool) -
         log.push_str(&format!("   converting KiCad library `{nick}` -> {}\n", file.display()));
         remove_generated(&file);
         let args = ["--lib".into(), nick.into(), "-o".into(), file.display().to_string()];
-        let ok = if capture { python_captured("kicad2weft.py", &args, log)? } else { python("kicad2weft.py", &args)? };
+        // Always capture child stdout/stderr so background library conversions
+        // during `weft lsp` or `weft ir` can never write to protocol stdout.
+        let mut child_log = String::new();
+        let ok = python_captured("kicad2weft.py", &args, &mut child_log)?;
+        if capture {
+            log.push_str(&child_log);
+        } else {
+            eprint!("{child_log}");
+        }
         if !ok {
             return Err(Error::bare(format!("converting library `{nick}` failed")));
         }
@@ -246,7 +256,10 @@ pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
         eprintln!("   converting local library `{nick}` ({})", abs.display());
         let args = ["-s".into(), format!("{nick}={}", abs.display()), "--lib".into(), nick.into(), "-o".into(), file.display().to_string()];
         remove_generated(&file);
-        if !python("kicad2weft.py", &args)? {
+        let mut child_log = String::new();
+        let ok = python_captured("kicad2weft.py", &args, &mut child_log)?;
+        eprint!("{child_log}");
+        if !ok {
             return Err(Error::bare(format!("converting local library `{nick}` failed")));
         }
         mark_converted(&file);
