@@ -375,14 +375,14 @@ pub enum Arg {
 // ---------------------------------------------------------------- cursor
 
 struct Cursor {
-    toks: Vec<TT>,
+    toks: Vec<Option<TT>>,
     pos: usize,
     end: Loc,
 }
 
 impl Cursor {
     fn new(toks: Vec<TT>, end: Loc) -> Self {
-        Cursor { toks, pos: 0, end }
+        Cursor { toks: toks.into_iter().map(Some).collect(), pos: 0, end }
     }
 
     fn sub(&self, toks: Vec<TT>, end: Loc) -> Cursor {
@@ -390,7 +390,7 @@ impl Cursor {
     }
 
     fn loc(&self) -> Loc {
-        match self.toks.get(self.pos) {
+        match self.peek() {
             Some(t) => t.loc().clone(),
             None => self.end.clone(),
         }
@@ -410,15 +410,15 @@ impl Cursor {
     }
 
     fn peek(&self) -> Option<&TT> {
-        self.toks.get(self.pos)
+        self.peek_at(0)
     }
 
     fn peek_at(&self, n: usize) -> Option<&TT> {
-        self.toks.get(self.pos + n)
+        self.toks.get(self.pos + n).and_then(Option::as_ref)
     }
 
     fn next(&mut self) -> Option<TT> {
-        let t = self.toks.get(self.pos).cloned();
+        let t = self.toks.get_mut(self.pos).and_then(Option::take);
         self.pos += 1;
         t
     }
@@ -498,7 +498,7 @@ impl Cursor {
         match self.peek() {
             Some(TT::Group(g, ..)) if *g == d => match self.next() {
                 // the group is moved out of its token, not copied
-                Some(TT::Group(_, toks, _, close)) => Ok((toks, close)),
+                Some(TT::Group(_, ref mut toks, _, ref close)) => Ok((std::mem::take(toks), close.clone())),
                 _ => unreachable!("peek found the group"),
             },
             _ => self.err(format!("expected `{}`, found {}", d.open(), self.describe())),
@@ -1029,10 +1029,10 @@ fn parse_stmt(c: &mut Cursor) -> Result<Stmt> {
 
 /// `[` branches nest by recursion (one `parse_chain`/`parse_elem` pair per
 /// level), so the nesting depth is bounded: a file of tens of thousands of
-/// `[` must not exhaust the stack. 256 is far beyond any realistic
-/// parallel-branch schematic (module instantiation allows 64 levels of
-/// nesting, elab.rs) and still leaves the recursion shallow.
-const MAX_BRANCH_DEPTH: usize = 256;
+/// `[` must not exhaust the stack, even in unoptimized debug builds (2 MiB
+/// test threads). 128 is far beyond any realistic parallel-branch schematic
+/// (module instantiation allows 64 levels of nesting, elab.rs).
+const MAX_BRANCH_DEPTH: usize = 128;
 
 fn parse_chain(c: &mut Cursor, depth: usize) -> Result<Chain> {
     let loc = c.loc();
@@ -1170,7 +1170,7 @@ fn parse_value(c: &mut Cursor) -> Result<Value> {
     // minus sign in front of a number
     if c.is_punct('-') && matches!(c.peek_at(1), Some(TT::Literal(..))) {
         c.next();
-        if let Some(TT::Literal(l, _)) = c.next() {
+        if let Some(TT::Literal(ref l, _)) = c.next() {
             return Ok(Value::Text(format!("-{l}")));
         }
     }
@@ -1197,7 +1197,9 @@ fn parse_node(c: &mut Cursor) -> Result<Node> {
         if c.is_punct('.') {
             c.next();
             subs.push(match c.next() {
-                Some(TT::Ident(text, loc) | TT::Literal(text, loc)) => Name { text, loc, quoted: false },
+                Some(TT::Ident(ref mut text, ref loc) | TT::Literal(ref mut text, ref loc)) => {
+                    Name { text: std::mem::take(text), loc: loc.clone(), quoted: false }
+                }
                 _ => return Err(Error::at(&loc, "expected a pin, port or signal name after `.`")),
             });
         } else if matches!(c.peek(), Some(TT::Group(Delim::Bracket, inner, ..))
@@ -1508,7 +1510,7 @@ mod tests {
     fn branch_nesting_is_bounded() {
         // `[` branches nest by recursion, so the depth is bounded: a file of
         // tens of thousands of `[` is a clean error, not a lost stack
-        let src = format!("module M() {{ {} a {}; }}", "[".repeat(1000), "]".repeat(1000));
+        let src = format!("module M() {{ {} a {}; }}", "[".repeat(10_000), "]".repeat(10_000));
         assert!(err(&src).contains("branches nested too deeply"));
 
         // a schematic-shaped nesting parses

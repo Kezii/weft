@@ -54,6 +54,27 @@ impl TT {
     }
 }
 
+impl Drop for TT {
+    fn drop(&mut self) {
+        // Iterative drop so deeply nested groups (e.g. tens of thousands of `[`)
+        // cannot overflow the stack.
+        let TT::Group(_, toks, _, _) = self else { return };
+        if toks.is_empty() {
+            return;
+        }
+        let mut stack = vec![std::mem::take(toks)];
+        while let Some(v) = stack.pop() {
+            for mut t in v {
+                if let TT::Group(_, inner, _, _) = &mut t
+                    && !inner.is_empty()
+                {
+                    stack.push(std::mem::take(inner));
+                }
+            }
+        }
+    }
+}
+
 impl fmt::Display for TT {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
