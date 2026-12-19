@@ -3,8 +3,9 @@
 
 use crate::diag::{Error, Fix, Loc, Result};
 use crate::parse::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const DIRS: &[&str] = &["In", "Out", "Io", "Od", "Oe", "Tri", "Passive", "PowerIn", "PowerOut", "Nc", "Free", "Unspecified"];
@@ -25,6 +26,8 @@ pub enum Import {
 
 pub struct SourceFile {
     pub path: String,
+    /// Canonical path of `path`, computed once on load.
+    pub canon: PathBuf,
     /// Short name used in messages: `kicad::Device`, `usb_c`.
     pub label: String,
     /// The parsed items, shared with the other compilations of a session
@@ -144,8 +147,11 @@ impl Part {
 
 pub struct Defs<'a> {
     files: &'a [SourceFile],
-    locals: Vec<HashMap<String, Kind>>,
-    pub(crate) parts: HashMap<DefId, Arc<Part>>,
+    locals: Vec<HashMap<&'a str, Kind>>,
+    raw_parts: Vec<HashMap<&'a str, &'a PartDef>>,
+    /// Resolved parts: user-defined parts are populated eagerly in `collect`,
+    /// while generated KiCad library parts are resolved lazily on first use.
+    parts: RefCell<HashMap<DefId, Arc<Part>>>,
     pub(crate) ifaces: HashMap<DefId, Iface>,
     pub(crate) modules: HashMap<DefId, &'a ModuleDef>,
 }
@@ -259,7 +265,7 @@ impl<'a> Defs<'a> {
         }
         let mut dead: Vec<&'a ModuleDef> = Vec::new();
         for (id, m) in &self.modules {
-            if live.contains(id) || crate::home::generated(Path::new(&self.files[id.0].path)) {
+            if live.contains(id) || crate::home::generated(&self.files[id.0].canon) {
                 continue;
             }
             dead.push(m);
@@ -276,8 +282,15 @@ impl<'a> Defs<'a> {
         self.resolve(file, path, &loc).ok()
     }
 
-    pub fn part(&self, id: &DefId) -> Option<&Part> {
-        self.parts.get(id).map(|p| p.as_ref())
+    pub fn part(&self, id: &DefId) -> Option<Arc<Part>> {
+        self.part_checked(id).ok()
+    }
+
+    pub(crate) fn part_checked(&self, id: &DefId) -> Result<Arc<Part>> {
+        if let Some(p) = self.parts.borrow().get(id) {
+            return Ok(Arc::clone(p));
+        }
+        self.resolve_part(id, &mut Vec::new())
     }
 
     pub fn iface(&self, id: &DefId) -> Option<&Iface> {
@@ -294,7 +307,7 @@ impl<'a> Defs<'a> {
 
     /// The definitions of a file: (name, kind).
     pub fn items_of(&self, file: usize) -> Vec<(String, Kind)> {
-        let mut v: Vec<(String, Kind)> = self.locals[file].iter().map(|(n, k)| (n.clone(), *k)).collect();
+        let mut v: Vec<(String, Kind)> = self.locals[file].iter().map(|(&n, &k)| (n.to_string(), k)).collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
@@ -303,23 +316,24 @@ impl<'a> Defs<'a> {
     /// imported by name, and glob imports (a name in several globs is left out,
     /// as it would be ambiguous).
     pub fn visible(&self, file: usize) -> Vec<(String, Kind, DefId)> {
-        let mut v: Vec<(String, Kind, DefId)> = self.locals[file].iter().map(|(n, k)| (n.clone(), *k, (file, n.clone()))).collect();
-        let mut globbed: HashMap<String, Vec<(Kind, DefId)>> = HashMap::new();
+        let mut v: Vec<(String, Kind, DefId)> =
+            self.locals[file].iter().map(|(&n, &k)| (n.to_string(), k, (file, n.to_string()))).collect();
+        let mut globbed: HashMap<&'a str, Vec<(Kind, DefId)>> = HashMap::new();
         for imp in &self.files[file].imports {
             match imp {
                 Import::Item { alias, file: f, name, .. } => {
-                    if let Some(k) = self.locals[*f].get(name)
+                    if let Some(&k) = self.locals[*f].get(name.as_str())
                         && !v.iter().any(|(x, ..)| x == alias)
                     {
-                        v.push((alias.clone(), *k, (*f, name.clone())));
+                        v.push((alias.clone(), k, (*f, name.clone())));
                     }
                 }
                 Import::Glob { file: f } => {
-                    for (n, k) in &self.locals[*f] {
-                        let entry = globbed.entry(n.clone()).or_default();
-                        let id = (*f, n.clone());
+                    for (&n, &k) in &self.locals[*f] {
+                        let entry = globbed.entry(n).or_default();
+                        let id = (*f, n.to_string());
                         if !entry.iter().any(|(_, existing)| *existing == id) {
-                            entry.push((*k, id));
+                            entry.push((k, id));
                         }
                     }
                 }
@@ -327,9 +341,9 @@ impl<'a> Defs<'a> {
             }
         }
         for (n, mut found) in globbed {
-            if found.len() == 1 && !v.iter().any(|(x, ..)| *x == n) {
+            if found.len() == 1 && !v.iter().any(|(x, ..)| x == n) {
                 let (k, id) = found.pop().unwrap();
-                v.push((n, k, id));
+                v.push((n.to_string(), k, id));
             }
         }
         v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -373,40 +387,48 @@ fn module_calls(body: &[Stmt]) -> Vec<&Call> {
 }
 
 pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
-    let mut locals = vec![HashMap::new(); files.len()];
-    let mut raw_parts: BTreeMap<DefId, &PartDef> = BTreeMap::new();
+    let mut locals: Vec<HashMap<&str, Kind>> = Vec::with_capacity(files.len());
+    let mut raw_parts: Vec<HashMap<&str, &PartDef>> = Vec::with_capacity(files.len());
+    let mut eager_parts: Vec<DefId> = Vec::new();
     let mut raw_ifaces: Vec<(DefId, &InterfaceDef)> = Vec::new();
     let mut modules = HashMap::new();
     for (fi, f) in files.iter().enumerate() {
+        let is_gen = crate::home::generated(&f.canon);
+        let mut loc_map: HashMap<&str, Kind> = HashMap::with_capacity(f.items.len());
+        let mut part_map: HashMap<&str, &PartDef> = HashMap::new();
         for it in f.items.iter() {
             let (name, kind, loc) = match it {
-                Item::Part(p) => (&p.name, Kind::Part, &p.loc),
-                Item::Interface(i) => (&i.name, Kind::Interface, &i.loc),
-                Item::Module(m) => (&m.name, Kind::Module, &m.loc),
+                Item::Part(p) => (p.name.text.as_str(), Kind::Part, &p.loc),
+                Item::Interface(i) => (i.name.text.as_str(), Kind::Interface, &i.loc),
+                Item::Module(m) => (m.name.text.as_str(), Kind::Module, &m.loc),
                 Item::Use { .. } | Item::Bom(_) => continue,
             };
-            if locals[fi].insert(name.to_string(), kind).is_some() {
+            if loc_map.insert(name, kind).is_some() {
                 return Err(Error::at(loc, format!("`{name}` is defined twice in this file")));
             }
-            let id = (fi, name.to_string());
             match it {
                 Item::Part(p) => {
-                    raw_parts.insert(id, p);
+                    part_map.insert(name, p);
+                    if !is_gen {
+                        eager_parts.push((fi, name.to_string()));
+                    }
                 }
-                Item::Interface(i) => raw_ifaces.push((id, i)),
+                Item::Interface(i) => raw_ifaces.push(((fi, name.to_string()), i)),
                 Item::Module(m) => {
                     for (i, (p, _)) in m.ports.iter().enumerate() {
                         if m.ports[..i].iter().any(|(q, _)| q == p) {
                             return Err(Error::at(&p.loc, format!("module `{}`: port `{p}` declared twice", m.name)));
                         }
                     }
-                    modules.insert(id, m);
+                    modules.insert((fi, name.to_string()), m);
                 }
                 Item::Use { .. } | Item::Bom(_) => {}
             }
         }
+        locals.push(loc_map);
+        raw_parts.push(part_map);
     }
-    let mut defs = Defs { files, locals, parts: HashMap::new(), ifaces: HashMap::new(), modules };
+    let mut defs = Defs { files, locals, raw_parts, parts: RefCell::new(HashMap::new()), ifaces: HashMap::new(), modules };
     for (id, i) in raw_ifaces {
         if i.signals.is_empty() {
             return Err(Error::at(&i.loc, format!("interface `{}` has no signals", i.name)));
@@ -420,9 +442,8 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
         }
         defs.ifaces.insert(id, Iface { name: i.name.to_string(), signals: sigs });
     }
-    let ids: Vec<DefId> = raw_parts.keys().cloned().collect();
-    for id in ids {
-        resolve_part(&id, &raw_parts, &mut defs, &mut Vec::new())?;
+    for id in eager_parts {
+        defs.resolve_part(&id, &mut Vec::new())?;
     }
     Ok(defs)
 }
@@ -436,123 +457,135 @@ pub(crate) fn one_pin(part: &Part, n: &Name) -> Result<String> {
     }
 }
 
-fn resolve_part(id: &DefId, raw: &BTreeMap<DefId, &PartDef>, defs: &mut Defs, stack: &mut Vec<DefId>) -> Result<Arc<Part>> {
-    if let Some(p) = defs.parts.get(id) {
-        return Ok(p.clone());
-    }
-    let def = raw[id];
-    if stack.contains(id) {
-        return Err(Error::at(&def.loc, format!("circular composition involving `{}`", def.name)));
-    }
-    stack.push(id.clone());
-    let mut part = match &def.base {
-        PartBase::Kicad(lib_id) => {
-            let valid_id = lib_id.split_once(':').is_some_and(|(l, s)| !l.is_empty() && !s.is_empty());
-            if !valid_id {
-                return Err(Error::at(&def.loc, format!("invalid lib_id `{lib_id}`: expected \"Library:Symbol\"")));
-            }
-            Part {
-                name: def.name.to_string(),
-                lib_id: lib_id.clone(),
-                fields: Vec::new(),
-                pins: Vec::new(),
-                ifaces: Vec::new(),
-                lineage: Vec::new(),
-                ends: None,
-                polarized: false,
-            }
+impl<'a> Defs<'a> {
+    fn resolve_part(&self, id: &DefId, stack: &mut Vec<DefId>) -> Result<Arc<Part>> {
+        if let Some(p) = self.parts.borrow().get(id) {
+            return Ok(Arc::clone(p));
         }
-        PartBase::Part(path) => {
-            let base = defs.resolve_kind(id.0, path, Kind::Part, &def.loc)?;
-            let mut b = (*resolve_part(&base, raw, defs, stack)?).clone();
-            b.name = def.name.to_string();
-            b
+        let Some(&def) = self.raw_parts.get(id.0).and_then(|m| m.get(id.1.as_str())) else {
+            return Err(Error::bare(format!("internal: missing part `{}`", id.1)));
+        };
+        if stack.contains(id) {
+            return Err(Error::at(&def.loc, format!("circular composition involving `{}`", def.name)));
         }
-    };
-    stack.pop();
-    part.lineage.push(id.clone());
-    if !def.pins.is_empty() && matches!(def.base, PartBase::Part(_)) {
-        return Err(Error::at(&def.loc, "a composition cannot add pins: pins come from the KiCad symbol"));
-    }
-    for d in &def.pins {
-        if !DIRS.contains(&d.dir.as_str()) {
-            return Err(Error::at(&def.loc, format!("unknown direction `{}`; valid: {}", d.dir, DIRS.join(", "))));
-        }
-        for n in &d.numbers {
-            if part.pins.iter().any(|p| &p.number == n) {
-                return Err(Error::at(&n.loc, format!("pin number `{n}` declared twice")));
+        stack.push(id.clone());
+        let mut part = match &def.base {
+            PartBase::Kicad(lib_id) => {
+                let valid_id = lib_id.split_once(':').is_some_and(|(l, s)| !l.is_empty() && !s.is_empty());
+                if !valid_id {
+                    return Err(Error::at(&def.loc, format!("invalid lib_id `{lib_id}`: expected \"Library:Symbol\"")));
+                }
+                Part {
+                    name: def.name.to_string(),
+                    lib_id: lib_id.clone(),
+                    fields: Vec::new(),
+                    pins: Vec::new(),
+                    ifaces: Vec::new(),
+                    lineage: Vec::new(),
+                    ends: None,
+                    polarized: false,
+                }
             }
-            part.pins.push(Pin { number: n.to_string(), name: d.name.as_ref().map(|n| n.to_string()), dir: d.dir.clone() });
-        }
-    }
-    for (k, v) in &def.fields {
-        part.set_field(k, v);
-    }
-    for decl in &def.ifaces {
-        let iid = defs.resolve_kind(id.0, &decl.ty, Kind::Interface, &decl.loc)?;
-        let iface = defs.ifaces[&iid].clone();
-        let pins: Vec<String> = match &decl.map {
-            IfaceMap::Pos(v) => {
-                if v.len() != iface.signals.len() {
-                    return Err(Error::at(
-                        &decl.loc,
-                        format!(
-                            "`{}` has {} signals ({}), got {} pin(s)",
-                            iface.name,
-                            iface.signals.len(),
-                            iface.signals.join(", "),
-                            v.len()
-                        ),
-                    ));
-                }
-                v.iter().map(|n| n.to_string()).collect()
-            }
-            IfaceMap::Named(v) => {
-                for (i, (k, _)) in v.iter().enumerate() {
-                    if v[..i].iter().any(|(prev, _)| prev == k) {
-                        return Err(Error::at(&k.loc, format!("signal `{k}` mapped twice")));
-                    }
-                }
-                let mut out = Vec::new();
-                for s in &iface.signals {
-                    match v.iter().find(|(k, _)| k == s) {
-                        Some((_, pin)) => out.push(pin.to_string()),
-                        None => return Err(Error::at(&decl.loc, format!("signal `{s}` of `{}` is not mapped", iface.name))),
-                    }
-                }
-                if let Some((k, _)) = v.iter().find(|(k, _)| !iface.signals.contains(k)) {
-                    return Err(Error::at(&k.loc, format!("`{}` has no signal `{k}`", iface.name)));
-                }
-                out
+            PartBase::Part(path) => {
+                let base = self.resolve_kind(id.0, path, Kind::Part, &def.loc)?;
+                let mut b = (*self.resolve_part(&base, stack)?).clone();
+                b.name = def.name.to_string();
+                b
             }
         };
-        for p in &pins {
-            if part.lookup(p).is_empty() {
-                return Err(Error::at(&decl.loc, format!("`{}` has no pin `{p}`; pins: {}", part.name, part.pin_names())));
+        stack.pop();
+        part.lineage.push(id.clone());
+        if !def.pins.is_empty() && matches!(def.base, PartBase::Part(_)) {
+            return Err(Error::at(&def.loc, "a composition cannot add pins: pins come from the KiCad symbol"));
+        }
+        if !def.pins.is_empty() {
+            let mut seen_pins: HashSet<&str> = part.pins.iter().map(|p| p.number.as_str()).collect();
+            for d in &def.pins {
+                if !DIRS.contains(&d.dir.as_str()) {
+                    return Err(Error::at(&def.loc, format!("unknown direction `{}`; valid: {}", d.dir, DIRS.join(", "))));
+                }
+                for n in &d.numbers {
+                    if !seen_pins.insert(n.text.as_str()) {
+                        return Err(Error::at(&n.loc, format!("pin number `{n}` declared twice")));
+                    }
+                }
+            }
+            part.pins.reserve(def.pins.iter().map(|d| d.numbers.len()).sum());
+            for d in &def.pins {
+                for n in &d.numbers {
+                    part.pins.push(Pin { number: n.to_string(), name: d.name.as_ref().map(|n| n.to_string()), dir: d.dir.clone() });
+                }
             }
         }
-        if part.ifaces.iter().any(|i| i.name == decl.name) || !part.lookup(&decl.name).is_empty() {
-            return Err(Error::at(&decl.name.loc, format!("`{}` already has a pin or interface named `{}`", part.name, decl.name)));
+        for (k, v) in &def.fields {
+            part.set_field(k, v);
         }
-        part.ifaces.push(PartIface { name: decl.name.to_string(), iface: iid, pins });
-    }
-    if let Some(e) = &def.ends {
-        let left = one_pin(&part, &e.left)?;
-        let right = one_pin(&part, &e.right)?;
-        if left == right {
-            return Err(Error::at(&e.right.loc, format!("`ends` names pin `{}` twice", e.right)));
+        for decl in &def.ifaces {
+            let iid = self.resolve_kind(id.0, &decl.ty, Kind::Interface, &decl.loc)?;
+            let iface = &self.ifaces[&iid];
+            let pins: Vec<String> = match &decl.map {
+                IfaceMap::Pos(v) => {
+                    if v.len() != iface.signals.len() {
+                        return Err(Error::at(
+                            &decl.loc,
+                            format!(
+                                "`{}` has {} signals ({}), got {} pin(s)",
+                                iface.name,
+                                iface.signals.len(),
+                                iface.signals.join(", "),
+                                v.len()
+                            ),
+                        ));
+                    }
+                    v.iter().map(|n| n.to_string()).collect()
+                }
+                IfaceMap::Named(v) => {
+                    for (i, (k, _)) in v.iter().enumerate() {
+                        if v[..i].iter().any(|(prev, _)| prev == k) {
+                            return Err(Error::at(&k.loc, format!("signal `{k}` mapped twice")));
+                        }
+                    }
+                    let mut out = Vec::new();
+                    for s in &iface.signals {
+                        match v.iter().find(|(k, _)| k == s) {
+                            Some((_, pin)) => out.push(pin.to_string()),
+                            None => return Err(Error::at(&decl.loc, format!("signal `{s}` of `{}` is not mapped", iface.name))),
+                        }
+                    }
+                    if let Some((k, _)) = v.iter().find(|(k, _)| !iface.signals.contains(k)) {
+                        return Err(Error::at(&k.loc, format!("`{}` has no signal `{k}`", iface.name)));
+                    }
+                    out
+                }
+            };
+            for p in &pins {
+                if part.lookup(p).is_empty() {
+                    return Err(Error::at(&decl.loc, format!("`{}` has no pin `{p}`; pins: {}", part.name, part.pin_names())));
+                }
+            }
+            if part.ifaces.iter().any(|i| i.name == decl.name) || !part.lookup(&decl.name).is_empty() {
+                return Err(Error::at(&decl.name.loc, format!("`{}` already has a pin or interface named `{}`", part.name, decl.name)));
+            }
+            part.ifaces.push(PartIface { name: decl.name.to_string(), iface: iid, pins });
         }
-        part.ends = Some((left, right));
+        if let Some(e) = &def.ends {
+            let left = one_pin(&part, &e.left)?;
+            let right = one_pin(&part, &e.right)?;
+            if left == right {
+                return Err(Error::at(&e.right.loc, format!("`ends` names pin `{}` twice", e.right)));
+            }
+            part.ends = Some((left, right));
+        }
+        if let Some(p) = def.polarized {
+            part.polarized = p;
+        }
+        if part.polarized && part.ends.is_none() {
+            return Err(Error::at(&def.loc, format!("`{}` is polarized but declares no `ends`", def.name)));
+        }
+        let arc = Arc::new(part);
+        self.parts.borrow_mut().insert(id.clone(), Arc::clone(&arc));
+        Ok(arc)
     }
-    if let Some(p) = def.polarized {
-        part.polarized = p;
-    }
-    if part.polarized && part.ends.is_none() {
-        return Err(Error::at(&def.loc, format!("`{}` is polarized but declares no `ends`", def.name)));
-    }
-    let arc = Arc::new(part);
-    defs.parts.insert(id.clone(), Arc::clone(&arc));
-    Ok(arc)
 }
 
 #[cfg(test)]
@@ -563,7 +596,13 @@ mod tests {
     #[test]
     fn rejects_invalid_lib_id_and_duplicate_named_iface_mapping() {
         let bad_id = parse_file("part X = kicad \":Sym\" { pins 1, 2 : Passive; }", "t.weft").unwrap();
-        let files = vec![SourceFile { path: "t.weft".into(), label: "t".into(), items: Arc::new(bad_id), imports: Vec::new() }];
+        let files = vec![SourceFile {
+            path: "t.weft".into(),
+            canon: PathBuf::from("t.weft"),
+            label: "t".into(),
+            items: Arc::new(bad_id),
+            imports: Vec::new(),
+        }];
         assert!(collect(&files).err().unwrap().msg.contains("invalid lib_id"));
 
         let dup_map = parse_file(
@@ -577,7 +616,13 @@ part X = kicad "Lib:Sym" {
             "t.weft",
         )
         .unwrap();
-        let files = vec![SourceFile { path: "t.weft".into(), label: "t".into(), items: Arc::new(dup_map), imports: Vec::new() }];
+        let files = vec![SourceFile {
+            path: "t.weft".into(),
+            canon: PathBuf::from("t.weft"),
+            label: "t".into(),
+            items: Arc::new(dup_map),
+            imports: Vec::new(),
+        }];
         assert!(collect(&files).err().unwrap().msg.contains("mapped twice"));
     }
 }

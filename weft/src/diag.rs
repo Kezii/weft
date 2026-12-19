@@ -89,6 +89,13 @@ impl LineIndex {
     pub fn line_start(&self, line: usize) -> Option<u32> {
         self.starts.get(line).copied()
     }
+
+    /// The text of 0-based `line` without its trailing newline, in O(1).
+    pub fn line_slice<'a>(&self, src: &'a str, line: usize) -> &'a str {
+        let Some(&s) = self.starts.get(line) else { return "" };
+        let e = self.starts.get(line + 1).map_or(src.len(), |&n| n as usize);
+        src[s as usize..e].trim_end_matches(['\r', '\n'])
+    }
 }
 
 #[derive(Clone, Debug)]

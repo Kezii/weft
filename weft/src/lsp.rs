@@ -49,6 +49,26 @@ use lsp_types::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+/// Compiled state for a single `generation`, reused by hover, definition,
+/// inlay hints, member types, and workspace symbols without re-loading or
+/// re-elaborating.
+struct Snapshot {
+    generation: u64,
+    main: PathBuf,
+    seen: Vec<PathBuf>,
+    files: Vec<crate::elab::SourceFile>,
+    designs: Option<Vec<crate::elab::Design>>,
+    hints: HashMap<PathBuf, Vec<nav::Hint>>,
+    member_hints: HashMap<PathBuf, Vec<nav::Hint>>,
+}
+
+#[derive(Clone)]
+struct ProjectInfo {
+    opts: Options,
+    bom: Option<PathBuf>,
+    main: Option<PathBuf>,
+}
+
 struct Server {
     conn: Connection,
     /// Open documents: canonical path -> text.
@@ -64,10 +84,11 @@ struct Server {
     footprints: Option<Vec<String>>,
     /// The workspace folder, for workspace symbols.
     root: Option<PathBuf>,
-    /// Bumped on every change of a buffer: the designators below are valid
-    /// for one generation.
+    /// Bumped on every change of a buffer: the snapshot and project cache
+    /// below are valid for one generation.
     generation: u64,
-    hints: Option<(u64, PathBuf, HashMap<PathBuf, Vec<nav::Hint>>)>,
+    snapshot: Option<Snapshot>,
+    projects: HashMap<PathBuf, ProjectInfo>,
     /// The BOM fixes of the last check (every group that lacks a required
     /// field), with the BOM file they belong to: for the action that adds
     /// them all.
@@ -117,7 +138,8 @@ pub fn run() -> Result<(), Error> {
         footprints: None,
         root,
         generation: 0,
-        hints: None,
+        snapshot: None,
+        projects: HashMap::new(),
         bom_fixes: (PathBuf::new(), Vec::new()),
         cache: Default::default(),
     };
@@ -186,45 +208,66 @@ impl Server {
 
     /// Options for compiling `path` as the language server does (unsaved
     /// buffers; lock and BOM read, never written), and its project's main
-    /// source.
-    fn project(&self, path: &Path) -> (Options, Option<PathBuf>, Option<PathBuf>) {
+    /// source. Cached per directory for the current generation.
+    fn project(&mut self, path: &Path) -> (Options, Option<PathBuf>, Option<PathBuf>) {
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if let Some(info) = self.projects.get(&dir) {
+            return (info.opts.clone(), info.bom.clone(), info.main.clone());
+        }
         let mut opts = Options { overlay: self.docs.clone(), cache: self.cache.clone(), ..Default::default() };
-        let Some(p) = path.parent().and_then(|d| Project::find_from(d.to_path_buf()).ok()) else {
-            return (opts, None, None);
+        let info = match path.parent().and_then(|d| Project::find_from(d.to_path_buf()).ok()) {
+            None => ProjectInfo { opts, bom: None, main: None },
+            Some(p) => {
+                opts.libs = p.libs().unwrap_or_default();
+                opts.ref_base = p.m.package.ref_base;
+                let bom = p.bom();
+                opts.bom = Some(bom.clone());
+                let lock = p.path("weft.lock");
+                opts.lock = Some(crate::lock::Config { path: lock.canonicalize().unwrap_or(lock), write: false });
+                // the modules [sheets] writes are entry points too: what no entry
+                // point reaches is dead code
+                let mut sheets: Vec<String> = p.m.sheets.keys().cloned().collect();
+                sheets.sort();
+                let mut tops = Vec::new();
+                if p.builds_top() {
+                    tops.push(None);
+                }
+                for m in &sheets {
+                    tops.push(Some(m.clone()));
+                }
+                opts.tops = tops;
+                opts.entries = Some(sheets);
+                let main = p.path(&p.m.package.source);
+                let main = main.canonicalize().unwrap_or(main);
+                ProjectInfo { opts, bom: Some(bom.path), main: Some(main) }
+            }
         };
-        opts.libs = p.libs().unwrap_or_default();
-        opts.ref_base = p.m.package.ref_base;
-        let bom = p.bom();
-        opts.bom = Some(bom.clone());
-        let lock = p.path("weft.lock");
-        opts.lock = Some(crate::lock::Config { path: lock.canonicalize().unwrap_or(lock), write: false });
-        // the modules [sheets] writes are entry points too: what no entry
-        // point reaches is dead code
-        let mut sheets: Vec<String> = p.m.sheets.keys().cloned().collect();
-        sheets.sort();
-        let mut tops = Vec::new();
-        if p.builds_top() {
-            tops.push(None);
-        }
-        for m in &sheets {
-            tops.push(Some(m.clone()));
-        }
-        opts.tops = tops;
-        opts.entries = Some(sheets);
-        let main = p.path(&p.m.package.source);
-        let main = main.canonicalize().unwrap_or(main);
-        (opts, Some(bom.path), Some(main))
+        let out = (info.opts.clone(), info.bom.clone(), info.main.clone());
+        self.projects.insert(dir, info);
+        out
     }
 
     /// Context for ide.rs at a position: (ctx parts) or None if the file is unknown.
-    fn ide_ctx<R>(&self, uri: &Url, pos: Position, f: impl FnOnce(&ide::Ctx) -> R) -> Option<R> {
+    fn ide_ctx<R>(&mut self, uri: &Url, pos: Position, f: impl FnOnce(&ide::Ctx) -> R) -> Option<R> {
         let path = path_of(uri)?;
         let text = self.text(&path);
         let line = pos.line as usize;
         let col = char_col(text.lines().nth(line).unwrap_or(""), pos.character);
         let (opts, _, main) = self.project(&path);
-        let ctx =
-            ide::Ctx { path: &path, text: &text, line, col, opts: &opts, last_good: self.last_good.get(&path).map(String::as_str), main };
+        let snap = self.snapshot.as_ref().filter(|s| s.generation == self.generation && s.seen.iter().any(|p| p == &path));
+        let loaded = snap.map(|s| s.files.as_slice());
+        let designs = snap.and_then(|s| s.designs.as_deref());
+        let ctx = ide::Ctx {
+            path: &path,
+            text: &text,
+            line,
+            col,
+            opts: &opts,
+            last_good: self.last_good.get(&path).map(String::as_str),
+            main,
+            loaded,
+            designs,
+        };
         Some(f(&ctx))
     }
 
@@ -429,21 +472,39 @@ impl Server {
             }
         }
         let mut found: Vec<nav::WsSymbol> = Vec::new();
+        let mut seen_places: std::collections::HashSet<(PathBuf, usize, usize)> = std::collections::HashSet::new();
         for (opts, main) in &mains {
-            for s in nav::workspace_symbols(main, opts, &p.query) {
-                if !found.iter().any(|x| x.place == s.place) {
+            let syms = match &self.snapshot {
+                Some(s) if s.generation == self.generation && s.main == *main && !s.files.is_empty() => {
+                    nav::workspace_symbols_from(&s.files, &p.query)
+                }
+                _ => nav::workspace_symbols(main, opts, &p.query),
+            };
+            for s in syms {
+                if seen_places.insert((s.place.path.clone(), s.place.line, s.place.col)) {
                     found.push(s);
                 }
             }
         }
         // the projects' own items first, then the libraries
         found.sort_by_key(|s| nav::generated(&s.place.path));
-        let mut texts: HashMap<PathBuf, String> = HashMap::new();
+        let mut texts: HashMap<PathBuf, (String, LineIndex)> = HashMap::new();
         let v = found
             .into_iter()
             .filter_map(|s| {
-                let text = texts.entry(s.place.path.clone()).or_insert_with(|| self.text(&s.place.path));
-                let at = Position::new(s.place.line as u32, utf16_col(text.lines().nth(s.place.line).unwrap_or(""), s.place.col));
+                // Generated KiCad libraries are strictly ASCII (`part Name ...`);
+                // avoid reading multi-MB library files from disk just for utf16_col.
+                let col_u16 = if nav::generated(&s.place.path) {
+                    s.place.col as u32
+                } else {
+                    let (text, idx) = texts.entry(s.place.path.clone()).or_insert_with(|| {
+                        let t = self.text(&s.place.path);
+                        let i = LineIndex::new(&t);
+                        (t, i)
+                    });
+                    utf16_col(idx.line_slice(text, s.place.line), s.place.col)
+                };
+                let at = Position::new(s.place.line as u32, col_u16);
                 let end = Position::new(at.line, at.character + s.name.encode_utf16().count() as u32);
                 #[allow(deprecated)]
                 Some(SymbolInformation {
@@ -463,21 +524,47 @@ impl Server {
         let path = path_of(&p.text_document.uri)?;
         let (opts, _, main) = self.project(&path);
         let main = main.filter(|m| self.reaches(m, &path, &opts)).unwrap_or_else(|| path.clone());
-        let fresh = matches!(&self.hints, Some((g, m, _)) if *g == self.generation && *m == main);
-        if !fresh {
+        let snap_hit = matches!(&self.snapshot, Some(s) if s.generation == self.generation && s.main == main);
+        let mut fallback_refs = None;
+        if snap_hit {
+            let s = self.snapshot.as_ref().unwrap();
+            if s.designs.is_none() && opts.tops.len() > 1 {
+                fallback_refs = Some(nav::designators(&main, &opts).remove(&path).unwrap_or_default());
+            }
+        } else {
             let h = nav::designators(&main, &opts);
-            self.hints = Some((self.generation, main, h));
+            self.snapshot = Some(Snapshot {
+                generation: self.generation,
+                main: main.clone(),
+                seen: vec![path.clone()],
+                files: Vec::new(),
+                designs: None,
+                hints: h,
+                member_hints: HashMap::new(),
+            });
+        }
+        let has_types =
+            self.snapshot.as_ref().is_some_and(|s| s.generation == self.generation && s.main == main && s.member_hints.contains_key(&path));
+        if !has_types {
+            let t = self.ide_ctx(&p.text_document.uri, Position::new(u32::MAX, 0), nav::member_types).unwrap_or_default();
+            if let Some(s) = self.snapshot.as_mut().filter(|s| s.generation == self.generation && s.main == main) {
+                s.member_hints.insert(path.clone(), t);
+            }
         }
         let text = self.text(&path);
-        let types = self.ide_ctx(&p.text_document.uri, Position::new(u32::MAX, 0), nav::member_types).unwrap_or_default();
-        let none = Vec::new();
-        let refs = self.hints.as_ref().and_then(|h| h.2.get(&path)).unwrap_or(&none);
+        let idx = LineIndex::new(&text);
+        let s = self.snapshot.as_ref();
+        let refs = match &fallback_refs {
+            Some(v) => v.as_slice(),
+            None => s.and_then(|s| s.hints.get(&path)).map(Vec::as_slice).unwrap_or(&[]),
+        };
+        let types = s.and_then(|s| s.member_hints.get(&path)).map(Vec::as_slice).unwrap_or(&[]);
         let v = refs
             .iter()
-            .chain(&types)
+            .chain(types)
             .filter(|h| h.line as u32 >= p.range.start.line && h.line as u32 <= p.range.end.line)
             .map(|h| InlayHint {
-                position: Position::new(h.line as u32, utf16_col(text.lines().nth(h.line).unwrap_or(""), h.col)),
+                position: Position::new(h.line as u32, utf16_col(idx.line_slice(&text, h.line), h.col)),
                 label: InlayHintLabel::String(h.label.clone()),
                 kind: h.is_type.then_some(InlayHintKind::TYPE),
                 text_edits: None,
@@ -591,13 +678,18 @@ impl Server {
 
     /// Whether `main` loads `path` (so the file is checked through it).
     fn reaches(&self, main: &Path, path: &Path, opts: &Options) -> bool {
-        main == path
-            || compile::load(main, opts).is_ok_and(|files| {
-                files.iter().any(|f| {
-                    let p = PathBuf::from(&f.path);
-                    p.canonicalize().unwrap_or(p) == path
-                })
+        if main == path {
+            return true;
+        }
+        if let Some(s) = self.snapshot.as_ref().filter(|s| s.generation == self.generation && s.main == main) {
+            return s.seen.iter().any(|p| p == path);
+        }
+        compile::load(main, opts).is_ok_and(|files| {
+            files.iter().any(|f| {
+                let p = PathBuf::from(&f.path);
+                p.canonicalize().unwrap_or(p) == path
             })
+        })
     }
 
     fn notification(&mut self, n: Notification) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
@@ -650,6 +742,8 @@ impl Server {
         };
         if mutated {
             self.generation += 1;
+            self.projects.clear();
+            self.snapshot = None;
         }
         if let Some(path) = changed {
             self.diagnose(&path)?;
@@ -680,18 +774,21 @@ impl Server {
         let (opts, bom, main) = self.project(path);
         let mut result = None;
         if let Some(main) = &main {
-            let (seen, r) = compile::check_all(main, &opts);
+            let (seen, files, r) = compile::check_all_designs(main, &opts);
             if seen.iter().any(|s| s == path) {
-                result = Some((main.clone(), seen, r));
+                result = Some((main.clone(), seen, files, r));
             }
         }
-        let (scope_key, seen, r) = result.unwrap_or_else(|| {
-            let (seen, r) = compile::check(path, None, &opts);
-            (path.to_path_buf(), seen, r)
+        let (scope_key, seen, files, r) = result.unwrap_or_else(|| {
+            let mut single = opts.clone();
+            single.tops = vec![None];
+            let (seen, files, r) = compile::check_all_designs(path, &single);
+            (path.to_path_buf(), seen, files, r)
         });
         // remember the text if it parses, for completion while it does not
+        // (skip the extra parse when `files` already loaded cleanly)
         if let Some(t) = self.docs.get(path)
-            && parse_file(t, &path.display().to_string()).is_ok()
+            && ((!files.is_empty() && seen.iter().any(|s| s == path)) || parse_file(t, &path.display().to_string()).is_ok())
         {
             self.last_good.insert(path.to_path_buf(), t.clone());
         }
@@ -704,8 +801,32 @@ impl Server {
             by_file.entry(f.clone()).or_default();
         }
         let (list, severity) = match r {
-            Ok(warnings) => (warnings, DiagnosticSeverity::WARNING),
+            Ok(designs) => {
+                let warnings = compile::collect_warnings(&designs);
+                let hints = nav::designators_from(&designs);
+                self.snapshot = Some(Snapshot {
+                    generation: self.generation,
+                    main: scope_key.clone(),
+                    seen: seen.clone(),
+                    files,
+                    designs: Some(designs),
+                    hints,
+                    member_hints: HashMap::new(),
+                });
+                (warnings, DiagnosticSeverity::WARNING)
+            }
             Err(mut e) => {
+                if !files.is_empty() {
+                    self.snapshot = Some(Snapshot {
+                        generation: self.generation,
+                        main: scope_key.clone(),
+                        seen: seen.clone(),
+                        files,
+                        designs: None,
+                        hints: HashMap::new(),
+                        member_hints: HashMap::new(),
+                    });
+                }
                 let also = std::mem::take(&mut e.also);
                 (std::iter::once(e).chain(also).collect(), DiagnosticSeverity::ERROR)
             }
@@ -870,7 +991,8 @@ mod tests {
             footprints: None,
             root: None,
             generation: 0,
-            hints: None,
+            snapshot: None,
+            projects: HashMap::new(),
             bom_fixes: (PathBuf::new(), Vec::new()),
             cache: Default::default(),
         };

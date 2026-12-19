@@ -319,7 +319,7 @@ impl<'a> Elab<'a> {
     }
 
     fn call_part(&mut self, id: &DefId, call: &Call, name: Option<&str>, scope: &mut Scope) -> Result<Bind> {
-        let mut part = (*self.defs.parts[id]).clone();
+        let mut part = (*self.defs.part_checked(id)?).clone();
         let mut ref_ = None;
         let mut pos = 0;
         for a in &call.args {
@@ -946,7 +946,13 @@ part Reg = kicad "Lib:Reg" {
     fn run(src: &str) -> Result<Design> {
         let full = format!("{PARTS}\n{src}");
         let items = Arc::new(parse_file(&full, "t.weft")?);
-        let files = vec![SourceFile { path: "t.weft".into(), label: "t".into(), items, imports: Vec::new() }];
+        let files = vec![SourceFile {
+            path: "t.weft".into(),
+            canon: std::path::PathBuf::from("t.weft"),
+            label: "t".into(),
+            items,
+            imports: Vec::new(),
+        }];
         let defs = collect(&files)?;
         let top_id = defs.top("Root")?;
         let mut e = Elab::new(&defs);

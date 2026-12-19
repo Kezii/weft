@@ -42,7 +42,7 @@ impl ParseCache {
         let md = std::fs::metadata(path).ok().filter(|_| home::generated(path));
         let fresh = md.as_ref().and_then(|m| m.modified().ok().map(|t| (t, m.len())));
         if let Some((modified, len)) = fresh
-            && let Some(c) = self.0.lock().unwrap().get(path)
+            && let Some(c) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(path)
             && (c.modified, c.len) == (modified, len)
         {
             return Ok(c.items.clone());
@@ -50,7 +50,7 @@ impl ParseCache {
         let src = std::fs::read_to_string(path).map_err(|e| Error::bare(format!("{display}: {e}")))?;
         let items = Arc::new(parse::parse_file(&src, display)?);
         if let Some((modified, len)) = fresh {
-            self.0.lock().unwrap().insert(path.to_path_buf(), Parsed { modified, len, items: items.clone() });
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), Parsed { modified, len, items: items.clone() });
         }
         Ok(items)
     }
@@ -181,8 +181,8 @@ impl Loader<'_> {
             None => self.opts.cache.read(&canon, &display)?,
         };
         let idx = self.files.len();
-        self.by_path.insert(canon, idx);
-        self.files.push(SourceFile { path: display, label, items: Arc::new(Vec::new()), imports: Vec::new() });
+        self.by_path.insert(canon.clone(), idx);
+        self.files.push(SourceFile { path: display, canon, label, items: Arc::new(Vec::new()), imports: Vec::new() });
 
         let mut imports = Vec::new();
         for it in items.iter() {
@@ -248,50 +248,69 @@ pub fn check(file: &Path, top: Option<&str>, opts: &Options) -> (Vec<PathBuf>, R
     (seen, r)
 }
 
-/// Checks every entry target in `opts.tops` (`Root` when built, plus each
-/// `[sheets]` module) without writing anything, merging seen files and
-/// diagnostics.
-pub fn check_all(file: &Path, opts: &Options) -> (Vec<PathBuf>, Result<Vec<Error>, Error>) {
+/// Elaborates every entry target in `opts.tops` (`Root` when built, plus each
+/// `[sheets]` module) without writing anything. Returns `(seen, loaded_files,
+/// result)` so the language server can reuse the loaded files and elaborated
+/// designs for inlay hints, hover, and workspace symbols without re-compiling.
+pub fn check_all_designs(file: &Path, opts: &Options) -> (Vec<PathBuf>, Vec<SourceFile>, Result<Vec<elab::Design>, Error>) {
     let targets: Vec<Option<&str>> = if opts.tops.is_empty() { vec![None] } else { opts.tops.iter().map(|t| t.as_deref()).collect() };
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut warnings: Vec<Error> = Vec::new();
-    let mut errors: Vec<Error> = Vec::new();
-    let mut seen_warn = Vec::new();
+    let mut loader = Loader::new(file, opts);
+    let label = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let loaded = loader.load(file, label).and_then(|_| loader.load_bom());
+    let seen = std::mem::take(&mut loader.seen);
+    let bom_file = match loaded {
+        Ok(b) => b,
+        Err(e) => return (seen, Vec::new(), Err(e)),
+    };
+    let files = loader.files;
+    if let Err(e) = check_bom_placement(&files, bom_file) {
+        return (seen, files, Err(e));
+    }
+    let defs = match elab::collect(&files) {
+        Ok(d) => d,
+        Err(e) => return (seen, files, Err(e)),
+    };
+    let mut designs = Vec::new();
+    let mut errors = Vec::new();
     for (i, top) in targets.into_iter().enumerate() {
         let o = opts.for_target(top, i == 0);
-        let (s, r) = check(file, top, &o);
-        for p in s {
-            if !seen.contains(&p) {
-                seen.push(p);
-            }
-        }
-        match r {
-            Ok(ws) => {
-                for w in ws {
-                    let key = (w.loc.as_ref().map(|l| (l.file.to_string(), l.line, l.col)), w.msg.clone());
-                    if !seen_warn.contains(&key) {
-                        seen_warn.push(key);
-                        warnings.push(w);
-                    }
-                }
-            }
+        match elaborate_with_defs(&files, &defs, bom_file, top, &o) {
+            Ok(d) => designs.push(d),
             Err(mut e) => {
                 let also = std::mem::take(&mut e.also);
                 errors.push(e);
                 errors.extend(also);
-                // If parsing/loading failed on the first target, every target
-                // would report the exact same parse/load error.
-                if i == 0 && targets_parse_or_load_failed(&errors) {
-                    break;
-                }
             }
         }
     }
-    if errors.is_empty() { (seen, Ok(warnings)) } else { (seen, Err(Error::many(errors))) }
+    if errors.is_empty() { (seen, files, Ok(designs)) } else { (seen, files, Err(Error::many(errors))) }
 }
 
-fn targets_parse_or_load_failed(errors: &[Error]) -> bool {
-    errors.iter().any(|e| e.loc.is_some() && !e.msg.starts_with("module ") && !e.msg.contains("unconnected") && !e.msg.contains("net "))
+/// Checks every entry target in `opts.tops` (`Root` when built, plus each
+/// `[sheets]` module) without writing anything, merging seen files and
+/// diagnostics.
+pub fn check_all(file: &Path, opts: &Options) -> (Vec<PathBuf>, Result<Vec<Error>, Error>) {
+    let (seen, _, r) = check_all_designs(file, opts);
+    match r {
+        Ok(designs) => (seen, Ok(collect_warnings(&designs))),
+        Err(e) => (seen, Err(e)),
+    }
+}
+
+/// Deduplicated warnings and missing-BOM diagnostics across elaborated designs.
+pub fn collect_warnings(designs: &[elab::Design]) -> Vec<Error> {
+    let mut warnings = Vec::new();
+    let mut seen_warn = Vec::new();
+    for d in designs {
+        for w in d.warnings.iter().chain(&d.bom_missing) {
+            let key = (w.loc.as_ref().map(|l| (l.file.to_string(), l.line, l.col)), w.msg.clone());
+            if !seen_warn.contains(&key) {
+                seen_warn.push(key);
+                warnings.push(Error { loc: w.loc.clone(), msg: w.msg.clone(), also: Vec::new(), fix: w.fix.clone() });
+            }
+        }
+    }
+    warnings
 }
 
 /// Elaborates without writing anything (the lock is read, not updated):
@@ -328,7 +347,10 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
     let loaded = loader.load(file, label).and_then(|_| loader.load_bom());
     *seen = std::mem::take(&mut loader.seen);
     let bom_file = loaded?;
-    let files = loader.files;
+    elaborate_loaded(&loader.files, bom_file, top, opts)
+}
+
+fn check_bom_placement(files: &[SourceFile], bom_file: Option<usize>) -> Result<(), Error> {
     // manufacturing data only in the BOM file, and nothing else there
     let mut errs = Vec::new();
     for (fi, f) in files.iter().enumerate() {
@@ -346,10 +368,22 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
             }
         }
     }
-    if !errs.is_empty() {
-        return Err(Error::many(errs));
-    }
-    let defs = elab::collect(&files)?;
+    if errs.is_empty() { Ok(()) } else { Err(Error::many(errs)) }
+}
+
+fn elaborate_loaded(files: &[SourceFile], bom_file: Option<usize>, top: Option<&str>, opts: &Options) -> Result<elab::Design, Error> {
+    check_bom_placement(files, bom_file)?;
+    let defs = elab::collect(files)?;
+    elaborate_with_defs(files, &defs, bom_file, top, opts)
+}
+
+fn elaborate_with_defs(
+    files: &[SourceFile],
+    defs: &elab::Defs,
+    bom_file: Option<usize>,
+    top: Option<&str>,
+    opts: &Options,
+) -> Result<elab::Design, Error> {
     // The top module is `Root`: named, never guessed.
     let (top, given) = match top {
         Some(t) => (t.to_string(), true),
@@ -360,7 +394,7 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
         Err(e) if given => return Err(e),
         Err(_) => return Err(defs.no_top()),
     };
-    let mut e = elab::Elab::new(&defs);
+    let mut e = elab::Elab::new(defs);
     e.ref_base = opts.ref_base;
     if let Some(cfg) = &opts.lock {
         e.lock = crate::lock::read(cfg)?;
@@ -378,7 +412,7 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
         }
     }
     if let Some(cfg) = &opts.bom {
-        crate::bom::apply(&mut d, &defs, &files, bom_file, cfg)?;
+        crate::bom::apply(&mut d, defs, files, bom_file, cfg)?;
     }
     Ok(d)
 }

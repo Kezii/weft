@@ -2,11 +2,18 @@
 //! converted KiCad library. Defaults to `/tmp/weft`; `WEFT_HOME` overrides it.
 
 use crate::diag::Error;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+type LocalCache = HashMap<(String, PathBuf), (SystemTime, u64, PathBuf)>;
+static LOCAL_LIB_CACHE: OnceLock<Mutex<LocalCache>> = OnceLock::new();
+static STOCK_LIB_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), PathBuf>>> = OnceLock::new();
+static HOME_CANON_CACHE: OnceLock<Mutex<Option<(PathBuf, PathBuf)>>> = OnceLock::new();
 
 pub fn home() -> PathBuf {
     std::env::var_os("WEFT_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp/weft"))
@@ -41,10 +48,25 @@ pub fn atomic_write(path: &Path, data: &[u8], readonly: bool) -> Result<(), Erro
 /// Files under WEFT_HOME (std, converted libraries) are generated: read-only
 /// for the session, so their parsed form can be shared between compilations.
 pub fn generated(p: &Path) -> bool {
-    let h = home();
-    let h = h.canonicalize().unwrap_or(h);
-    let p = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    p.starts_with(h)
+    let raw = home();
+    let h = {
+        let mut cache = HOME_CANON_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+        match cache.as_ref() {
+            Some((r, c)) if *r == raw => c.clone(),
+            _ => {
+                let c = raw.canonicalize().unwrap_or_else(|_| raw.clone());
+                *cache = Some((raw, c.clone()));
+                c
+            }
+        }
+    };
+    if p.starts_with(&h) {
+        return true;
+    }
+    if p.is_absolute() {
+        return false;
+    }
+    p.canonicalize().is_ok_and(|c| c.starts_with(&h))
 }
 
 /// Python scripts embedded in the binary: all KiCad I/O.
@@ -239,7 +261,16 @@ pub fn kicad_lib_captured(nick: &str, force: bool) -> (Result<PathBuf, Error>, S
 
 fn convert_kicad_lib(nick: &str, force: bool, log: &mut String, capture: bool) -> Result<PathBuf, Error> {
     validate_lib_name(nick)?;
-    let dir = home().join("kicad");
+    let root = home();
+    if !force {
+        let cache = STOCK_LIB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(p) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(root.clone(), nick.to_string())).cloned()
+            && p.exists()
+        {
+            return Ok(p);
+        }
+    }
+    let dir = root.join("kicad");
     let file = dir.join(format!("{nick}.weft"));
     if force || !file.exists() || !converted_by_this_version(&file) {
         mkdir(&dir)?;
@@ -259,6 +290,11 @@ fn convert_kicad_lib(nick: &str, force: bool, log: &mut String, capture: bool) -
         }
         mark_converted(&file);
     }
+    STOCK_LIB_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((root, nick.to_string()), file.clone());
     Ok(file)
 }
 
@@ -269,6 +305,15 @@ fn convert_kicad_lib(nick: &str, force: bool, log: &mut String, capture: bool) -
 pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
     validate_lib_name(nick)?;
     let abs = sym.canonicalize().map_err(|e| Error::bare(format!("library `{nick}`: {}: {e}", sym.display())))?;
+    let stat = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+    let cache = LOCAL_LIB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((mtime, len)) = stat
+        && let Some((cm, cl, out)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(nick.to_string(), abs.clone())).cloned()
+        && (cm, cl) == (mtime, len)
+        && out.exists()
+    {
+        return Ok(out);
+    }
     let bytes = std::fs::read(&abs).map_err(|e| Error::bare(format!("library `{nick}`: {}: {e}", abs.display())))?;
     let h = fnv(nick.bytes().chain(bytes.iter().copied()));
     let dir = home().join("kicad").join("local").join(format!("{h:016x}"));
@@ -284,6 +329,9 @@ pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
             return Err(Error::bare(format!("converting local library `{nick}` failed")));
         }
         mark_converted(&file);
+    }
+    if let Some((mtime, len)) = stat {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert((nick.to_string(), abs), (mtime, len, file.clone()));
     }
     Ok(file)
 }

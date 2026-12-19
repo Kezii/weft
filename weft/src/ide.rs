@@ -32,6 +32,10 @@ pub struct Ctx<'a> {
     pub last_good: Option<&'a str>,
     /// The project's main source, if any.
     pub main: Option<PathBuf>,
+    /// Cached loaded project files from the current LSP generation, if fresh.
+    pub loaded: Option<&'a [SourceFile]>,
+    /// Cached elaborated designs from the current LSP generation, if fresh.
+    pub designs: Option<&'a [elab::Design]>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -212,9 +216,18 @@ fn string_after(prefix: &str, key: &str) -> Option<(String, usize)> {
 
 // ---------------------------------------------------------------- snapshot
 
-/// Loads the file (cursor line blanked, else the last good text) and calls
-/// `f` with the resolved definitions; file 0 is this file.
-pub(crate) fn with_defs<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile]) -> R) -> Option<R> {
+/// Loads the file (reusing the cached project snapshot when `reuse_loaded` is
+/// true and `ctx.path` is in it; otherwise blanking the cursor line or falling
+/// back to `last_good`) and calls `f` with `(defs, files, fi)` where `fi` is
+/// the index of `ctx.path`.
+pub(crate) fn with_defs_at<R>(ctx: &Ctx, reuse_loaded: bool, f: impl FnOnce(&Defs, &[SourceFile], usize) -> R) -> Option<R> {
+    if reuse_loaded
+        && let Some(files) = ctx.loaded
+        && let Some(fi) = (0..files.len()).find(|&i| file_path(files, i) == ctx.path)
+        && let Ok(defs) = elab::collect(files)
+    {
+        return Some(f(&defs, files, fi));
+    }
     let blank: String = ctx.text.lines().enumerate().map(|(i, l)| if i == ctx.line { "" } else { l }).collect::<Vec<_>>().join("\n");
     let mut texts = vec![blank];
     if let Some(g) = ctx.last_good {
@@ -226,9 +239,15 @@ pub(crate) fn with_defs<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile]) -> R)
         let opts = Options { libs: ctx.opts.libs.clone(), cache: ctx.opts.cache.clone(), overlay, ..Default::default() };
         let Ok(files) = compile::load(ctx.path, &opts) else { continue };
         let Ok(defs) = elab::collect(&files) else { continue };
-        return Some(f(&defs, &files));
+        return Some(f(&defs, &files, 0));
     }
     None
+}
+
+/// Loads the file (cursor line blanked, else the last good text) and calls
+/// `f` with the resolved definitions; file 0 is this file.
+pub(crate) fn with_defs<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile]) -> R) -> Option<R> {
+    with_defs_at(ctx, false, |defs, files, _| f(defs, files))
 }
 
 /// What a name means inside a module.
@@ -712,7 +731,7 @@ fn members(defs: &Defs, locals: &BTreeMap<String, Local>, segs: &[String], dot: 
     match (locals.get(&segs[0]), &segs[1..]) {
         (Some(Local::Comp(id)), []) => {
             let Some(p) = defs.part(id) else { return Vec::new() };
-            let mut v: Vec<CItem> = pin_groups(p)
+            let mut v: Vec<CItem> = pin_groups(&p)
                 .into_iter()
                 .map(|(l, nums, dir)| {
                     pin_item(
@@ -728,7 +747,7 @@ fn members(defs: &Defs, locals: &BTreeMap<String, Local>, segs: &[String], dot: 
             v
         }
         (Some(Local::Comp(id)), [iface]) => {
-            defs.part(id).and_then(|p| p.ifaces.iter().find(|i| &i.name == iface)).map(|i| signals(&i.iface)).unwrap_or_default()
+            defs.part(id).and_then(|p| p.ifaces.iter().find(|i| &i.name == iface).map(|i| signals(&i.iface))).unwrap_or_default()
         }
         (Some(Local::Bundle(i)), []) => signals(i),
         (Some(Local::Mod(m)), []) => defs.module(m).map_or(Vec::new(), |m| {
@@ -988,7 +1007,7 @@ pub(crate) fn resolve<'d>(o: &Occ<'d>, defs: &Defs, files: &[SourceFile], fi: us
 pub fn hover(ctx: &Ctx) -> Option<String> {
     let items = parse(ctx.path, ctx.text);
     let o = name_at(&items, ctx.text, ctx.line, ctx.col)?;
-    with_defs(ctx, |defs, files| match resolve(&o, defs, files, 0)? {
+    with_defs_at(ctx, true, |defs, files, fi| match resolve(&o, defs, files, fi)? {
         Target::File(f) => Some(format!("namespace `{}`: {} definitions", defs.file_label(f), defs.items_of(f).len())),
         Target::Member(l, segs, name, base) => {
             let mut locals = BTreeMap::new();
@@ -1024,23 +1043,34 @@ pub fn hover(ctx: &Ctx) -> Option<String> {
 
 /// The fields a part call `Part(value, ...)` gets from the BOM file.
 fn bom_fields(ctx: &Ctx, call: &Call) -> Option<String> {
-    let main = ctx.main.as_ref()?;
     let bom = ctx.opts.bom.as_ref()?;
-    let here = |l: &crate::diag::Loc| PathBuf::from(&*l.file).canonicalize().ok().as_deref() == Some(ctx.path);
-    let targets: Vec<Option<&str>> =
-        if ctx.opts.tops.is_empty() { vec![None] } else { ctx.opts.tops.iter().map(|t| t.as_deref()).collect() };
     let name = bom.path.file_name()?.to_string_lossy();
-    for top in targets {
-        let o = ctx.opts.for_target(top, false);
-        let Ok(d) = compile::design(main, top, &o) else { continue };
-        let Some(c) = d.comps.iter().find(|c| c.end.line == call.end.line && c.end.col == call.end.col && here(&c.end)) else {
-            continue;
-        };
+    let here = |l: &crate::diag::Loc| PathBuf::from(&*l.file).canonicalize().ok().as_deref() == Some(ctx.path);
+    let format_hit = |d: &elab::Design| -> Option<String> {
+        let c = d.comps.iter().find(|c| c.end.line == call.end.line && c.end.col == call.end.col && here(&c.end))?;
         if c.bom_fields.is_empty() {
             return Some(format!("\n\n**{name}**: nothing"));
         }
         let shown: Vec<String> = c.bom_fields.iter().map(|k| format!("{k} `{}`", c.field(k).unwrap_or(""))).collect();
-        return Some(format!("\n\n**{name}**: {}", shown.join(" · ")));
+        Some(format!("\n\n**{name}**: {}", shown.join(" · ")))
+    };
+    if let Some(designs) = ctx.designs {
+        for d in designs {
+            if let Some(s) = format_hit(d) {
+                return Some(s);
+            }
+        }
+        return None;
+    }
+    let main = ctx.main.as_ref()?;
+    let targets: Vec<Option<&str>> =
+        if ctx.opts.tops.is_empty() { vec![None] } else { ctx.opts.tops.iter().map(|t| t.as_deref()).collect() };
+    for top in targets {
+        let o = ctx.opts.for_target(top, false);
+        let Ok(d) = compile::design(main, top, &o) else { continue };
+        if let Some(s) = format_hit(&d) {
+            return Some(s);
+        }
     }
     None
 }
@@ -1057,8 +1087,7 @@ pub struct Place {
 
 /// The canonical path of a loaded file.
 pub(crate) fn file_path(files: &[SourceFile], f: usize) -> PathBuf {
-    let p = PathBuf::from(&files[f].path);
-    p.canonicalize().unwrap_or(p)
+    files[f].canon.clone()
 }
 
 /// Go to definition: parts, modules and interfaces (in the project, the
@@ -1067,8 +1096,8 @@ pub(crate) fn file_path(files: &[SourceFile], f: usize) -> PathBuf {
 pub fn definition(ctx: &Ctx) -> Option<Place> {
     let items = parse(ctx.path, ctx.text);
     let o = name_at(&items, ctx.text, ctx.line, ctx.col)?;
-    with_defs(ctx, |defs, files| {
-        let (f, name) = declaration(&resolve(&o, defs, files, 0)?, defs, files, 0)?;
+    with_defs_at(ctx, true, |defs, files, fi| {
+        let (f, name) = declaration(&resolve(&o, defs, files, fi)?, defs, files, fi)?;
         Some(place(files, f, name.as_ref()))
     })
     .flatten()
@@ -1174,7 +1203,7 @@ fn local_decl<'m>(m: &'m ModuleDef, name: &str) -> Option<&'m Name> {
 
 fn describe(defs: &Defs, id: &DefId, k: Kind) -> String {
     match k {
-        Kind::Part => defs.part(id).map(|p| describe_part(defs, p)).unwrap_or_default(),
+        Kind::Part => defs.part(id).map(|p| describe_part(defs, &p)).unwrap_or_default(),
         Kind::Module => defs.module(id).map(|m| format!("```weft\n{}\n```", module_signature(m))).unwrap_or_default(),
         Kind::Interface => defs
             .iface(id)
@@ -1233,7 +1262,7 @@ fn describe_member(defs: &Defs, locals: &BTreeMap<String, Local>, segs: &[String
                 let map: Vec<String> = f.signals.iter().zip(&i.pins).map(|(s, pin)| format!("`{s}` = `{pin}`")).collect();
                 return Some(format!("`{}.{name}`: {} of `{}`\n\n{}", segs[0], f.name, p.name, map.join(" · ")));
             }
-            let g = pin_groups(p).into_iter().find(|(l, nums, _)| l == name || nums.iter().any(|n| n == name))?;
+            let g = pin_groups(&p).into_iter().find(|(l, nums, _)| l == name || nums.iter().any(|n| n == name))?;
             Some(format!("`{}.{name}`: pin {} of `{}`, *{}*", segs[0], g.1.join(", "), p.name, g.2))
         }
         (Local::Comp(id), [iface]) => {

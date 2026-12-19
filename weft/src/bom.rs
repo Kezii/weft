@@ -187,7 +187,7 @@ fn entries<'a>(defs: &Defs, files: &'a [SourceFile], fi: usize) -> Result<Vec<En
             match defs.resolve_kind(fi, &e.part, Kind::Part, &e.loc) {
                 Ok(part) => {
                     let def = defs.part(&part);
-                    let lineage = def.map(|p| p.lineage.clone()).unwrap_or_else(|| vec![part.clone()]);
+                    let lineage = def.as_ref().map(|p| p.lineage.clone()).unwrap_or_else(|| vec![part.clone()]);
                     let fixed =
                         def.map(|p| p.fields.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
                     let fields = e.fields.iter().map(|(k, v)| (k.text.clone(), v.clone(), None)).collect();

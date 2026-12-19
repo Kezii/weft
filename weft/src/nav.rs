@@ -509,11 +509,15 @@ pub struct WsSymbol {
 /// Parts, interfaces and modules whose name contains `query` (ignoring case):
 /// the project's own first, then the libraries it uses.
 pub fn workspace_symbols(main: &Path, opts: &Options, query: &str) -> Vec<WsSymbol> {
-    const MAX: usize = 300;
     let Ok(files) = compile::load(main, opts) else { return Vec::new() };
+    workspace_symbols_from(&files, query)
+}
+
+pub fn workspace_symbols_from(files: &[SourceFile], query: &str) -> Vec<WsSymbol> {
+    const MAX: usize = 300;
     let q = query.to_lowercase();
     let mut order: Vec<usize> = (0..files.len()).collect();
-    order.sort_by_key(|&i| generated(&ide::file_path(&files, i)));
+    order.sort_by_key(|&i| generated(&ide::file_path(files, i)));
     let mut out = Vec::new();
     for i in order {
         for it in files[i].items.iter() {
@@ -530,7 +534,7 @@ pub fn workspace_symbols(main: &Path, opts: &Options, query: &str) -> Vec<WsSymb
                 name: name.text.clone(),
                 kind,
                 container: files[i].label.clone(),
-                place: ide::place(&files, i, Some(name)),
+                place: ide::place(files, i, Some(name)),
             });
             if out.len() == MAX {
                 return out;
@@ -556,14 +560,24 @@ pub struct Hint {
 /// Designators per file, as the next build assigns them (weft.lock read, not
 /// written). A call inside a module used n times creates n components.
 pub fn designators(main: &Path, opts: &Options) -> HashMap<PathBuf, Vec<Hint>> {
-    let mut out: HashMap<PathBuf, Vec<Hint>> = HashMap::new();
     let targets: Vec<Option<&str>> = if opts.tops.is_empty() { vec![None] } else { opts.tops.iter().map(|t| t.as_deref()).collect() };
-    let mut at: BTreeMap<(PathBuf, usize, usize), Vec<String>> = BTreeMap::new();
-    let mut bom_at: BTreeMap<(PathBuf, usize, usize), Vec<String>> = BTreeMap::new();
+    let mut designs = Vec::new();
     for top in targets {
         let o = opts.for_target(top, false);
-        let Ok(d) = compile::design(main, top, &o) else { continue };
-        // after the `)` of the call
+        if let Ok(d) = compile::design(main, top, &o) {
+            designs.push(d);
+        }
+    }
+    designators_from(&designs)
+}
+
+/// Designator and BOM-hit inlay hints from already-elaborated designs.
+pub fn designators_from(designs: &[elab::Design]) -> HashMap<PathBuf, Vec<Hint>> {
+    let mut out: HashMap<PathBuf, Vec<Hint>> = HashMap::new();
+    let mut at: BTreeMap<(PathBuf, usize, usize), Vec<String>> = BTreeMap::new();
+    let mut bom_at: BTreeMap<(PathBuf, usize, usize), Vec<String>> = BTreeMap::new();
+    for d in designs {
+        // after the `)` (or `]` for `[A, K]`) of the call
         for c in &d.comps {
             at.entry((canon(&c.end.file), c.end.line - 1, c.end.col)).or_default().push(c.ref_.clone());
         }
@@ -599,11 +613,11 @@ pub fn designators(main: &Path, opts: &Options) -> HashMap<PathBuf, Vec<Hint>> {
 pub fn member_types(ctx: &Ctx) -> Vec<Hint> {
     let items = ide::parse(ctx.path, ctx.text);
     let idx = crate::diag::LineIndex::new(ctx.text);
-    ide::with_defs(ctx, |defs, _| {
+    ide::with_defs_at(ctx, true, |defs, _, fi| {
         let mut out = Vec::new();
         for it in &items {
             let Item::Module(m) = it else { continue };
-            let locals = ide::module_locals(defs, 0, m);
+            let locals = ide::module_locals(defs, fi, m);
             for o in ide::module_names(m) {
                 // `u.i2c.scl`: a signal, no type to show
                 let Role::Member(_, node, 0) = o.role else { continue };

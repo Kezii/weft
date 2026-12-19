@@ -10,14 +10,17 @@ The project defaults to examples/stm32sdr (the largest example); the file is
 <project>/<project name>.weft. WEFT_LSP_CMD overrides the whole server
 command line, to profile it: WEFT_LSP_CMD='valgrind --tool=callgrind ...'.
 """
-import json, os, pathlib, shlex, signal, subprocess, sys, time
+import json, os, pathlib, re, shlex, signal, subprocess, sys, time
 
 weft, root = sys.argv[1], sys.argv[2]
 project = sys.argv[3] if len(sys.argv) > 3 else f'{root}/examples/stm32sdr'
 keystrokes = int(sys.argv[4]) if len(sys.argv) > 4 else 30
 name = os.path.basename(project.rstrip('/'))
 file = f'{project}/{name}.weft'
-text = open(file).read()
+if not os.path.exists(file):
+    file = f'{project}/main.weft'
+with open(file, encoding='utf-8') as f:
+    text = f.read()
 
 p = subprocess.Popen(shlex.split(os.environ.get('WEFT_LSP_CMD', f'{weft} lsp')), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 # the first use of a KiCad library converts it, a few seconds each
@@ -88,20 +91,39 @@ for i in range(keystrokes):
     send('textDocument/didChange', {'textDocument': {'uri': uri, 'version': i + 2}, 'contentChanges': [{'text': changed}]})
     latencies.append(diagnostics())
 
-# one request of each kind, on the first word of the file
-line, col = next((i, len(l) - len(l.lstrip())) for i, l in enumerate(text.splitlines()) if l.strip())
+# Pick a real part/module call inside a module (not a comment on line 0!)
+lines = text.splitlines()
+line, col = 0, 0
+for i, l in enumerate(lines):
+    s = l.strip()
+    if not s or s.startswith('//') or s.startswith('/*') or s.startswith('use '):
+        continue
+    m = re.search(r'\b([A-Z][A-Za-z0-9_]*)\(', l)
+    if m:
+        line, col = i, m.start(1)
+        break
+
+inlay_ms = roundtrip('textDocument/inlayHint', {
+    'textDocument': {'uri': uri},
+    'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': len(lines), 'character': 0}},
+})
 hover_ms = roundtrip('textDocument/hover', {'textDocument': {'uri': uri}, 'position': {'line': line, 'character': col}})
 completion_ms = roundtrip('textDocument/completion', {'textDocument': {'uri': uri}, 'position': {'line': line, 'character': col + 1}})
+ws_sym_ms = roundtrip('workspace/symbol', {'query': 'R'})
 
 send('shutdown', None, request=True)
+while recv().get('id') != seq:
+    pass
 send('exit', None)
 p.wait(timeout=30)
 
 latencies.sort()
 n = len(latencies)
-print(f'file           {file} ({len(text.splitlines())} lines)')
+print(f'file           {file} ({len(lines)} lines)')
 print(f'initialize     {init_ms:8.1f} ms')
 print(f'cold didOpen   {open_ms:8.1f} ms  (first diagnostics, nothing cached yet)')
 print(f'keystroke      {latencies[n // 2]:8.1f} ms median, {latencies[min(n - 1, int(n * 0.95))]:.1f} ms p95 (n={n})')
-print(f'hover          {hover_ms:8.1f} ms')
+print(f'inlayHint      {inlay_ms:8.1f} ms')
+print(f'hover          {hover_ms:8.1f} ms  (at {line + 1}:{col + 1})')
 print(f'completion     {completion_ms:8.1f} ms')
+print(f'ws/symbol      {ws_sym_ms:8.1f} ms')
