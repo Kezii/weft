@@ -387,7 +387,7 @@ pub fn signature(ctx: &Ctx) -> Option<Signature> {
         let (name, params, doc): (String, Vec<String>, Option<String>) = match kind {
             Kind::Module => {
                 let m = defs.module(&id)?;
-                let ps = m.ports.iter().map(|(p, t)| t.as_ref().map_or(p.to_string(), |t| format!("{p}: {}", t.join("::")))).collect();
+                let ps = m.ports.iter().map(|p| p.display()).collect();
                 (m.name.to_string(), ps, None)
             }
             Kind::Part => {
@@ -415,7 +415,10 @@ pub fn signature(ctx: &Ctx) -> Option<Signature> {
             offsets.push((s, label.chars().count()));
         }
         label.push(')');
-        let word = |p: &String| p.split([':', ' ']).next().unwrap_or("").to_string();
+        let word = |p: &String| {
+            let p = p.strip_prefix("const ").unwrap_or(p);
+            p.split([':', ' ', '[']).next().unwrap_or("").to_string()
+        };
         let active = match &named {
             Some(n) => params.iter().position(|p| word(p) == *n),
             // a part takes one positional argument, its value
@@ -496,20 +499,46 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
         s.first = loc.line - 1;
         s.last = (end.line - 1).max(s.first);
         match it {
-            Item::Part(p) => s.children.extend(p.ifaces.iter().map(|d| sym(&d.name, SymKind::Iface, Some(d.ty.join("::"))))),
-            Item::Interface(i) => s.children.extend(i.signals.iter().map(|(sig, _)| sym(sig, SymKind::Signal, None))),
+            Item::Part(p) => s.children.extend(p.ifaces.iter().map(|d| {
+                let mut detail = d.ty.as_ref().map_or_else(|| "net".into(), |t| t.join("::"));
+                if let Some(n) = &d.len {
+                    detail = format!("{detail}[{}]", n.show());
+                }
+                sym(&d.name, SymKind::Iface, Some(detail))
+            })),
+            Item::Interface(i) => s.children.extend(i.signals.iter().map(|sig| {
+                let mut detail = sig.ty.as_ref().map(|t| t.join("::"));
+                if let Some(n) = &sig.len {
+                    let base = detail.unwrap_or_else(|| "net".into());
+                    detail = Some(format!("{base}[{}]", n.show()));
+                }
+                sym(&sig.name, SymKind::Signal, detail)
+            })),
             Item::Module(m) => {
-                for (p, t) in &m.ports {
-                    s.children.push(sym(p, SymKind::Port, t.as_ref().map(|t| t.join("::"))));
+                for pd in &m.ports {
+                    s.children.push(sym(&pd.name, SymKind::Port, Some(pd.detail())));
                 }
                 let mut named: Vec<(&Name, String, SymKind)> = Vec::new();
                 for st in &m.body {
                     match st {
-                        Stmt::Net(names, ty) => {
-                            let ty = ty.as_ref().map_or("net".into(), |t| t.join("::"));
-                            named.extend(names.iter().map(|n| (n, ty.clone(), SymKind::Net)));
+                        Stmt::Net { decls, ty, ty_len } => {
+                            let base = ty.as_ref().map_or_else(|| "net".into(), |t| t.join("::"));
+                            for d in decls {
+                                let detail = match d.len.as_ref().or(ty_len.as_ref()) {
+                                    Some(n) => format!("{base}[{}]", n.show()),
+                                    None => base.clone(),
+                                };
+                                named.push((&d.name, detail, SymKind::Net));
+                            }
                         }
-                        Stmt::Bind(n, call, _) => named.push((n, call.callee.join("::"), SymKind::Component)),
+                        Stmt::Bind { name, len, call, .. } => {
+                            let base = call.callee.join("::");
+                            let detail = match len {
+                                Some(n) => format!("{base}[{}]", n.show()),
+                                None => base,
+                            };
+                            named.push((name, detail, SymKind::Component));
+                        }
                         Stmt::Chain(c) => c.walk(&mut |e| {
                             if let Elem::Call(Some(n), call) = e {
                                 named.push((n, call.callee.join("::"), SymKind::Component));
@@ -524,7 +553,8 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
                         continue;
                     }
                     seen.push(n);
-                    if kind == SymKind::Component && module_called(&items, &ty) {
+                    let base_ty = ty.split('[').next().unwrap_or(&ty);
+                    if kind == SymKind::Component && module_called(&items, base_ty) {
                         kind = SymKind::Instance;
                     }
                     s.children.push(sym(n, kind, Some(ty)));
@@ -669,11 +699,11 @@ pub fn member_types(ctx: &Ctx) -> Vec<Hint> {
                 if node.subs.len() != 1 {
                     continue;
                 }
-                let Some(ide::Local::Comp(id)) = locals.get(node.base.as_str()) else { continue };
+                let Some(ide::Local::Comp(id) | ide::Local::CompArray(id, _)) = locals.get(node.base.as_str()) else { continue };
                 let Some(p) = defs.part(id) else { continue };
                 let member = &o.name.text;
                 let label = match p.ifaces.iter().find(|f| f.name == *member) {
-                    Some(f) => defs.iface(&f.iface).map(|x| x.name.clone()),
+                    Some(f) => Some(defs.shape_name(&f.shape)),
                     None => p.pins.iter().find(|x| x.name.as_ref() == Some(member) || x.number == *member).map(|x| x.dir.clone()),
                 };
                 if let Some(l) = label {

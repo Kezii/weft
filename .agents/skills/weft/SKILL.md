@@ -44,18 +44,21 @@ part UsbC = USB_C_Receptacle {
   iface i2c : I2c = (scl = "SCL/OUT2", sda = "SDA/OUT1");  // or by signal name
 }
 
-module Divider(top, mid, gnd) {          // ports: nets
-  top -- R(33k) -- mid -- R(10k) -- gnd; // chain: `--` puts a part in series
+module Divider(top, mid, gnd, const r_top = 33k, const r_bot = 10k) {
+  top -- R(r_top) -- mid -- R(r_bot) -- gnd; // `const` value params + chain
 }
 
-module Root(VBUS, GND, bus: I2c) {       // top module: ports become sheet pins
-  net V3V3;                              // declare a net (also OK with one connection)
+module Root(VBUS, GND, bus: I2c, dq[8]) { // top module: ports become sheet pins
+  net V3V3, mid[8];                      // declare nets and net arrays
   u = Ch32h417();                        // named instance: u.PIN, u.3, u["D+"]
-  u.VDD33 ~ V3V3;                        // `~` joins nodes on one net
-  V3V3 -- [C(100nF) -- GND] -- [C(10uF) -- GND] -- u.VDDK;   // [..] = branch
+  V3V3 ~ u.VDD33 ~ u.VDDIO;
+  (u.VDD33.pins, u.VDDIO.pins) -- C(100nF) -- GND; // `.pins`: one wire per physical pad
+  V3V3 -- 4 * [C(10uF) -- GND];          // repeat multiplier on a shunt branch
   V3V3 -- R(4.7k) -- bus;                // chain with a bundle: one R per signal
-  Divider(VBUS, u.ADC0, GND);            // module call; ports by position or `port = x`
-  d = LED("GREEN");  VBUS -- R(1k) -- d.A;  d.K ~ GND;
+  dq -- R(22) -- mid;                    // vectorized chain across 8-wire array
+  Divider(VBUS, u.ADC0, GND, r_top = 68k); // module call; ports/params by position or name
+  d[2] = LED(["GREEN", "YELLOW"]);       // component array + `.join`
+  [VBUS, V3V3] -- R(1k) -- d.A;  d.K.join ~ GND;
   nc u.PA1, u["PA2/ADC"];                // explicitly unconnected pins
 }
 ```
@@ -87,11 +90,22 @@ Rules that matter (each is enforced by the compiler):
 - The module compiled is `Root`, by name: a file without it does not compile (`weft build
   FILE.weft -o OUT.kicad_sch --top MODULE` builds another one). A module that no entry point
   reaches is dead code: `weft check` and the LSP warn, with its definition line.
-- Modules cannot sit in a chain: call them as statements, `Sub(a, b);` or `s = Sub(a, b);`.
-  Ports accept a net, a pin (`u.EN`), a tuple, a component (typed `u: Part`) or a bundle.
-- Interface bundles: a chain containing a bundle is repeated once per signal; a single net
-  joined directly to a bundle is an error; tuples `(a, b)` match any 2-signal bundle.
-  Ports of the top module typed with an interface become `<port>_<signal>`.
+- Modules cannot sit in a chain: call them as statements, `Sub(a, b);`, `s = Sub(a, b);`, or
+  `N * Sub(a, b);`. Ports accept a net, a pin (`u.EN`), a tuple, a component (typed `u: Part`),
+  a bundle/array (`dq[64]`, `dqs[8]: DiffPair`), or a compile-time value (`const r_top`, `const n = 4`).
+  Passing an outer array `T[N]` (or `[v0, v1, ...]`) to a port expecting `T` (or `const`) broadcasts
+  the module call across `N` instances.
+- Loop-free vectorial primitives (there is no `for` or `if` in `.weft`):
+  - `interface` supports `dq[64]: Io;` and `dqs[8]: DiffPair;`; `part` supports `iface a[4] = (2, 1, 4, 3);`
+    and nested `((p, n), ...)`.
+  - Indexing & combinators: `x[i]`, `x[0..4]`, `x[0..=3]`, gather `x[0, 1, 4, 5]`, field projection on
+    interface/component arrays (`u.ck.p -- R(100) -- u.ck.n`), `.chunks(K)` + inner selection
+    `dq.chunks(8)[.., 0, 1, 4, 5]`, `.pins` (physical pads of a multi-pad pin), and `.join` (ties all
+    wires of a wire array onto one net).
+  - Component arrays `led[3] = Ws2816a();` project pins across elements and handle boundary stages via
+    slices (`led[0..2].DO ~ d; nc led[2].DO;`).
+  - Repeat multipliers `N * [C(100nF) -- gnd]`, `N * L(10nH)`, and `N * Sub(...)`.
+  - Top-module interface/array ports become `<port>_<signal>` (`dq_0`, `ck_0_p`).
 - Lexer limits (it must stay valid Rust tokens): identifiers cannot start with a digit
   (`V3V3`, not `3V3`); no suffix starting with `o`/`b`/`x`/`e` after a lone `0` (`0R`, `0Ω`);
   a string needs a space before it (`mpn "X"`); strings do not span lines.

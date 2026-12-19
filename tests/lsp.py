@@ -540,6 +540,33 @@ m = recv()
 check('unnamed pin number cannot be renamed', 'error' in m, m)
 send('textDocument/didClose', {'textDocument': {'uri': upin.as_uri()}})
 
+# ---- arrays, nested interfaces, .pins, .join, component arrays, and const params ----
+alc = (root / 'tests' / 'arrays_vectorial.weft').resolve()
+alc_src = alc.read_text()
+send('textDocument/didOpen', {'textDocument': {
+    'uri': alc.as_uri(), 'languageId': 'weft', 'version': 1, 'text': alc_src,
+}})
+ds = diagnostics(alc)
+check('vectorial/arrays/const file: zero compile errors', not [d for d in ds if 'required' not in d[1]], ds)
+alc_lines = alc_src.splitlines()
+h_line = next(idx for idx, l in enumerate(alc_lines) if 'holes[4] = MountingHole_Pad();' in l)
+h_col = alc_lines[h_line].index('holes')
+send('textDocument/hover', {
+    'textDocument': {'uri': alc.as_uri()},
+    'position': {'line': h_line, 'character': h_col},
+}, request=True)
+hh = response()
+check('hover on component array', hh and 'array of 4×' in hh['contents']['value'], hh)
+send('textDocument/rename', {
+    'textDocument': {'uri': alc.as_uri()},
+    'position': {'line': h_line, 'character': h_col},
+    'newName': 'mh',
+}, request=True)
+rh = recv()
+check('rename component array updates declaration and projected uses',
+      'result' in rh and len(next(iter(rh['result']['changes'].values()))) == 2, rh)
+send('textDocument/didClose', {'textDocument': {'uri': alc.as_uri()}})
+
 send('shutdown', None, request=True)
 recv()
 send('exit', None)

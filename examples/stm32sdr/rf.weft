@@ -40,8 +40,8 @@ module SwdPads(swd: Swd, v3v3, gnd) {
 // is the fitted path).
 module RxMatch(rx, gnd) {
   net RX_NA, RX_NB, ANT;
-  rx -- L15n(15nH) -- L10n(10nH) -- L10n(10nH) -- RX_NA;
-  RX_NA -- L15n(15nH) -- L15n(15nH) -- L68n(68nH) -- gnd;
+  rx -- L15n(15nH) -- 2 * L10n(10nH) -- RX_NA;
+  RX_NA -- 2 * L15n(15nH) -- L68n(68nH) -- gnd;
   RX_NA -- C6p8() -- RX_NB -- [C3p() -- gnd] -- L15n(15nH) -- ANT;
   sma = Conn_Coaxial();
   sma.In ~ ANT;
@@ -52,8 +52,7 @@ module RadioCore(u: Stm32wl33, v3v3, gnd, clk_in) {
   v3v3 ~ u.VDD_1 ~ u.VDD2 ~ u.VDDRF ~ u.VDDSD ~ u.VFBSD;
   gnd ~ u.EXTGND ~ u.VSSSD ~ u.EP;
   nc u.VLXSD;                          // SMPS not used
-  v3v3 -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- [C(100nF) -- gnd]
-       -- [C(100nF) -- gnd] -- C(10uF) -- gnd;
+  v3v3 -- 4 * [C(100nF) -- gnd] -- C(10uF) -- gnd;
   u.VCAP -- [C(100nF) -- gnd] -- C(10uF) -- gnd;
 
   // 48 MHz from the MCU into OSCIN (bypass), through a 330/200 divider.
@@ -63,9 +62,7 @@ module RadioCore(u: Stm32wl33, v3v3, gnd, clk_in) {
   tp = TestPoint();
   tp.1 ~ u.NRST;
 
-  UflPort(u.RX, gnd);
-  UflPort(u.TX, gnd);
-  UflPort(u.TX_HP, gnd);
+  UflPort([u.RX, u.TX, u.TX_HP], gnd);
   RxMatch(u.RX, gnd);
   SwdPads(u.swd, v3v3, gnd);
 

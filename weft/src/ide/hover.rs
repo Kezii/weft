@@ -1,10 +1,12 @@
 //! Hover documentation, BOM field preview, and go-to-definition.
 
-use super::resolve::{Local, Role, Target, declaration, name_at, parse, place, resolve};
+use super::resolve::{
+    Local, Role, Target, comp_or_mod_segs, container_shape, declaration, inner_iface, is_wire_array, name_at, parse, place, resolve,
+};
 use super::{Ctx, pin_groups, with_defs_at};
 use crate::ast::{Call, ModuleDef};
 use crate::compile;
-use crate::elab::{self, DefId, Defs, Kind, Part};
+use crate::elab::{self, DefId, Defs, Kind, Part, Shape, SourceFile};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -17,14 +19,7 @@ pub struct Place {
 }
 
 pub(crate) fn module_signature(m: &ModuleDef) -> String {
-    let ports: Vec<String> = m
-        .ports
-        .iter()
-        .map(|(p, t)| match t {
-            Some(t) => format!("{p}: {}", t.join("::")),
-            None => p.to_string(),
-        })
-        .collect();
+    let ports: Vec<String> = m.ports.iter().map(|p| p.display()).collect();
     format!("module {}({})", m.name, ports.join(", "))
 }
 
@@ -38,16 +33,20 @@ pub fn hover(ctx: &Ctx) -> Option<String> {
             locals.insert(base.clone(), l);
             let mut all = vec![base];
             all.extend(segs);
-            describe_member(defs, &locals, &all, &name)
+            describe_member(defs, files, &locals, &all, &name)
         }
         Target::Local(word, m, l) => {
+            let port = m.ports.iter().any(|p| p.name == word);
             let what = match l {
                 Local::Net => "net".to_string(),
-                Local::Bundle(i) => format!("`{}` bundle", defs.iface(&i)?.name),
+                Local::Bundle(sh) => format!("`{}` bundle", defs.shape_name(&sh)),
                 Local::Comp(p) => return Some(format!("`{word}`: {}", describe(defs, &p, Kind::Part))),
+                Local::CompArray(p, n) => return Some(format!("`{word}[{n}]`: array of {n}× {}", describe(defs, &p, Kind::Part))),
                 Local::Mod(mid) => format!("instance of {}", module_signature(defs.module(&mid)?)),
+                Local::ModArray(mid, n) => format!("{n}× array of {}", module_signature(defs.module(&mid)?)),
+                Local::Val(None) => return Some(format!("`{word}`: `const` parameter")),
+                Local::Val(Some(d)) => return Some(format!("`{word}`: `const` parameter (default `{d}`)")),
             };
-            let port = m.ports.iter().any(|(p, _)| *p == word);
             Some(format!("`{word}`: {}{what}", if port { "port, " } else { "" }))
         }
         Target::Def(id, k) => {
@@ -119,12 +118,17 @@ fn describe(defs: &Defs, id: &DefId, k: Kind) -> String {
         Kind::Interface => defs
             .iface(id)
             .map(|i| {
-                format!(
-                    "```weft\ninterface {} {{ {} }}\n```\nin `{}`",
-                    i.name,
-                    i.signals.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join(" "),
-                    defs.file_label(id.0)
-                )
+                let fields: Vec<String> = i
+                    .fields
+                    .iter()
+                    .map(|f| match &f.shape {
+                        Shape::Net => format!("{};", f.name),
+                        Shape::Array(n, elem) if **elem == Shape::Net => format!("{}[{n}];", f.name),
+                        Shape::Array(n, elem) => format!("{}[{n}]: {};", f.name, defs.shape_name(elem)),
+                        other => format!("{}: {};", f.name, defs.shape_name(other)),
+                    })
+                    .collect();
+                format!("```weft\ninterface {} {{ {} }}\n```\nin `{}`", i.name, fields.join(" "), defs.file_label(id.0))
             })
             .unwrap_or_default(),
     }
@@ -154,7 +158,7 @@ fn describe_part(defs: &Defs, p: &Part) -> String {
     if !p.ifaces.is_empty() {
         s.push_str("\ninterfaces:\n");
         for i in &p.ifaces {
-            let ty = defs.iface(&i.iface).map_or(String::new(), |f| f.name.clone());
+            let ty = defs.shape_name(&i.shape);
             s.push_str(&format!("- `{}`: {ty} ({})\n", i.name, i.pins.join(", ")));
         }
     }
@@ -164,33 +168,80 @@ fn describe_part(defs: &Defs, p: &Part) -> String {
     s
 }
 
-fn describe_member(defs: &Defs, locals: &BTreeMap<String, Local>, segs: &[String], name: &str) -> Option<String> {
-    match (locals.get(&segs[0])?, &segs[1..]) {
-        (Local::Comp(id), []) => {
+fn describe_member(defs: &Defs, files: &[SourceFile], locals: &BTreeMap<String, Local>, segs: &[String], name: &str) -> Option<String> {
+    let base_local = locals.get(&segs[0])?;
+    let (opt_id, is_comp, eff_segs) = comp_or_mod_segs(base_local, &segs[1..]);
+    let prefix_str = {
+        let mut s = segs[0].clone();
+        for seg in &segs[1..] {
+            match seg.as_str() {
+                "[]" | "[..]" | "[..,]" => s.push_str("[…]"),
+                "chunks()" => s.push_str(".chunks(…)"),
+                other if !s.is_empty() => {
+                    s.push('.');
+                    s.push_str(other);
+                }
+                other => s.push_str(other),
+            }
+        }
+        if !s.is_empty() {
+            s.push('.');
+        }
+        s
+    };
+    if let Some(id) = opt_id
+        && eff_segs.is_empty()
+    {
+        if is_comp {
             let p = defs.part(id)?;
             if let Some(i) = p.ifaces.iter().find(|i| i.name == name) {
-                let f = defs.iface(&i.iface)?;
-                let map: Vec<String> = f.signals.iter().zip(&i.pins).map(|(s, pin)| format!("`{s}` = `{pin}`")).collect();
-                let owner = if segs[0].is_empty() { String::new() } else { format!("{}.", segs[0]) };
-                return Some(format!("`{owner}{name}`: {} of `{}`\n\n{}", f.name, p.name, map.join(" · ")));
+                let leaves = defs.shape_leaves(&i.shape);
+                let map: Vec<String> =
+                    leaves.iter().zip(&i.pins).map(|((_, ds), pin)| format!("`{}` = `{pin}`", ds.trim_start_matches('.'))).collect();
+                return Some(format!("`{prefix_str}{name}`: {} of `{}`\n\n{}", defs.shape_name(&i.shape), p.name, map.join(" · ")));
             }
             let g = pin_groups(&p).into_iter().find(|(l, nums, _)| l == name || nums.iter().any(|n| n == name))?;
-            let owner = if segs[0].is_empty() { String::new() } else { format!("{}.", segs[0]) };
-            Some(format!("`{owner}{name}`: pin {} of `{}`, *{}*", g.1.join(", "), p.name, g.2))
+            return Some(format!("`{prefix_str}{name}`: pin {} of `{}`, *{}*", g.1.join(", "), p.name, g.2));
+        } else {
+            let m = defs.module(id)?;
+            let pd = m.ports.iter().find(|p| p.name == name)?;
+            return Some(format!("`{prefix_str}{}`: port of `{}` ({})", pd.name, m.name, pd.detail()));
         }
-        (Local::Comp(id), [iface]) => {
-            let p = defs.part(id)?;
-            let i = p.ifaces.iter().find(|i| &i.name == iface)?;
-            let f = defs.iface(&i.iface)?;
-            let k = f.signals.iter().position(|s| s == name)?;
-            Some(format!("`{}.{iface}.{name}`: signal of {} = pin `{}` of `{}`", segs[0], f.name, i.pins[k], p.name))
-        }
-        (Local::Bundle(i), []) => Some(format!("`{}.{name}`: signal of {}", segs[0], defs.iface(i)?.name)),
-        (Local::Mod(m), []) => {
-            let m = defs.module(m)?;
-            let (p, t) = m.ports.iter().find(|(p, _)| p == name)?;
-            Some(format!("`{}.{p}`: port of `{}` ({})", segs[0], m.name, t.as_ref().map_or("net".into(), |t| t.join("::"))))
-        }
-        _ => None,
     }
+    if let Some(id) = opt_id
+        && is_comp
+        && let [pin_name] = eff_segs
+        && name == "pins"
+    {
+        let p = defs.part(id)?;
+        let nums = p.lookup(pin_name);
+        if !nums.is_empty() {
+            return Some(format!("`{prefix_str}pins`: `net[{}]` ({} physical pad(s): {})", nums.len(), nums.len(), nums.join(", ")));
+        }
+    }
+    if let Local::Comp(id) = base_local
+        && segs.len() == 2
+        && let Some(p) = defs.part(id)
+        && let Some(pi) = p.ifaces.iter().find(|i| i.name == segs[1])
+        && let Shape::Iface(iid) = &pi.shape
+        && let Some(f) = defs.iface(iid)
+        && let Some(fld) = f.fields.iter().find(|fld| fld.name == name)
+        && fld.stride == 1
+    {
+        return Some(format!("`{prefix_str}{name}`: signal of {} = pin `{}` of `{}`", f.name, pi.pins[fld.offset], p.name));
+    }
+    let cshape = container_shape(defs, files, base_local, &segs[1..])?;
+    if name == "join" && is_wire_array(&cshape) {
+        return Some(format!("`{prefix_str}join`: ties all wires of `{}` onto one net", defs.shape_name(&cshape)));
+    }
+    if let Some(iid) = inner_iface(&cshape) {
+        let f = defs.iface(iid)?;
+        let fld = f.fields.iter().find(|fld| fld.name == name)?;
+        let kind = match &fld.shape {
+            Shape::Net => format!("signal of {}", f.name),
+            other => format!("`{}` in {}", defs.shape_name(other), f.name),
+        };
+        return Some(format!("`{prefix_str}{name}`: {kind}"));
+    }
+    None
 }

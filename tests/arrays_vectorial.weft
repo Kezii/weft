@@ -1,0 +1,83 @@
+// Exercises `const` module parameters, signal arrays, nested sub-interfaces,
+// array/nested `iface` mappings, indexing/slicing/gathering, field projection,
+// `.chunks(K)[.., ...]`, `.pins`, `.join`, repeat multipliers, component arrays,
+// and vectorized module calls on real KiCad symbols (zero `for` loops).
+
+use kicad::Connector::USB_C_Receptacle;
+use kicad::Device::{C, L, LED, R, R_Pack04};
+use kicad::Mechanical::MountingHole_Pad;
+use std::iface::DiffPair;
+
+interface UsbHsGroup {
+  tx[2] : DiffPair;
+  rx[2] : DiffPair;
+  sbu[2] : Io;
+}
+
+part UsbC = USB_C_Receptacle {
+  iface usb2 : DiffPair = ("D+", "D-");
+  iface hs : UsbHsGroup = (
+    tx = (("TX1+", "TX1-"), (p = "TX2+", n = "TX2-")),
+    rx = ((p = "RX1+", n = "RX1-"), ("RX2+", "RX2-")),
+    sbu = (SBU1, SBU2),
+  );
+  iface cc[2] = (CC1, CC2);
+}
+
+part Pack4 = R_Pack04 {
+  iface a[4] = (1, 2, 3, 4);
+  iface b[4] = (8, 7, 6, 5);
+}
+
+module Divider(top, mid, gnd, const r_top, const r_bot = 10k) {
+  top -- R(r_top) -- mid -- R(r_bot) -- gnd;
+}
+
+module StatusLed(vcc, gnd, const r = 1k, const color = "GREEN") {
+  vcc -- R(r) -- LED(color)[A, K] -- gnd;
+}
+
+module PullBus(bus[n], rail, const n, const r = 4.7k) {
+  bus -- R(r) -- rail;
+}
+
+module NibblePack(src[4], dst[4]) {
+  rn = Pack4(22R);
+  rn.a ~ src;
+  rn.b ~ dst;
+}
+
+module Root(VBUS, GND, OUT[8], RX_OUT[2]: DiffPair) {
+  j = UsbC();
+  j.GND ~ GND;
+  j.SHIELD ~ GND;
+  nc j["D+"], j["D-"];
+
+  // `.pins` physical-pad expansion: VBUS has 4 physical pads (A4, A9, B4, B9) -> 4 caps
+  j.VBUS ~ VBUS;
+  j.VBUS.pins -- C(100nF) -- GND;
+
+  // Component array + `.join`
+  holes[4] = MountingHole_Pad();
+  holes.1.join ~ GND;
+
+  // Shunt repeat multiplier + series repeat multiplier + vectorized `const` module call
+  net vfilt;
+  VBUS -- 3 * [C(10uF) -- GND] -- 2 * L(100nH) -- vfilt;
+  StatusLed(vfilt, GND, r = [1k, 2.2k], color = ["GREEN", "YELLOW"]);
+
+  net sense;
+  Divider(vfilt, sense, GND, r_top = 47k);
+  sense -- C(10nF) -- GND;
+
+  // Array `iface` + field projection over `DiffPair[2]` + slice
+  j.cc -- R(5.1k) -- GND;
+  PullBus(j.hs.sbu, vfilt, n = 2);
+  j.hs.tx.p -- C(100nF) -- j.hs.tx.n;
+  j.hs.rx[0..=1] ~ RX_OUT[0..2];
+
+  // `.chunks(4)[.., ...]` + module-call broadcasting (2 nibble packs = 8 wires)
+  net raw[8];
+  vfilt -- R(10k) -- raw;
+  NibblePack(raw.chunks(4)[.., 0, 2, 1, 3], OUT.chunks(4)[.., 0..4]);
+}

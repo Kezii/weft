@@ -1,10 +1,10 @@
 //! Context-aware completion providers for `.weft` source and BOM files.
 
 use super::hover::module_signature;
-use super::resolve::{Local, module_def, module_locals};
+use super::resolve::{Local, comp_or_mod_segs, container_shape, inner_iface, is_wire_array, module_def, module_locals};
 use super::scan::{enclosing, file_items, is_word, member_chain, module_port_type_prefix, open_call_context, prefix, string_after};
 use super::{CItem, CKind, Completion, Ctx, Footprints, is_ident, pin_groups, with_defs};
-use crate::elab::{self, DefId, Defs, Kind, SourceFile};
+use crate::elab::{self, DefId, Defs, Kind, Shape, SourceFile};
 use crate::home;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +70,13 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
 
     let r = with_defs(ctx, |defs, files| {
         if let Some(tp) = type_prefix {
+            if kw == "interface" {
+                let mut v = callables(defs, tp, &[Kind::Interface]);
+                if !tp.contains("::") {
+                    v.extend(elab::DIRS.iter().map(|d| CItem::new(*d, CKind::Keyword).detail("pin direction")));
+                }
+                return v;
+            }
             let kinds: &[Kind] = if kw == "part" { &[Kind::Interface] } else { &[Kind::Interface, Kind::Part] };
             return callables(defs, tp, kinds);
         }
@@ -91,7 +98,7 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
                 let Some(m) = module_def(files, 0, &name) else { return callables(defs, &pre, &[Kind::Part, Kind::Module]) };
                 let locals = module_locals(defs, 0, m);
                 if let Some((segs, _, dot)) = member_chain(&pre) {
-                    return members(defs, &locals, &segs, dot);
+                    return members(defs, files, &locals, &segs, dot);
                 }
                 in_module(ctx, defs, &locals, &pre)
             }
@@ -248,7 +255,10 @@ fn def_item(defs: &Defs, id: &DefId, name: &str, k: Kind) -> CItem {
     let detail = match k {
         Kind::Part => defs.part(id).map(|p| p.lib_id.clone()).unwrap_or_default(),
         Kind::Module => defs.module(id).map(module_signature).unwrap_or_default(),
-        Kind::Interface => defs.iface(id).map(|i| format!("{{ {} }}", i.signals.join(", "))).unwrap_or_default(),
+        Kind::Interface => defs
+            .iface(id)
+            .map(|i| format!("{{ {} }}", i.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")))
+            .unwrap_or_default(),
     };
     let kind = match k {
         Kind::Part => CKind::Part,
@@ -288,14 +298,25 @@ fn in_module(ctx: &Ctx, defs: &Defs, locals: &BTreeMap<String, Local>, pre: &str
                         }
                     }
                 }
-                return fields.into_iter().map(|f| CItem::new(f.clone(), CKind::Field).insert(format!("{f} = "))).collect();
+                let mut v: Vec<CItem> = fields.into_iter().map(|f| CItem::new(f.clone(), CKind::Field).insert(format!("{f} = "))).collect();
+                for (n, l) in locals {
+                    if let Local::Val(def) = l {
+                        let d = def.as_ref().map_or_else(|| "const".into(), |x| format!("const = {x}"));
+                        v.push(CItem::new(n.clone(), CKind::Field).detail(d));
+                    }
+                }
+                return v;
             }
             Some((id, Kind::Module)) => {
                 let mut v = local_items(defs, locals);
                 if let Some(m) = defs.module(&id) {
-                    for (p, t) in &m.ports {
-                        let d = t.as_ref().map(|t| t.join("::")).unwrap_or_else(|| "net".into());
-                        v.push(CItem::new(format!("{p} ="), CKind::Field).detail(format!("port: {d}")).insert(format!("{p} = ")));
+                    for pd in &m.ports {
+                        let kind_label = if pd.is_const() { "param" } else { "port" };
+                        v.push(
+                            CItem::new(format!("{} =", pd.name), CKind::Field)
+                                .detail(format!("{kind_label}: {}", pd.detail()))
+                                .insert(format!("{} = ", pd.name)),
+                        );
                     }
                 }
                 return v;
@@ -314,15 +335,27 @@ fn local_items(defs: &Defs, locals: &BTreeMap<String, Local>) -> Vec<CItem> {
         .iter()
         .map(|(n, l)| match l {
             Local::Net => CItem::new(n.clone(), CKind::Net).detail("net"),
-            Local::Bundle(i) => CItem::new(n.clone(), CKind::Net).detail(defs.iface(i).map_or(String::new(), |i| i.name.clone())),
+            Local::Bundle(sh) => CItem::new(n.clone(), CKind::Net).detail(defs.shape_name(sh)),
             Local::Comp(p) => CItem::new(n.clone(), CKind::Net).detail(defs.part(p).map_or(String::new(), |p| p.name.clone())),
+            Local::CompArray(p, len) => {
+                CItem::new(n.clone(), CKind::Net).detail(defs.part(p).map_or(String::new(), |p| format!("{}[{len}]", p.name)))
+            }
             Local::Mod(m) => CItem::new(n.clone(), CKind::Net).detail(defs.module(m).map_or(String::new(), |m| m.name.to_string())),
+            Local::ModArray(m, len) => {
+                CItem::new(n.clone(), CKind::Net).detail(defs.module(m).map_or(String::new(), |m| format!("{}[{len}]", m.name)))
+            }
+            Local::Val(def) => {
+                let d = def.as_ref().map_or_else(|| "const".into(), |x| format!("const = {x}"));
+                CItem::new(n.clone(), CKind::Field).detail(d)
+            }
         })
         .collect()
 }
 
-/// After `u.`: pins and interfaces of a part, signals of a bundle, ports of a module.
-fn members(defs: &Defs, locals: &BTreeMap<String, Local>, segs: &[String], dot: usize) -> Vec<CItem> {
+/// After `u.`: pins and interfaces of a part / component array, `.pins` on a
+/// multi-pad pin, `.join` / `.chunks(...)` on arrays, projected signals of an
+/// interface or array of interfaces, or ports of a module / module array.
+fn members(defs: &Defs, files: &[SourceFile], locals: &BTreeMap<String, Local>, segs: &[String], dot: usize) -> Vec<CItem> {
     let pin_item = |label: &str, detail: String| {
         if is_ident(label) {
             CItem::new(label, CKind::Pin).detail(detail)
@@ -335,11 +368,24 @@ fn members(defs: &Defs, locals: &BTreeMap<String, Local>, segs: &[String], dot: 
     };
     let signals = |i: &DefId| -> Vec<CItem> {
         defs.iface(i).map_or(Vec::new(), |f| {
-            f.signals.iter().map(|s| CItem::new(s.clone(), CKind::Pin).detail(format!("signal of {}", f.name))).collect()
+            f.fields
+                .iter()
+                .map(|fld| {
+                    let ty = match &fld.shape {
+                        Shape::Net => format!("signal of {}", f.name),
+                        other => format!("{} in {}", defs.shape_name(other), f.name),
+                    };
+                    CItem::new(fld.name.clone(), CKind::Pin).detail(ty)
+                })
+                .collect()
         })
     };
-    match (locals.get(&segs[0]), &segs[1..]) {
-        (Some(Local::Comp(id)), []) => {
+    let Some(base_local) = locals.get(&segs[0]) else { return Vec::new() };
+    let (opt_id, is_comp, eff_segs) = comp_or_mod_segs(base_local, &segs[1..]);
+    if let Some(id) = opt_id
+        && eff_segs.is_empty()
+    {
+        if is_comp {
             let Some(p) = defs.part(id) else { return Vec::new() };
             let mut v: Vec<CItem> = pin_groups(&p)
                 .into_iter()
@@ -351,21 +397,38 @@ fn members(defs: &Defs, locals: &BTreeMap<String, Local>, segs: &[String], dot: 
                 })
                 .collect();
             for i in &p.ifaces {
-                let ty = defs.iface(&i.iface).map_or(String::new(), |f| f.name.clone());
+                let ty = defs.shape_name(&i.shape);
                 v.push(CItem::new(i.name.clone(), CKind::Interface).detail(format!("{ty} ({})", i.pins.join(", "))));
             }
-            v
+            return v;
+        } else {
+            return defs.module(id).map_or(Vec::new(), |m| {
+                m.ports.iter().filter(|p| !p.is_const()).map(|p| CItem::new(p.name.as_str(), CKind::Net).detail(p.detail())).collect()
+            });
         }
-        (Some(Local::Comp(id)), [iface]) => {
-            defs.part(id).and_then(|p| p.ifaces.iter().find(|i| &i.name == iface).map(|i| signals(&i.iface))).unwrap_or_default()
-        }
-        (Some(Local::Bundle(i)), []) => signals(i),
-        (Some(Local::Mod(m)), []) => defs.module(m).map_or(Vec::new(), |m| {
-            m.ports
-                .iter()
-                .map(|(p, t)| CItem::new(p.as_str(), CKind::Net).detail(t.as_ref().map_or("net".into(), |t| t.join("::"))))
-                .collect()
-        }),
-        _ => Vec::new(),
     }
+    let mut out = Vec::new();
+    if let Some(id) = opt_id
+        && is_comp
+        && let [pin_name] = eff_segs
+        && let Some(p) = defs.part(id)
+        && p.ifaces.iter().all(|i| i.name != *pin_name)
+    {
+        let nums = p.lookup(pin_name);
+        if !nums.is_empty() {
+            out.push(CItem::new("pins", CKind::Keyword).detail(format!("{} physical pad(s): {}", nums.len(), nums.join(", "))));
+        }
+    }
+    if let Some(cshape) = container_shape(defs, files, base_local, &segs[1..]) {
+        if let Some(iid) = inner_iface(&cshape) {
+            out.extend(signals(iid));
+        }
+        if matches!(cshape, Shape::Array(..)) {
+            out.push(CItem::new("chunks", CKind::Keyword).detail("split array into chunks of K").insert("chunks("));
+        }
+        if is_wire_array(&cshape) {
+            out.push(CItem::new("join", CKind::Keyword).detail("tie all wires of this array onto one net"));
+        }
+    }
+    out
 }

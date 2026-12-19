@@ -9,12 +9,29 @@
 const commaSep1 = (rule) => seq(rule, repeat(seq(',', rule)), optional(','));
 const commaSep = (rule) => optional(commaSep1(rule));
 
+const DIRECTIONS = [
+  'In',
+  'Out',
+  'Io',
+  'Od',
+  'Oe',
+  'Tri',
+  'Passive',
+  'PowerIn',
+  'PowerOut',
+  'Nc',
+  'Free',
+  'Unspecified',
+];
+
 module.exports = grammar({
   name: 'weft',
 
   extras: ($) => [/\s/, $.line_comment, $.block_comment],
 
   word: ($) => $.identifier,
+
+  conflicts: ($) => [[$.array_size, $.slice_item]],
 
   rules: {
     source_file: ($) => repeat($._item),
@@ -50,7 +67,20 @@ module.exports = grammar({
       ),
     kicad_symbol: ($) => seq('kicad', $.string),
     part_body: ($) =>
-      seq('{', repeat(choice($.pin_declaration, $.pins_declaration, $.iface_declaration, $.ends_declaration, $.polarized_declaration, $.field_assignment)), '}'),
+      seq(
+        '{',
+        repeat(
+          choice(
+            $.pin_declaration,
+            $.pins_declaration,
+            $.iface_declaration,
+            $.ends_declaration,
+            $.polarized_declaration,
+            $.field_assignment,
+          ),
+        ),
+        '}',
+      ),
     pin_declaration: ($) =>
       seq('pin', field('name', $._pin), '=', commaSep1($._pin), ':', field('direction', $.direction), ';'),
     pins_declaration: ($) => seq('pins', commaSep1($._pin), ':', field('direction', $.direction), ';'),
@@ -58,44 +88,68 @@ module.exports = grammar({
       seq(
         'iface',
         field('name', $.identifier),
-        ':',
-        field('type', $.path),
+        optional($.array_size),
+        optional(seq(':', field('type', $.path))),
         '=',
-        '(',
-        commaSep(choice($._pin, $.signal_mapping)),
-        ')',
+        $.iface_group,
         ';',
       ),
-    signal_mapping: ($) => seq(field('signal', $.identifier), '=', $._pin),
+    iface_group: ($) => seq('(', commaSep(choice($._iface_val, $.signal_mapping)), ')'),
+    _iface_val: ($) => choice($._pin, $.iface_group),
+    signal_target: ($) =>
+      seq(
+        field('signal', $.identifier),
+        repeat(choice(seq('.', field('signal', $.identifier)), $.array_size)),
+      ),
+    signal_mapping: ($) => seq($.signal_target, '=', $._iface_val),
     ends_declaration: ($) => seq('ends', '=', '(', field('left', $._pin), ',', field('right', $._pin), ')', ';'),
     polarized_declaration: ($) => seq('polarized', '=', field('value', $.identifier), ';'),
     field_assignment: ($) => seq(field('name', choice($.identifier, $.string)), '=', field('value', $._value), ';'),
     _pin: ($) => choice(alias($.identifier, $.pin_name), alias($.string, $.pin_name), alias($.number, $.pin_name)),
     direction: ($) => $.identifier,
+    signal_direction: (_) => prec(1, choice(...DIRECTIONS)),
 
     // ---- interface
 
     interface_definition: ($) =>
       seq('interface', field('name', $.identifier), '{', repeat($.signal_declaration), '}'),
     signal_declaration: ($) =>
-      seq(field('name', $.identifier), optional(seq(':', field('direction', $.direction))), ';'),
+      seq(
+        field('name', $.identifier),
+        optional($.array_size),
+        optional(seq(':', choice(field('direction', alias($.signal_direction, $.direction)), field('type', $.path)))),
+        ';',
+      ),
 
     // ---- module
 
     module_definition: ($) =>
       seq('module', field('name', $.identifier), $.ports, field('body', $.block)),
     ports: ($) => seq('(', commaSep($.port), ')'),
-    port: ($) => seq(field('name', $.identifier), optional(seq(':', field('type', $.path)))),
+    port: ($) =>
+      choice(
+        seq('const', field('name', $.identifier), optional(seq('=', field('default', $._value)))),
+        seq(
+          field('name', $.identifier),
+          optional($.array_size),
+          optional(seq(':', field('type', $.path), optional($.array_size))),
+        ),
+      ),
     block: ($) => seq('{', repeat($._statement), '}'),
 
     _statement: ($) => choice($.net_declaration, $.nc_statement, $.binding, $.chain_statement),
-    net_declaration: ($) => seq('net', commaSep1(field('name', $.identifier)), optional(seq(':', field('type', $.path))), ';'),
+    net_item: ($) => seq(field('name', $.identifier), optional($.array_size)),
+    net_declaration: ($) =>
+      seq('net', commaSep1($.net_item), optional(seq(':', field('type', $.path), optional($.array_size))), ';'),
     nc_statement: ($) => seq('nc', commaSep1($.node), ';'),
-    binding: ($) => seq(field('name', $.identifier), '=', $.call, ';'),
+    binding: ($) => seq(field('name', $.identifier), optional($.array_size), '=', $.call, ';'),
     chain_statement: ($) => seq($.chain, ';'),
 
     chain: ($) => seq($._element, repeat(seq(choice('--', '~'), $._element))),
-    _element: ($) => choice($.branch, $.tuple, $.named_call_ends, $.call_ends, $.named_call, $.call, $.node),
+    _element: ($) =>
+      choice($.repeat_element, $.branch, $.tuple, $.named_call_ends, $.call_ends, $.named_call, $.call, $.node),
+    repeat_element: ($) =>
+      prec.right(seq(field('count', choice($.number, $.identifier, $.paren_expression)), '*', $._element)),
     // `Part(...)[p, q]`: the two ends of a two-terminal, the left one first
     call_ends: ($) => seq($.call, $.ends),
     named_call_ends: ($) => seq(field('name', $.identifier), ':', $.call, $.ends),
@@ -107,14 +161,35 @@ module.exports = grammar({
     arguments: ($) => seq('(', commaSep(choice($.named_argument, $._value)), ')'),
     named_argument: ($) => seq(field('name', $.identifier), '=', field('value', $._value)),
 
+    array_size: ($) => seq('[', $._expr, ']'),
+    range_expression: ($) => seq($._expr, choice('..', '..='), $._expr),
+    slice_item: ($) => choice($._expr, $.range_expression),
+    method_call: ($) => seq('.', field('method', $.identifier), '(', commaSep($._expr), ')'),
+
     node: ($) =>
       seq(
         field('base', $.identifier),
-        repeat(choice(seq('.', field('member', choice($.identifier, $.number))), seq('[', field('member', $.string), ']'))),
+        repeat(
+          choice(
+            $.method_call,
+            seq('.', field('member', choice($.identifier, $.number))),
+            seq('[', field('member', $.string), ']'),
+            seq('[', optional(seq('..', ',')), commaSep1($.slice_item), ']'),
+          ),
+        ),
       ),
 
-    _value: ($) => choice($.string, $.number, $.negative_number, $.node, $.tuple),
-    negative_number: ($) => seq('-', $.number),
+    _expr: ($) => choice($.number, $.node, $.unary_expression, $.binary_expression, $.paren_expression),
+    unary_expression: ($) => prec(3, seq('-', $._expr)),
+    binary_expression: ($) =>
+      choice(
+        prec.left(2, seq($._expr, choice('*', '/', '%'), $._expr)),
+        prec.left(1, seq($._expr, choice('+', '-'), $._expr)),
+      ),
+    paren_expression: ($) => seq('(', $._expr, ')'),
+    array_value: ($) => seq('[', commaSep1($._value), ']'),
+
+    _value: ($) => choice($.string, $.tuple, $.array_value, $._expr),
 
     // ---- bom (the project's BOM file)
 

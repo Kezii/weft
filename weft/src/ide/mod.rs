@@ -256,4 +256,70 @@ mod tests {
         assert!(hover(&mk(2, 12)).is_none(), "part value arg must not be treated as a net");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn vectorial_projections_comp_arrays_and_pins_ide() {
+        let src = concat!(
+            "part R = kicad \"Device:R\" { prefix = \"R\"; pins 1, 2 : Passive; }\n",
+            "interface DiffPair { p; n; }\n",
+            "interface Lane { dqs[2]: DiffPair; }\n",
+            "part Tx = kicad \"Lib:Tx\" {\n",
+            "  prefix = \"U\";\n",
+            "  pin VCC = 1, 2, 3 : PowerIn;\n",
+            "  pins 4, 5, 6, 7 : Io;\n",
+            "  iface lane: Lane = (dqs = ((4, 5), (6, 7)));\n",
+            "}\n",
+            "module Sub(a, b, const r = 10k) { a -- R(r) -- b; }\n",
+            "module Root(VCC, A[2], B[2]) {\n",
+            "  u = Tx();\n",
+            "  u.VCC ~ VCC;\n",
+            "  u.VCC.pins -- R(1k) -- VCC;\n",
+            "  u.lane.dqs.p -- R(100) -- u.lane.dqs.n;\n",
+            "  r_arr[2] = R(33R);\n",
+            "  r_arr.1 ~ A;\n",
+            "  r_arr.2.join ~ VCC;\n",
+            "  Sub(A, B);\n",
+            "}\n",
+        );
+        let dir = tmp_project(&[("main.weft", src)]);
+        let main = dir.join("main.weft");
+        let text = std::fs::read_to_string(&main).unwrap();
+        let mut overlay = HashMap::new();
+        overlay.insert(main.clone(), text.clone());
+        let opts = Options { overlay, ..Default::default() };
+        let loaded = compile::load(&main, &opts).unwrap();
+        let mk = |line, col| Ctx {
+            path: &main,
+            text: &text,
+            line,
+            col,
+            opts: &opts,
+            last_good: None,
+            main: Some(main.clone()),
+            loaded: Some(&loaded),
+            designs: None,
+        };
+
+        // Hover on `const r = 10k` (line 9, col 23) and on `.pins` (line 13, col 9)
+        let h_const = hover(&mk(9, 23)).expect("hover on const r");
+        assert!(h_const.contains("`const` parameter (default `10k`)"), "got: {h_const}");
+        let h_pins = hover(&mk(13, 9)).expect("hover on .pins");
+        assert!(h_pins.contains("3 physical pad(s)"), "got: {h_pins}");
+
+        // Hover on projected `u.lane.dqs.p` (line 14, col 13) -> signal of DiffPair
+        let h_proj = hover(&mk(14, 13)).expect("hover on projected u.lane.dqs.p");
+        assert!(h_proj.contains("signal of DiffPair"), "got: {h_proj}");
+
+        // Hover on component array `r_arr` (line 16, col 3) and `.join` (line 17, col 11)
+        let h_carr = hover(&mk(16, 3)).expect("hover on r_arr");
+        assert!(h_carr.contains("array of 2×"), "got: {h_carr}");
+        let h_join = hover(&mk(17, 11)).expect("hover on .join");
+        assert!(h_join.contains("ties all wires"), "got: {h_join}");
+
+        // References & rename of component array `r_arr` (3 occurrences: decl + 2 uses)
+        let refs = nav::references(&mk(16, 3), true).expect("refs on r_arr");
+        assert_eq!(refs.spans.len(), 3, "got: {:?}", refs.spans);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

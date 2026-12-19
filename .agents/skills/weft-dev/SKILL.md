@@ -171,19 +171,23 @@ A subset of `design/spec.md`:
   Glob clashes are errors only when the clashing name is used.
 - `part X = kicad "Lib:Sym" { pin NAME = NUM, ... : Dir; pins NUM, ... : Dir; ends = (A, K);
   polarized = true; field = value; }`
-- `part Y = X { field = value; iface tx : DiffPair = ("TX+", "TX-"); }`
-  (composition with a single base; it may add interfaces, not pins)
-- `interface I { sig; sig : Dir; }`: signal bundles (spec §6.0); directions
-  are not checked yet
-- `module M(port, u: Part, a: Iface, ...) { ... }`: typed ports take a
-  component or a bundle; interface ports of the top module become
-  `<port>_<signal>` hierarchical labels
-- statements: `net a, b;`, `net x : Iface;`, `nc x.P, ...;`, `name = Call(...);`, chains
-- chains: `a -- R(1k) -- b ~ c;`, branches `[ ... ]`, `name: Part(...)`,
-  tuples `(a, b)`, ends by name `a -- LED("Y")[A, K] -- b` (a polarised
-  two-terminal must name them); a chain with bundles runs once per signal
-- pins: `u.NAME`, `u.3`, `u["D+"]`, `u.tx1` (part interface), `u.tx1.p`;
-  a name with several pins (VBUS) joins them all
+- `part Y = X { field = value; iface tx : DiffPair = ("TX+", "TX-"); iface a[4] = (1, 2, 3, 4); }`
+  (composition with a single base; it may add flat/array/nested interfaces, not pins)
+- `interface I { sig; sig : Dir; dq[8] : Io; dqs[2] : DiffPair; }`: signal bundles, arrays, and nested sub-interfaces (spec §6.0); directions are not checked yet
+- `module M(port, bus[n], ck[2]: Iface, u: Part, const n, const r = 10k) { ... }`: typed ports take a
+  component or a bundle/array; `const` parameters pass compile-time scalar/integer values (with optional
+  `= default`, usable in part/module values and integer expressions `+ - * / %`); interface/array ports
+  of the top module become `<port>_<signal>` hierarchical labels
+- statements: `net a, b[4];`, `net x[2] : Iface;`, `nc x.P, ...;`, `name = Call(...);`,
+  `name[N] = Call(...);` (component/module arrays), `N * Module(...);`, vectorized module calls
+  (passing `T[N]` or `[v0, v1, ...]` to a `T` / `const` port broadcasts the module across `N` instances), chains
+- chains: `a -- R(1k) -- b ~ c;`, branches `[ ... ]`, repeat multipliers `23 * [C(100nF) -- gnd]`
+  and `2 * L(10nH)`, `name: Part(...)`, tuples `(a, b[0..3])`, ends by name `a -- LED("Y")[A, K] -- b`
+  (a polarised two-terminal must name them); a chain with bundles runs once per signal
+- pins, projections & combinators: `u.NAME`, `u.3`, `u["D+"]`, `u.NAME.pins` (physical pad array),
+  `arr.join` (ties all wires of a wire array onto one net), `u.ck.p` (field projection over interface/component
+  arrays), `dq.chunks(8)[.., 0, 1, 4, 5]` (chunking + 2D inner selection), slices `dq[0..4]` / `dq[0..=3]`,
+  multi-index gather `dq[0, 1, 4, 5]`; there is no `for` or `if` control flow in `.weft`
 - part arguments: one positional (the value) and fields by name
 - `bom.weft` (spec §5): footprints and other fields per part or (part, value);
   `[bom] required` fields, enforced by `weft bom`

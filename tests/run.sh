@@ -682,6 +682,27 @@ checkfail ends_unknown_pin 'part X = kicad "Device:LED" { pin K = 1 : Passive; p
 module Root() { net a, b; a -- X() -- b; }' \
   '`X` has no pin `Q`; pins: K, A'
 
+# ---- 3c-bis. arrays, nested interfaces, const params, multipliers, and vectorial combinators ----
+if "$weft" build "$root/tests/arrays_vectorial.weft" -o "$tmp/alc.kicad_sch" > "$tmp/log" 2>&1 \
+   && kicad-cli sch export netlist --format kicadsexpr -o "$tmp/alc.net" "$tmp/alc.kicad_sch" >> "$tmp/log" 2>&1 \
+   && "$root/tools/rustlex.sh" "$root/tests/arrays_vectorial.weft" >> "$tmp/log" 2>&1; then
+  ok "arrays/const/vectorial: builds valid KiCad schematic and passes rustlex"
+else
+  bad "arrays/const/vectorial: build or rustlex failed" "$tmp/log"
+fi
+checkfail circular_iface 'interface A { b: B; } interface B { a: A; } module Root() {}' \
+  'circular interface definition involving `A`'
+checkfail slice_oob 'use kicad::Device::R; module Root(A[4], B[4]) { A[1..5] -- R(1k) -- B; }' \
+  'slice end 5 out of bounds for length 4'
+checkfail missing_const 'use kicad::Device::R; module M(a, b, const r) { a -- R(r) -- b; } module Root(A, B) { M(A, B); }' \
+  'unconnected ports: r'
+checkfail chunks_indivisible 'use kicad::Device::R; module Root(A[6]) { A.chunks(4)[.., 0] -- R(1k) -- A[0..1]; }' \
+  'cannot split length 6 into chunks of 4'
+checkfail vec_len_mismatch 'use kicad::Device::R; module M(a, b) { a -- R(1k) -- b; } module Root(A[2], B[3]) { M(A, B); }' \
+  'vectorized arguments to `M` have different lengths: 2 (`a`) and 3 (`b`)'
+checkfail series_zero_repeat 'use kicad::Device::R; module Root(A, B) { A -- 0 * R(1k) -- B; }' \
+  'repeat count must be at least 1, got 0'
+
 # ---- 3d. every pin is used ----
 f="$root/tests/unconnected.weft"
 want=$(grep -n '// error$' "$f" | cut -d: -f1 | tr '\n' ' ')
@@ -844,6 +865,7 @@ else
 fi
 ls "$root"/examples/*/*.weft "$root"/examples/*/*/*.weft "$root"/weft/std/*.weft "$root"/tests/lex/*.weft > "$tmp/ts-files"
 echo "$root/tests/chain_ops.weft" >> "$tmp/ts-files"   # `[p, q]`, and the `~`/`--` forms
+echo "$root/tests/arrays_vectorial.weft" >> "$tmp/ts-files"
 grep -v broken.weft "$tmp/ts-files" > "$tmp/ts-good"
 if (cd "$gram" && "$ts" parse --quiet --paths "$tmp/ts-good") > "$tmp/log" 2>&1; then
   ok "tree-sitter: grammar parses every source"

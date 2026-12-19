@@ -74,16 +74,15 @@ impl Elab<'_> {
                     let a = a.clone();
                     let l: Vec<String> = a
                         .iter()
-                        .map(|x| match *x {
+                        .map(|x| match x {
                             Arg0::Net(net) => {
-                                let r = self.nets.find(net);
+                                let r = self.nets.find(*net);
                                 labels.get(&(parent, r)).cloned().unwrap_or_else(|| "_".into())
                             }
-                            Arg0::Comp(ci) => self.scopes[parent]
-                                .comps
-                                .iter()
-                                .find(|(_, c)| *c == ci)
-                                .map_or_else(|| "_".into(), |(name, _)| name.clone()),
+                            Arg0::Comp(ci) => {
+                                self.scopes[parent].comps.iter().find(|(_, c)| c == ci).map_or_else(|| "_".into(), |(name, _)| name.clone())
+                            }
+                            Arg0::Val(v) => v.replace(['\r', '\n', ' '], "_"),
                         })
                         .collect();
                     (m.clone(), format!("({})", l.join(",")))

@@ -11,7 +11,7 @@
 //! file    := item*
 //! item    := "use" upath ";"
 //!          | "part" IDENT "=" ("kicad" STRING | path) "{" pbody* "}"
-//!          | "interface" IDENT "{" (IDENT (":" IDENT)? ";")* "}"
+//!          | "interface" IDENT "{" (IDENT ("[" expr "]")? (":" path)? ";")* "}"
 //!          | "module" IDENT "(" (port ("," port)*)? ")" "{" stmt* "}"
 //!          | "bom" "{" entry* "}"                 // only in the project's BOM file
 //! entry   := path ("(" value ")")? "{" (seg "=" value ";")* "}"
@@ -21,22 +21,30 @@
 //! path    := seg ("::" seg)*                // Device::R
 //! pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ":" IDENT ";"
 //!          | "pins" PTOK ("," PTOK)* ":" IDENT ";"
-//!          | "iface" IDENT ":" path "=" "(" (PTOK ("," PTOK)* | IDENT "=" PTOK ("," ...)*) ")" ";"
+//!          | "iface" IDENT ("[" expr "]")? (":" path)? "=" igroup ";"
 //!          | "ends" "=" "(" PTOK "," PTOK ")" ";"
 //!          | "polarized" "=" ("true" | "false") ";"
 //!          | IDENT "=" value ";"
-//! port    := IDENT (":" path)?              // typed: a part (component port) or an interface
-//! stmt    := "net" IDENT ("," IDENT)* (":" path)? ";"
+//! igroup  := "(" (ival ("," ival)* | starget "=" ival ("," ...)*) ")"
+//! ival    := PTOK | igroup
+//! starget := IDENT ("." IDENT | "[" expr "]")*
+//! port    := "const" IDENT ("=" scalar)?
+//!          | IDENT ("[" expr "]")? (":" path ("[" expr "]")?)?
+//! stmt    := "net" IDENT ("[" expr "]")? ("," ...)* (":" path ("[" expr "]")?)? ";"
 //!          | "nc" node ("," node)* ";"
-//!          | IDENT "=" call ";"
+//!          | IDENT ("[" expr "]")? "=" call ";"
 //!          | chain ";"
 //! chain   := elem (("--" | "~") elem)*   (`~` between nodes, `--` next to a part)
-//! elem    := "[" chain "]" | "(" node ("," node)+ ")" | IDENT ":" call ends? | call ends? | node
+//! elem    := atom "*" elem | "[" chain "]" | "(" node ("," node)+ ")"
+//!          | IDENT ":" call ends? | call ends? | node
 //! ends    := "[" PTOK "," PTOK "]"         // the pins that are the two ends, left first
 //! call    := path "(" (arg ("," arg)*)? ")"
 //! arg     := IDENT "=" value | value
-//! node    := IDENT ("." (IDENT | INT) | "[" STRING "]")*
-//! value   := STRING | NUMBER | node | "(" node ("," node)+ ")"
+//! node    := IDENT ("." "chunks" "(" expr ")" | "." (IDENT | INT) | "[" STRING "]" | "[" ("..," )? slice ("," slice)* "]")*
+//! slice   := expr ((".." | "..=") expr)?
+//! expr    := expr ("+" | "-" | "*" | "/" | "%") expr | "-" expr | atom
+//! atom    := INT | IDENT | "(" expr ")"
+//! value   := STRING | NUMBER | "[" value ("," value)* "]" | expr | node | "(" node ("," node)+ ")"
 //! ```
 
 pub use crate::ast::*;
@@ -105,6 +113,18 @@ impl Cursor {
     /// `--`: two consecutive '-', the first one with Joint spacing.
     fn is_dash2(&self) -> bool {
         matches!(self.peek(), Some(TT::Punct('-', Spacing::Joint, _))) && self.is_punct_at(1, '-')
+    }
+
+    /// `..=` at cursor
+    fn is_dot2_eq(&self) -> bool {
+        matches!(self.peek(), Some(TT::Punct('.', Spacing::Joint, _)))
+            && matches!(self.peek_at(1), Some(TT::Punct('.', Spacing::Joint, _)))
+            && self.is_punct_at(2, '=')
+    }
+
+    /// `..` (not `..=`) at cursor
+    fn is_dot2(&self) -> bool {
+        matches!(self.peek(), Some(TT::Punct('.', Spacing::Joint, _))) && self.is_punct_at(1, '.') && !self.is_dot2_eq()
     }
 
     /// `::` at offset n
@@ -386,15 +406,17 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
         let mut signals = Vec::new();
         while !b.done() {
             let r = (|| {
+                let sloc = b.loc();
                 let s = b.expect_name()?;
-                let dir = if b.is_punct(':') {
+                let len = parse_opt_bracket_len(&mut b)?;
+                let ty = if b.is_punct(':') {
                     b.next();
-                    Some(b.expect_ident()?)
+                    Some(b.parse_path()?)
                 } else {
                     None
                 };
                 b.expect_punct(';')?;
-                Ok((s, dir))
+                Ok(SignalDecl { name: s, len, ty, loc: sloc })
             })();
             match r {
                 Ok(sig) => signals.push(sig),
@@ -413,30 +435,43 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
         let mut p = c.sub(ps, pend);
         let mut ports = Vec::new();
         while !p.done() {
-            let pname = p.expect_name()?;
-            let ty = if p.is_punct(':') {
+            let port = if p.is_kw("const") {
                 p.next();
-                Some(p.parse_path()?)
+                let pname = p.expect_name()?;
+                let default = if p.is_assign_at(0) {
+                    p.next();
+                    Some(parse_scalar_value(&mut p)?)
+                } else {
+                    None
+                };
+                PortDef { name: pname, kind: PortKind::Const { default } }
             } else {
-                None
+                let pname = p.expect_name()?;
+                let len = parse_opt_bracket_len(&mut p)?;
+                let (ty, ty_len) = if p.is_punct(':') {
+                    p.next();
+                    let t = p.parse_path()?;
+                    let tl = parse_opt_bracket_len(&mut p)?;
+                    (Some(t), tl)
+                } else {
+                    (None, None)
+                };
+                if len.is_some() && ty_len.is_some() {
+                    return Err(Error::at(
+                        &pname.loc,
+                        format!("array length specified twice on port `{pname}`: write `{pname}[N]: T` or `{pname}: T[N]`"),
+                    ));
+                }
+                PortDef { name: pname, kind: PortKind::Port { len, ty, ty_len } }
             };
-            ports.push((pname, ty));
+            ports.push(port);
             if !p.done() {
                 p.expect_punct(',')?;
             }
         }
         let (body, end) = c.expect_group(Delim::Brace)?;
         let mut b = c.sub(body, end);
-        let mut stmts = Vec::new();
-        while !b.done() {
-            match parse_stmt(&mut b) {
-                Ok(st) => stmts.push(st),
-                Err(e) => {
-                    errs.push(e);
-                    b.skip_stmt();
-                }
-            }
-        }
+        let stmts = parse_stmt_block(&mut b, errs);
         return Ok(Item::Module(ModuleDef { name, ports, body: stmts, loc, end: b.end }));
     }
     if c.is_kw("bom") {
@@ -488,7 +523,8 @@ fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
             Value::Text(t) => t,
             Value::Node(n) if n.subs.is_empty() => n.base.text,
             Value::Node(n) => return Err(Error::at(&n.loc, "expected a value, found a pin reference")),
-            Value::Tuple(_, l) => return Err(Error::at(&l, "expected a value, found a tuple")),
+            Value::Tuple(_, l) | Value::Array(_, l) => return Err(Error::at(&l, "expected a single value, not a tuple or array")),
+            Value::Expr(e) => return Err(Error::at(e.loc(), "expected a single value, not an expression")),
         });
         if !a.done() {
             return a.err("a BOM entry takes a single value");
@@ -521,7 +557,8 @@ fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
                 Value::Text(t) => t,
                 Value::Node(n) if n.subs.is_empty() => n.base.text,
                 Value::Node(n) => return Err(Error::at(&n.loc, "expected a value, found a pin reference")),
-                Value::Tuple(_, l) => return Err(Error::at(&l, "a field takes a single value")),
+                Value::Tuple(_, l) | Value::Array(_, l) => return Err(Error::at(&l, "a field takes a single value")),
+                Value::Expr(e) => return Err(Error::at(e.loc(), "a field takes a single value, not an expression")),
             };
             f.expect_punct(';')?;
             if fields.iter().any(|(k, _)| *k == key) {
@@ -604,34 +641,22 @@ fn parse_part_entry(
         let iloc = b.loc();
         b.next();
         let name = b.expect_name()?;
-        b.expect_punct(':')?;
-        let ty = b.parse_path()?;
+        let len = parse_opt_bracket_len(b)?;
+        let ty = if b.is_punct(':') {
+            b.next();
+            Some(b.parse_path()?)
+        } else {
+            None
+        };
+        if len.is_none() && ty.is_none() {
+            return Err(Error::at(&name.loc, format!("expected `: Interface` or `[N]` after `iface {name}`")));
+        }
         b.expect_punct('=')?;
         let (ts, end) = b.expect_group(Delim::Paren)?;
         let mut m = b.sub(ts, end);
-        let map = if m.is_ident_at(0) && m.is_assign_at(1) {
-            let mut v = Vec::new();
-            while !m.done() {
-                let sig = m.expect_name()?;
-                m.expect_punct('=')?;
-                v.push((sig, parse_pin_tok(&mut m)?));
-                if !m.done() {
-                    m.expect_punct(',')?;
-                }
-            }
-            IfaceMap::Named(v)
-        } else {
-            let mut v = Vec::new();
-            while !m.done() {
-                v.push(parse_pin_tok(&mut m)?);
-                if !m.done() {
-                    m.expect_punct(',')?;
-                }
-            }
-            IfaceMap::Pos(v)
-        };
+        let map = parse_iface_map(&mut m)?;
         b.expect_punct(';')?;
-        ifaces.push(IfaceDecl { name, ty, map, loc: iloc });
+        ifaces.push(IfaceDecl { name, len, ty, map, loc: iloc });
     } else {
         let key = b.expect_name()?;
         if fields.iter().any(|(k, _)| k == &key.text) {
@@ -642,7 +667,8 @@ fn parse_part_entry(
             Value::Text(t) => t,
             Value::Node(n) if n.subs.is_empty() => n.base.text,
             Value::Node(n) => return Err(Error::at(&n.loc, "a field takes a single value, not a pin reference")),
-            Value::Tuple(_, l) => return Err(Error::at(&l, "a field takes a single value")),
+            Value::Tuple(_, l) | Value::Array(_, l) => return Err(Error::at(&l, "a field takes a single value")),
+            Value::Expr(e) => return Err(Error::at(e.loc(), "a field takes a single value, not an expression")),
         };
         b.expect_punct(';')?;
         fields.push((key.text, v));
@@ -674,27 +700,141 @@ fn parse_pin_list(c: &mut Cursor) -> Result<Vec<Name>> {
     Ok(v)
 }
 
+fn parse_opt_bracket_len(c: &mut Cursor) -> Result<Option<IntExpr>> {
+    if !c.is_group_at(0, Delim::Bracket) {
+        return Ok(None);
+    }
+    let (ts, end) = c.expect_group(Delim::Bracket)?;
+    let mut sub = c.sub(ts, end);
+    if sub.done() {
+        return sub.err("expected an array length inside `[...]`");
+    }
+    let e = parse_int_expr(&mut sub)?;
+    if !sub.done() {
+        return sub.err(format!("expected `]`, found {}", sub.describe()));
+    }
+    Ok(Some(e))
+}
+
+fn parse_sig_target(c: &mut Cursor) -> Result<SigTarget> {
+    let loc = c.loc();
+    let base = c.expect_name()?;
+    let mut steps = Vec::new();
+    loop {
+        if c.is_punct('.') {
+            c.next();
+            steps.push(SigStep::Field(c.expect_name()?));
+        } else if c.is_group_at(0, Delim::Bracket) {
+            let iloc = c.loc();
+            let (ts, end) = c.expect_group(Delim::Bracket)?;
+            let mut b = c.sub(ts, end);
+            let idx = parse_int_expr(&mut b)?;
+            if !b.done() {
+                return b.err(format!("expected `]`, found {}", b.describe()));
+            }
+            steps.push(SigStep::Index(idx, iloc));
+        } else {
+            break;
+        }
+    }
+    Ok(SigTarget { base, steps, loc })
+}
+
+fn parse_iface_val(c: &mut Cursor) -> Result<IfaceVal> {
+    if c.is_group_at(0, Delim::Paren) {
+        let gloc = c.loc();
+        let (ts, end) = c.expect_group(Delim::Paren)?;
+        let mut sub = c.sub(ts, end);
+        return Ok(IfaceVal::Group(parse_iface_map(&mut sub)?, gloc));
+    }
+    Ok(IfaceVal::Pin(parse_pin_tok(c)?))
+}
+
+fn parse_iface_map(m: &mut Cursor) -> Result<IfaceMap> {
+    // Check whether the first top-level item has `=` before `,`.
+    let mut k = 0;
+    let mut has_eq = false;
+    while let Some(t) = m.peek_at(k) {
+        if matches!(t, TT::Punct(',', ..)) {
+            break;
+        }
+        if m.is_assign_at(k) {
+            has_eq = true;
+            break;
+        }
+        k += 1;
+    }
+    if has_eq {
+        let mut v = Vec::new();
+        while !m.done() {
+            let target = parse_sig_target(m)?;
+            m.expect_punct('=')?;
+            let val = parse_iface_val(m)?;
+            v.push((target, val));
+            if !m.done() {
+                m.expect_punct(',')?;
+            }
+        }
+        Ok(IfaceMap::Named(v))
+    } else {
+        let mut v = Vec::new();
+        while !m.done() {
+            v.push(parse_iface_val(m)?);
+            if !m.done() {
+                m.expect_punct(',')?;
+            }
+        }
+        Ok(IfaceMap::Pos(v))
+    }
+}
+
+fn parse_stmt_block(b: &mut Cursor, errs: &mut Vec<Error>) -> Vec<Stmt> {
+    let mut stmts = Vec::new();
+    while !b.done() {
+        match parse_stmt(b) {
+            Ok(st) => stmts.push(st),
+            Err(e) => {
+                errs.push(e);
+                b.skip_stmt();
+            }
+        }
+    }
+    stmts
+}
+
 fn parse_stmt(c: &mut Cursor) -> Result<Stmt> {
     let loc = c.loc();
     if c.is_kw("net") && c.is_ident_at(1) {
         c.next();
-        let mut names = Vec::new();
+        let mut decls = Vec::new();
         loop {
-            names.push(c.expect_name()?);
+            let name = c.expect_name()?;
+            let len = parse_opt_bracket_len(c)?;
+            decls.push(NetDecl { name, len });
             if c.is_punct(',') {
                 c.next();
             } else {
                 break;
             }
         }
-        let ty = if c.is_punct(':') {
+        let (ty, ty_len) = if c.is_punct(':') {
             c.next();
-            Some(c.parse_path()?)
+            let t = c.parse_path()?;
+            let tl = parse_opt_bracket_len(c)?;
+            (Some(t), tl)
         } else {
-            None
+            (None, None)
         };
+        if ty_len.is_some()
+            && let Some(d) = decls.iter().find(|d| d.len.is_some())
+        {
+            return Err(Error::at(
+                &d.name.loc,
+                format!("array length specified twice on `net {}`: write `{}[N]: T` or `{}: T[N]`", d.name, d.name, d.name),
+            ));
+        }
         c.expect_punct(';')?;
-        return Ok(Stmt::Net(names, ty));
+        return Ok(Stmt::Net { decls, ty, ty_len });
     }
     if c.is_kw("nc") && c.is_ident_at(1) {
         c.next();
@@ -706,12 +846,13 @@ fn parse_stmt(c: &mut Cursor) -> Result<Stmt> {
         c.expect_punct(';')?;
         return Ok(Stmt::Nc(nodes));
     }
-    if c.is_ident_at(0) && c.is_assign_at(1) {
+    if c.is_ident_at(0) && (c.is_assign_at(1) || (c.is_group_at(1, Delim::Bracket) && c.is_assign_at(2))) {
         let name = c.expect_name()?;
-        c.next();
+        let len = parse_opt_bracket_len(c)?;
+        c.expect_punct('=')?;
         let call = parse_call(c)?;
         c.expect_punct(';')?;
-        return Ok(Stmt::Bind(name, call, loc));
+        return Ok(Stmt::Bind { name, len, call, loc });
     }
     let chain = parse_chain(c, 0)?;
     c.expect_punct(';')?;
@@ -746,10 +887,19 @@ fn parse_chain(c: &mut Cursor, depth: usize) -> Result<Chain> {
     Ok(Chain { elems, loc })
 }
 
+fn unwrap_repeat(mut e: &Elem) -> &Elem {
+    while let Elem::Repeat(_, inner, _) = e {
+        e = inner;
+    }
+    e
+}
+
 /// `~` joins nodes on the same net, `--` puts a part in series: each is
 /// checked against its neighbours. Next to a branch either is accepted
 /// (`a -- [C(1pF) -- GND] -- b`).
 fn check_op(tilde: bool, a: &Elem, b: &Elem, op: &Loc) -> Result<()> {
+    let a = unwrap_repeat(a);
+    let b = unwrap_repeat(b);
     let part = |e: &Elem| matches!(e, Elem::Call(..));
     let branch = |e: &Elem| matches!(e, Elem::Branch(..));
     if branch(a) || branch(b) {
@@ -782,7 +932,31 @@ fn parse_tuple(c: &mut Cursor) -> Result<(Vec<Node>, Loc)> {
     Ok((nodes, loc))
 }
 
+fn is_repeat_ahead(c: &Cursor) -> bool {
+    if !c.is_punct_at(1, '*') {
+        return false;
+    }
+    c.is_group_at(0, Delim::Paren)
+        || c.is_ident_at(0)
+        || matches!(c.peek(), Some(TT::Literal(l, _)) if !l.starts_with('"') && !l.starts_with('\''))
+}
+
 fn parse_elem(c: &mut Cursor, depth: usize) -> Result<Elem> {
+    if is_repeat_ahead(c) {
+        if depth >= MAX_BRANCH_DEPTH {
+            return c.err("branches nested too deeply (recursion?)");
+        }
+        let loc = c.loc();
+        let count = parse_int_atom(c)?;
+        c.expect_punct('*')?;
+        let inner = parse_elem(c, depth + 1)?;
+        match &inner {
+            Elem::Branch(_) | Elem::Call(None, _) | Elem::Repeat(..) => {}
+            Elem::Call(Some(_), _) => return Err(Error::at(&loc, "a named part in a repeat would be created once per copy")),
+            Elem::Node(_) | Elem::Tuple(..) => return Err(Error::at(&loc, "expected `[...]` or a part call after `*`")),
+        }
+        return Ok(Elem::Repeat(count, Box::new(inner), loc));
+    }
     if c.is_group_at(0, Delim::Bracket) {
         if depth >= MAX_BRANCH_DEPTH {
             return c.err("branches nested too deeply (recursion?)");
@@ -858,13 +1032,176 @@ fn parse_call(c: &mut Cursor) -> Result<Call> {
     Ok(Call { callee, args, loc, end: a.end, ends: None })
 }
 
-fn parse_value(c: &mut Cursor) -> Result<Value> {
-    // minus sign in front of a numeric literal
+/// A scalar constant default value (`100k`, `"YELLOW"`, `RED`, `-1`).
+fn parse_scalar_value(c: &mut Cursor) -> Result<String> {
     if c.is_punct('-') && matches!(c.peek_at(1), Some(TT::Literal(l, _)) if l.chars().next().is_some_and(|ch| ch.is_ascii_digit())) {
         c.next();
         if let Some(TT::Literal(ref l, _)) = c.next() {
-            return Ok(Value::Text(format!("-{l}")));
+            return Ok(format!("-{l}"));
         }
+    }
+    match c.peek() {
+        Some(TT::Literal(l, _)) => {
+            let s = l.clone();
+            c.next();
+            Ok(unquote(&s).unwrap_or(s))
+        }
+        Some(TT::Ident(..)) => Ok(c.expect_ident()?),
+        _ => c.err(format!("expected a constant value, found {}", c.describe())),
+    }
+}
+
+fn is_arith_op(c: &Cursor, offset: usize) -> bool {
+    match c.peek_at(offset) {
+        Some(TT::Punct('+' | '*' | '/' | '%', ..)) => true,
+        Some(TT::Punct('-', Spacing::Alone, _)) => true,
+        Some(TT::Punct('-', Spacing::Joint, _)) => !c.is_punct_at(offset + 1, '-'),
+        _ => false,
+    }
+}
+
+fn group_has_top_comma(toks: &[TT]) -> bool {
+    toks.iter().any(|t| matches!(t, TT::Punct(',', ..)))
+}
+
+fn parse_int_lit_str(s: &str, loc: &Loc) -> Result<i64> {
+    let clean: String = s.chars().filter(|&c| c != '_').collect();
+    let res = if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16)
+    } else if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
+        i64::from_str_radix(bin, 2)
+    } else if let Some(oct) = clean.strip_prefix("0o").or_else(|| clean.strip_prefix("0O")) {
+        i64::from_str_radix(oct, 8)
+    } else {
+        clean.parse::<i64>()
+    };
+    res.map_err(|_| Error::at(loc, format!("expected an integer, found `{s}`")))
+}
+
+fn parse_int_expr(c: &mut Cursor) -> Result<IntExpr> {
+    parse_int_add(c)
+}
+
+fn parse_int_add(c: &mut Cursor) -> Result<IntExpr> {
+    let mut lhs = parse_int_mul(c)?;
+    loop {
+        let loc = c.loc();
+        let op = if c.is_punct('+') {
+            c.next();
+            IntOp::Add
+        } else if c.is_punct('-') && !c.is_dash2() {
+            c.next();
+            IntOp::Sub
+        } else {
+            break;
+        };
+        let rhs = parse_int_mul(c)?;
+        lhs = IntExpr::Bin(op, Box::new(lhs), Box::new(rhs), loc);
+    }
+    Ok(lhs)
+}
+
+fn parse_int_mul(c: &mut Cursor) -> Result<IntExpr> {
+    let mut lhs = parse_int_unary(c)?;
+    loop {
+        let loc = c.loc();
+        let op = if c.is_punct('*') {
+            c.next();
+            IntOp::Mul
+        } else if c.is_punct('/') {
+            c.next();
+            IntOp::Div
+        } else if c.is_punct('%') {
+            c.next();
+            IntOp::Rem
+        } else {
+            break;
+        };
+        let rhs = parse_int_unary(c)?;
+        lhs = IntExpr::Bin(op, Box::new(lhs), Box::new(rhs), loc);
+    }
+    Ok(lhs)
+}
+
+fn parse_int_unary(c: &mut Cursor) -> Result<IntExpr> {
+    if c.is_punct('-') && !c.is_dash2() {
+        let loc = c.loc();
+        c.next();
+        let inner = parse_int_unary(c)?;
+        return Ok(IntExpr::Neg(Box::new(inner), loc));
+    }
+    parse_int_atom(c)
+}
+
+fn parse_int_atom(c: &mut Cursor) -> Result<IntExpr> {
+    match c.peek() {
+        Some(TT::Literal(l, loc)) if !l.starts_with('"') && !l.starts_with('\'') => {
+            let (s, loc) = (l.clone(), loc.clone());
+            c.next();
+            Ok(IntExpr::Lit(parse_int_lit_str(&s, &loc)?, loc))
+        }
+        Some(TT::Ident(..)) => Ok(IntExpr::Var(c.expect_name()?)),
+        Some(TT::Group(Delim::Paren, ..)) => {
+            let (ts, end) = c.expect_group(Delim::Paren)?;
+            let mut sub = c.sub(ts, end);
+            let e = parse_int_expr(&mut sub)?;
+            if !sub.done() {
+                return sub.err(format!("expected `)`, found {}", sub.describe()));
+            }
+            Ok(e)
+        }
+        _ => c.err(format!("expected an integer expression, found {}", c.describe())),
+    }
+}
+
+fn parse_value(c: &mut Cursor) -> Result<Value> {
+    if c.is_group_at(0, Delim::Bracket) {
+        let loc = c.loc();
+        let (ts, end) = c.expect_group(Delim::Bracket)?;
+        let mut b = c.sub(ts, end);
+        if b.done() {
+            return Err(Error::at(&loc, "an array argument `[...]` cannot be empty"));
+        }
+        let mut items = Vec::new();
+        while !b.done() {
+            items.push(parse_value(&mut b)?);
+            if !b.done() {
+                b.expect_punct(',')?;
+            }
+        }
+        return Ok(Value::Array(items, loc));
+    }
+    // Parenthesized value: `(a, b)` is a node tuple; `(n + 1)` (no comma) is an integer expression.
+    if let Some(TT::Group(Delim::Paren, inner, ..)) = c.peek() {
+        let looks_like_expr = !group_has_top_comma(inner)
+            && (is_arith_op(c, 1)
+                || inner.iter().any(|t| matches!(t, TT::Punct('+' | '-' | '*' | '/' | '%', ..)))
+                || matches!(inner.first(), Some(TT::Literal(l, _)) if !l.starts_with('"')));
+        if looks_like_expr {
+            return Ok(Value::Expr(parse_int_expr(c)?));
+        }
+        let (nodes, loc) = parse_tuple(c)?;
+        return Ok(Value::Tuple(nodes, loc));
+    }
+    // Compound arithmetic starting with `-`, literal, or plain identifier (`-n`, `2 * k`, `n + 1`).
+    if c.is_punct('-') {
+        if matches!(c.peek_at(1), Some(TT::Literal(l, _)) if l.chars().next().is_some_and(|ch| ch.is_ascii_digit())) && !is_arith_op(c, 2) {
+            c.next();
+            if let Some(TT::Literal(ref l, _)) = c.next() {
+                return Ok(Value::Text(format!("-{l}")));
+            }
+        }
+        if matches!(c.peek_at(1), Some(TT::Literal(l, _)) if !l.starts_with('"') && !l.starts_with('\''))
+            || matches!(c.peek_at(1), Some(TT::Ident(..) | TT::Group(Delim::Paren, ..)))
+        {
+            return Ok(Value::Expr(parse_int_expr(c)?));
+        }
+    }
+    if matches!(c.peek(), Some(TT::Literal(l, _)) if !l.starts_with('"')) && is_arith_op(c, 1) {
+        return Ok(Value::Expr(parse_int_expr(c)?));
+    }
+    if c.is_ident_at(0) && is_arith_op(c, 1) {
+        return Ok(Value::Expr(parse_int_expr(c)?));
     }
     match c.peek() {
         Some(TT::Literal(l, _)) => {
@@ -873,11 +1210,24 @@ fn parse_value(c: &mut Cursor) -> Result<Value> {
             Ok(Value::Text(unquote(&s).unwrap_or(s)))
         }
         Some(TT::Ident(..)) => Ok(Value::Node(parse_node(c)?)),
-        Some(TT::Group(Delim::Paren, ..)) => {
-            let (nodes, loc) = parse_tuple(c)?;
-            Ok(Value::Tuple(nodes, loc))
-        }
         _ => c.err(format!("expected a value, found {}", c.describe())),
+    }
+}
+
+fn parse_slice_item(c: &mut Cursor) -> Result<SliceItem> {
+    let start = parse_int_expr(c)?;
+    if c.is_dot2_eq() {
+        let loc = c.loc();
+        c.pos += 3;
+        let end = parse_int_expr(c)?;
+        Ok(SliceItem::Range { start, end, inclusive: true, loc })
+    } else if c.is_dot2() {
+        let loc = c.loc();
+        c.pos += 2;
+        let end = parse_int_expr(c)?;
+        Ok(SliceItem::Range { start, end, inclusive: false, loc })
+    } else {
+        Ok(SliceItem::Single(start))
     }
 }
 
@@ -888,23 +1238,61 @@ fn parse_node(c: &mut Cursor) -> Result<Node> {
     loop {
         if c.is_punct('.') {
             c.next();
-            subs.push(match c.next() {
+            if c.is_kw("chunks") && c.is_group_at(1, Delim::Paren) {
+                let cloc = c.loc();
+                c.next();
+                let (ts, end) = c.expect_group(Delim::Paren)?;
+                let mut sub = c.sub(ts, end);
+                if sub.done() {
+                    return Err(Error::at(&cloc, "expected chunk size in `.chunks(K)`"));
+                }
+                let k = parse_int_expr(&mut sub)?;
+                if !sub.done() {
+                    return sub.err(format!("expected `)`, found {}", sub.describe()));
+                }
+                subs.push(Sub::Chunks(k, cloc));
+                continue;
+            }
+            subs.push(Sub::Field(match c.next() {
                 Some(TT::Ident(ref mut text, ref loc)) => Name { text: std::mem::take(text), loc: loc.clone(), quoted: false },
                 Some(TT::Literal(ref mut text, ref loc)) if text.chars().next().is_some_and(|ch| ch.is_ascii_digit()) => {
                     Name { text: std::mem::take(text), loc: loc.clone(), quoted: false }
                 }
                 _ => return Err(Error::at(&loc, "expected a pin, port or signal name after `.`")),
-            });
-        } else if matches!(c.peek(), Some(TT::Group(Delim::Bracket, inner, ..))
-            if matches!(inner.first(), Some(TT::Literal(l, _)) if l.starts_with('"')))
-        {
-            // u["D+"]: a pin whose name is not an identifier. A `[` that does not
-            // start with a string is a chain branch, not an index.
+            }));
+        } else if c.is_group_at(0, Delim::Bracket) {
+            let iloc = c.loc();
             let (ts, end) = c.expect_group(Delim::Bracket)?;
             let mut b = c.sub(ts, end);
-            subs.push(b.expect_quoted()?);
-            if !b.done() {
-                return b.err("expected `]`");
+            if b.done() {
+                return Err(Error::at(&iloc, "expected an index or pin name inside `[...]`"));
+            }
+            if b.is_string_at(0) {
+                // u["D+"]: a pin whose name is not an identifier.
+                let q = b.expect_quoted()?;
+                if !b.done() {
+                    return b.err("expected `]`");
+                }
+                subs.push(Sub::Field(q));
+            } else {
+                let keep_outer = if b.is_dot2() {
+                    b.pos += 2;
+                    b.expect_punct(',')?;
+                    if b.done() {
+                        return Err(Error::at(&iloc, "expected inner indices after `..,`"));
+                    }
+                    true
+                } else {
+                    false
+                };
+                let mut items = Vec::new();
+                while !b.done() {
+                    items.push(parse_slice_item(&mut b)?);
+                    if !b.done() {
+                        b.expect_punct(',')?;
+                    }
+                }
+                subs.push(Sub::Index { keep_outer, items, loc: iloc });
             }
         } else {
             break;
@@ -1004,10 +1392,12 @@ mod tests {
         let items = ok("part U = kicad \"Lib:U\" { iface p : DiffPair = (a, b); iface q : DiffPair = (m = a, n = b); }");
         let p = the_part(&items);
         assert_eq!(p.ifaces.len(), 2);
-        assert_eq!(show(&p.ifaces[0].ty), "DiffPair");
-        assert!(matches!(&p.ifaces[0].map, IfaceMap::Pos(v) if texts(v) == ["a", "b"]));
+        assert_eq!(p.ifaces[0].ty.as_ref().map(|t| show(t)), Some("DiffPair".to_string()));
+        assert!(matches!(&p.ifaces[0].map, IfaceMap::Pos(v)
+            if matches!(&v[..], [IfaceVal::Pin(a), IfaceVal::Pin(b)] if a == "a" && b == "b")));
         assert!(matches!(&p.ifaces[1].map, IfaceMap::Named(v)
-            if v.len() == 2 && v[0].0 == "m" && v[0].1 == "a" && v[1].0 == "n" && v[1].1 == "b"));
+            if v.len() == 2 && v[0].0.base == "m" && matches!(&v[0].1, IfaceVal::Pin(p) if p == "a")
+            && v[1].0.base == "n" && matches!(&v[1].1, IfaceVal::Pin(p) if p == "b")));
     }
 
     #[test]
@@ -1015,9 +1405,9 @@ mod tests {
         let items = ok("interface DiffPair { p; n : in; }");
         let Item::Interface(i) = &items[0] else { panic!("not an interface") };
         assert_eq!(i.signals.len(), 2);
-        assert_eq!(i.signals[0].0, "p");
-        assert_eq!(i.signals[0].1, None);
-        assert_eq!(i.signals[1].1, Some("in".to_string()));
+        assert_eq!(i.signals[0].name, "p");
+        assert!(i.signals[0].ty.is_none());
+        assert_eq!(i.signals[1].ty.as_ref().map(|t| show(t)), Some("in".to_string()));
     }
 
     #[test]
@@ -1025,12 +1415,15 @@ mod tests {
         let items = ok("module M(a, b : DiffPair) { net GND, V3V3 : Power; nc u.NC, v.NC; u = Tpd4e05(); }");
         let m = the_module(&items);
         assert_eq!(m.ports.len(), 2);
-        assert_eq!(m.ports[0].0, "a");
-        assert!(m.ports[0].1.is_none());
-        assert_eq!(m.ports[1].1.as_ref().map(|p| show(p)), Some("DiffPair".to_string()));
-        assert!(matches!(&m.body[0], Stmt::Net(ns, Some(ty)) if texts(ns) == ["GND", "V3V3"] && show(ty) == "Power"));
+        assert_eq!(m.ports[0].name, "a");
+        assert!(matches!(&m.ports[0].kind, PortKind::Port { ty: None, .. }));
+        assert!(matches!(&m.ports[1].kind, PortKind::Port { ty: Some(p), .. } if show(p) == "DiffPair"));
+        assert!(matches!(&m.body[0], Stmt::Net { decls, ty: Some(ty), .. }
+            if decls.len() == 2 && decls[0].name == "GND" && decls[1].name == "V3V3" && show(ty) == "Power"));
         assert!(matches!(&m.body[1], Stmt::Nc(ns) if ns.len() == 2 && ns[0].show() == "u.NC"));
-        assert!(matches!(&m.body[2], Stmt::Bind(n, c, _) if n == "u" && show(&c.callee) == "Tpd4e05" && c.args.is_empty()));
+        assert!(
+            matches!(&m.body[2], Stmt::Bind { name: n, len: None, call: c, .. } if n == "u" && show(&c.callee) == "Tpd4e05" && c.args.is_empty())
+        );
     }
 
     #[test]
@@ -1067,7 +1460,7 @@ mod tests {
             (Elem::Node(a), Elem::Node(b)) => {
                 assert_eq!(a.show(), "u.ch1");
                 assert_eq!(b.show(), "u.D+");
-                assert!(b.subs[0].quoted);
+                assert!(matches!(&b.subs[0], Sub::Field(n) if n.quoted));
             }
             _ => panic!("expected two nodes"),
         }

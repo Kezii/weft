@@ -201,11 +201,13 @@ part STM32F103C8T6 = STM32F103_MD {
 every symbol pin exists in the die. Die pins missing from the package are
 **not bonded**: using them is an error.
 
-### 4.3 Optional signals and pads (not implemented)
+### 4.3 Optional signals and physical pads
 
 - `~` to a non-bonded pin is an error; `~?` connects only if bonded;
-  `if mcu.VBAT.bonded { ... }`.
-- `for pad in mcu.VDD.pads { ... }` iterates over the physical pads of a pin.
+  `if mcu.VBAT.bonded { ... }` (not implemented).
+- `u.VDD.pins` (implemented) exposes the physical pads of a multi-pad pin as a
+  wire array (`net[N]`): `u.VCC ~ v1v1; u.VCC.pins -- C(100nF) -- gnd;` or
+  `(u.VDD33.pins, u.VDDIO.pins) -- C(100nF) -- gnd;`.
 
 ## 5. Manufacturing data: `bom.weft` (implemented)
 
@@ -319,12 +321,39 @@ Where bundles come from:
   Used as `j.tx1`; one signal as `j.tx1.p`. Worth it for a part used in
   several places (an MCU, a library part); for a pair used once a tuple does
   the same: `(j["TX1+"], j["TX1-"]) ~ mux.tx1`.
-- **Module ports** typed with an interface: `module AcCouple(a: DiffPair, b: DiffPair)`.
-  On the top module they become one port per signal, named `<port>_<signal>`
-  (`host_tx_p`, `host_tx_n`): sheet pins in KiCad.
-- **Local bundles**: `net lane0, lane1 : DiffPair;`.
-- **Tuples** `(a, b)` of single nets, matched by position to any interface of
-  the same width: `Esd2Pairs(j.usb2, (j.CC1, j.CC2), GND)`.
+- **Signal arrays and nested interfaces** (implemented):
+  ```
+  interface DdrByte {
+    dq[8] : Io;
+    dqs   : DiffPair;
+  }
+  interface DdrChannel {
+    bytes[8] : DdrByte;
+    ck[2]    : DiffPair;
+  }
+  ```
+  `part` `iface` declarations support untyped wire arrays (`iface a[4] = (2, 1, 4, 3);`),
+  typed interface arrays (`iface ck[2]: DiffPair = ((J1, J2), (J15, P12));`), and
+  nested positional or named mappings (`dqs[0].p = A1` or `dqs = ((p = A1, n = B1), ...)`).
+- **Indexing, slicing, gathering, projections, and `.chunks(K)`** (implemented):
+  - 1D indexing & slicing: `bus[i]`, half-open `bus[0..4]`, inclusive `bus[0..=3]`,
+    and multi-index gather `dq[0, 1, 4, 5]` (with `+`, `-`, `*`, `/`, `%` on integer
+    literals and `const` parameters);
+  - field projection across interface arrays: `u.ck.p -- R(100) -- u.ck.n;`
+    (`DiffPair[N]` -> `net[N]`);
+  - `.chunks(K)` reshapes a length-`N` array (`N % K == 0`) into `[N/K][K]`, and
+    `[.., i0, i1, ...]` slices the inner dimension across every outer element
+    (`fpga_dq.chunks(8)[.., 0, 1, 4, 5]` -> `net[4][8]`);
+  - `.join` explicitly ties all wires of a wire array onto a single net
+    (`gnd ~ u.dm.join;`, `v3v3 ~ led.VDD.join;`).
+- **Module ports** typed with an interface or array: `module AcCouple(a: DiffPair, b: DiffPair)`,
+  `module Slot(dq[64], dqs[8]: DiffPair)` (or `dqs: DiffPair[8]`).
+  On the top module they become one port per leaf signal, named `<port>_<signal>`
+  (`host_tx_p`, `dq_0`, `dqs_0_p`): sheet pins in KiCad.
+- **Local bundles and arrays**: `net lane0, lane1 : DiffPair;`, `net mid[8];`,
+  `net ck[2] : DiffPair;`.
+- **Tuples** `(a, b)` of nets or sub-bundles (splatted in leaf order), matched by
+  position to any bundle or array of the same width: `Esd2Pairs(j.usb2, (j.CC1, j.CC2), GND)`.
 
 How they connect:
 
@@ -440,7 +469,10 @@ u.VCC33 ~ v3v3 -- C(100nF) -- gnd;
   them the ends are the part's `ends` (§4.1), else the order the pins are
   declared in; a `polarized` part has to name them.
 - `name: Part(...)` names an instance inside a chain (fixes its designator, §10).
-- `for` inside a chain expands repeated segments (not implemented).
+- `N * [ ... ]` repeats a parallel shunt branch `N` times from the current node
+  (`v1v1 -- 23 * [C(100nF) -- gnd];`), `N * Part(...)` places `N` copies of
+  a two-terminal part in series (`a -- 2 * L(10nH) -- b;`), and standalone
+  `N * Module(...)` instantiates a module `N` times (implemented).
 
 ```
 in -- [C(1pF) -- GND] -- L(2.7nH) -- [C(1.2pF) -- GND] -- out;
@@ -466,6 +498,23 @@ net GND         : ground;
 A **component port** (`u: Part`) receives a component instead of a net: a
 configuration block for a chip (straps, pull-ups, decoupling) needs one port
 instead of one per pin.
+
+A **`const` value parameter** (`module Divider(top, mid, gnd, const r_top, const r_bot = 10k)`)
+passes a compile-time value (resistance, capacitance, color string, or integer count)
+into a module, usable as a part/module value argument or inside integer expressions
+(including port/net array lengths such as `module PullUps(lines[n], vcc, const n)`).
+
+**Vectorized module calls and component arrays** (implemented) replace imperative
+loops with declarative broadcasting:
+- **Module-call broadcasting**: passing an `N`-element array `T[N]` (or an array
+  literal `[v0, v1, ...]`) to a port expecting `T` (or `const`) instantiates the
+  module `N` times, sharing non-vectorized arguments across all `N` instances
+  (the same rank-broadcasting law as chains). `N * Module(...)` repeats a module
+  call `N` times when all arguments are shared.
+- **Component and module arrays**: `led[3] = Ws2816a();` creates 3 instances
+  (`led[0]..led[2]` in `weft.lock`). Member access projects across the array
+  (`led.DI` is `net[3]`, `led.VDD.join ~ v3v3;`), while slicing handles boundary
+  stages without conditionals (`led[0..2].DO ~ d; nc led[2].DO;`).
 
 The ports of the top module become hierarchical labels in the generated
 schematic, i.e. sheet pins when it is used as a sheet in KiCad.

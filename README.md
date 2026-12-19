@@ -8,8 +8,9 @@ It is isomorphic to a KiCad schematic (without 2D placement) and adds modules, s
 - `rustc_lexer` syntax
 - Single-binary CLI (`weft`) and built-in LSP server (`weft lsp`)
 - Direct KiCad symbol import: stock libraries (`use kicad::Device`), project libraries (`[libs]`, `sym-lib-table`, `easyeda2kicad`)
-- Series/shunt chain notation (`~`, `--`, `[...]`), polarized end checks (`[A, K]`)
-- Part composition, signal bundles (`interface`, `iface`), and typed component ports
+- Series/shunt chain notation (`~`, `--`, `[...]`), repeat multipliers (`23 * [...]`, `2 * L(...)`), polarized end checks (`[A, K]`)
+- Part composition, signal arrays & nested interfaces (`interface`, `iface`, `dq[0..8]`, `dq[0, 1, 4, 5]`), typed component ports
+- Loop-free vectorial primitives: parameterized modules (`const`), module-call broadcasting, array field projection (`ck.p`), `.chunks(K)[.., ...]`, component arrays (`led[3] = Part()`), `.pins`, and `.join`
 - Compile-time checks: unconnected pins, single-connection typos, fighting outputs, undriven inputs, connected `Nc` pins
 - Separate manufacturing data (`bom.weft`): footprints, distributor codes, DNP (`fitted = false`), generic and JLCPCB BOM export
 - Stable designators across source edits (`weft.lock`)
@@ -92,6 +93,51 @@ module UsbPower(j: UsbC, vbus, gnd) {
   j.VBUS ~ vbus;
   gnd ~ j.GND ~ j.SHIELD;
   nc j.SBU1, j.SBU2;
+}
+```
+
+### Parameterized modules, arrays, combinators, and broadcasting
+
+```c
+use kicad::Device::{R, C, R_Pack04};
+use std::iface::DiffPair;
+
+interface LaneGroup {
+  dq[16] : Io;
+  dqs[2] : DiffPair;
+}
+
+part RPack4 = R_Pack04 {
+  iface a[4] = (2, 1, 4, 3);
+  iface b[4] = (7, 8, 5, 6);
+}
+
+// `const` value parameters with optional defaults.
+module BuckFb(vout, fb, gnd, const r_top = 100k, const r_bot) {
+  vout -- R(r_top) -- fb -- R(r_bot) -- gnd;
+}
+
+module DqPack(a[4], b[4]) {
+  rn = RPack4(15R);
+  rn.a ~ a;
+  rn.b ~ b;
+}
+
+// Loop-free vectorial wiring: multipliers, `.pins`, field projection, `.chunks`, and broadcast calls.
+module MemoryBank(u: Fpga, dimm_dq[16], v1v1, gnd) {
+  // Repeat multiplier: 16 parallel decoupling capacitors.
+  v1v1 -- 16 * [C(100nF) -- gnd];
+
+  // `.pins` expands multi-pad power pins into one wire per physical ball/pad.
+  v1v1 ~ u.VCC ~ u.VCCAUX;
+  (u.VCC.pins, u.VCCAUX.pins) -- C(100nF) -- gnd;
+
+  // Field projection across an array of interfaces (`DiffPair[2]` -> `net[2]`).
+  u.lane.dqs.p -- R(100) -- u.lane.dqs.n;
+
+  // `.chunks(8)[.., ...]` + module-call broadcasting (2 byte lanes * 2 nibble packs = 4 packs).
+  DqPack(u.lane.dq.chunks(8)[.., 0, 1, 4, 5], dimm_dq.chunks(8)[.., 0, 1, 4, 5]);
+  DqPack(u.lane.dq.chunks(8)[.., 2, 3, 6, 7], dimm_dq.chunks(8)[.., 2, 3, 6, 7]);
 }
 ```
 

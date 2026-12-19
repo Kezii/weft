@@ -61,17 +61,43 @@ pub struct Pin {
     pub dir: String,
 }
 
+pub const MAX_ARRAY_LEN: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// A single scalar net.
+    Net,
+    /// An instance of a named `interface` definition.
+    Iface(DefId),
+    /// A homogeneous 1D array of `len` elements (`dq[64]`, `dqs[8]: DiffPair`).
+    Array(usize, Box<Shape>),
+    /// An ad-hoc tuple `(a, b, ...)` of `len` flattened wires.
+    Tuple(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct IfaceField {
+    pub name: String,
+    pub shape: Shape,
+    pub offset: usize,
+    pub stride: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Iface {
     pub name: String,
+    pub fields: Vec<IfaceField>,
+    /// Flattened signal suffixes suitable for KiCad net/port names (`p`, `a_0`, `dqs_0_p`).
     pub signals: Vec<String>,
+    /// Flattened human-readable signal paths (`p`, `a[0]`, `dqs[0].p`).
+    pub display_signals: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct PartIface {
     pub name: String,
-    pub iface: DefId,
-    /// One pin name or number per interface signal, in signal order.
+    pub shape: Shape,
+    /// One pin name or number per leaf wire of `shape`, in flat leaf order.
     pub pins: Vec<String>,
 }
 
@@ -297,6 +323,50 @@ impl<'a> Defs<'a> {
         self.ifaces.get(id)
     }
 
+    pub fn shape_stride(&self, shape: &Shape) -> usize {
+        match shape {
+            Shape::Net => 1,
+            Shape::Iface(id) => self.ifaces.get(id).map_or(0, |i| i.signals.len()),
+            Shape::Array(n, elem) => n * self.shape_stride(elem),
+            Shape::Tuple(n) => *n,
+        }
+    }
+
+    pub fn shape_name(&self, shape: &Shape) -> String {
+        match shape {
+            Shape::Net => "net".into(),
+            Shape::Iface(id) => self.ifaces.get(id).map_or_else(|| id.1.clone(), |i| i.name.clone()),
+            Shape::Array(n, elem) => format!("{}[{n}]", self.shape_name(elem)),
+            Shape::Tuple(n) => format!("({n} signals)"),
+        }
+    }
+
+    /// `(net_suffix, display_suffix)` for every leaf wire of `shape`.
+    /// For `Iface(DiffPair)`: `[("p", ".p"), ("n", ".n")]`.
+    /// For `Array(2, Iface(DiffPair))`: `[("0_p", "[0].p"), ("0_n", "[0].n"), ...]`.
+    pub fn shape_leaves(&self, shape: &Shape) -> Vec<(String, String)> {
+        match shape {
+            Shape::Net => vec![(String::new(), String::new())],
+            Shape::Tuple(n) => (0..*n).map(|i| (i.to_string(), format!("[{i}]"))).collect(),
+            Shape::Iface(id) => match self.ifaces.get(id) {
+                Some(iface) => iface.signals.iter().zip(&iface.display_signals).map(|(s, d)| (s.clone(), format!(".{d}"))).collect(),
+                None => Vec::new(),
+            },
+            Shape::Array(n, elem) => {
+                let sub = self.shape_leaves(elem);
+                let mut out = Vec::with_capacity(n * sub.len());
+                for i in 0..*n {
+                    for (ns, ds) in &sub {
+                        let net_s = if ns.is_empty() { i.to_string() } else { format!("{i}_{ns}") };
+                        let disp_s = format!("[{i}]{ds}");
+                        out.push((net_s, disp_s));
+                    }
+                }
+                out
+            }
+        }
+    }
+
     pub fn module(&self, id: &DefId) -> Option<&'a ModuleDef> {
         self.modules.get(id).copied()
     }
@@ -411,9 +481,9 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
                 }
                 Item::Interface(i) => raw_ifaces.push(((fi, name.to_string()), i)),
                 Item::Module(m) => {
-                    for (i, (p, _)) in m.ports.iter().enumerate() {
-                        if m.ports[..i].iter().any(|(q, _)| q == p) {
-                            return Err(Error::at(&p.loc, format!("module `{}`: port `{p}` declared twice", m.name)));
+                    for (i, p) in m.ports.iter().enumerate() {
+                        if m.ports[..i].iter().any(|q| q.name == p.name) {
+                            return Err(Error::at(&p.name.loc, format!("module `{}`: port `{}` declared twice", m.name, p.name)));
                         }
                     }
                     modules.insert((fi, name.to_string()), m);
@@ -425,23 +495,113 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
         raw_parts.push(part_map);
     }
     let mut defs = Defs { files, locals, raw_parts, parts: RefCell::new(HashMap::new()), ifaces: HashMap::new(), modules };
-    for (id, i) in raw_ifaces {
-        if i.signals.is_empty() {
-            return Err(Error::at(&i.loc, format!("interface `{}` has no signals", i.name)));
-        }
-        let mut sigs: Vec<String> = Vec::new();
-        for (s, _) in &i.signals {
-            if sigs.contains(s) {
-                return Err(Error::at(&s.loc, format!("signal `{s}` declared twice")));
-            }
-            sigs.push(s.to_string());
-        }
-        defs.ifaces.insert(id, Iface { name: i.name.to_string(), signals: sigs });
+    let raw_iface_map: HashMap<DefId, &InterfaceDef> = raw_ifaces.iter().cloned().collect();
+    for (id, _) in &raw_ifaces {
+        resolve_iface(&mut defs, &raw_iface_map, id, &mut Vec::new())?;
     }
     for id in eager_parts {
         defs.resolve_part(&id, &mut Vec::new())?;
     }
     Ok(defs)
+}
+
+pub(crate) fn eval_static_int(expr: &IntExpr) -> Result<i64> {
+    match expr {
+        IntExpr::Lit(v, _) => Ok(*v),
+        IntExpr::Var(n) => Err(Error::at(&n.loc, format!("`{n}`: expected a constant integer here"))),
+        IntExpr::Neg(inner, l) => eval_static_int(inner)?.checked_neg().ok_or_else(|| Error::at(l, "integer overflow")),
+        IntExpr::Bin(op, a, b, l) => {
+            let lv = eval_static_int(a)?;
+            let rv = eval_static_int(b)?;
+            match op {
+                IntOp::Add => lv.checked_add(rv).ok_or_else(|| Error::at(l, "integer overflow")),
+                IntOp::Sub => lv.checked_sub(rv).ok_or_else(|| Error::at(l, "integer overflow")),
+                IntOp::Mul => lv.checked_mul(rv).ok_or_else(|| Error::at(l, "integer overflow")),
+                IntOp::Div => {
+                    if rv == 0 {
+                        return Err(Error::at(l, "division by zero"));
+                    }
+                    lv.checked_div(rv).ok_or_else(|| Error::at(l, "integer overflow"))
+                }
+                IntOp::Rem => {
+                    if rv == 0 {
+                        return Err(Error::at(l, "remainder by zero"));
+                    }
+                    lv.checked_rem(rv).ok_or_else(|| Error::at(l, "integer overflow"))
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn eval_static_len(expr: &IntExpr) -> Result<usize> {
+    let v = eval_static_int(expr)?;
+    if v < 1 {
+        return Err(Error::at(expr.loc(), format!("array length must be at least 1, got {v}")));
+    }
+    if v as usize > MAX_ARRAY_LEN {
+        return Err(Error::at(expr.loc(), format!("array length {v} exceeds maximum ({MAX_ARRAY_LEN})")));
+    }
+    Ok(v as usize)
+}
+
+fn resolve_iface<'a>(defs: &mut Defs<'a>, raw_map: &HashMap<DefId, &'a InterfaceDef>, id: &DefId, stack: &mut Vec<DefId>) -> Result<()> {
+    if defs.ifaces.contains_key(id) {
+        return Ok(());
+    }
+    let Some(&def) = raw_map.get(id) else {
+        return Err(Error::bare(format!("internal: missing interface `{}`", id.1)));
+    };
+    if stack.contains(id) {
+        return Err(Error::at(&def.loc, format!("circular interface definition involving `{}`", def.name)));
+    }
+    if def.signals.is_empty() {
+        return Err(Error::at(&def.loc, format!("interface `{}` has no signals", def.name)));
+    }
+    stack.push(id.clone());
+    let mut fields = Vec::new();
+    let mut signals = Vec::new();
+    let mut display_signals = Vec::new();
+    let mut offset = 0usize;
+    for s in &def.signals {
+        if fields.iter().any(|f: &IfaceField| f.name == s.name.text) {
+            return Err(Error::at(&s.name.loc, format!("signal `{}` declared twice", s.name)));
+        }
+        let elem_shape = match &s.ty {
+            None => Shape::Net,
+            Some(p) if p.segs.len() == 1 && !p.names[0].quoted && DIRS.contains(&p.segs[0].as_str()) => Shape::Net,
+            Some(p) => {
+                let sub_id = defs.resolve_kind(id.0, p, Kind::Interface, &s.loc).map_err(|mut e| {
+                    if p.segs.len() == 1 && e.fix.is_none() && e.msg.ends_with("is not defined") {
+                        e.msg = format!("unknown interface or direction `{}`; directions: {}", p.segs[0], DIRS.join(", "));
+                    }
+                    e
+                })?;
+                resolve_iface(defs, raw_map, &sub_id, stack)?;
+                Shape::Iface(sub_id)
+            }
+        };
+        let shape = match &s.len {
+            None => elem_shape,
+            Some(len_expr) => Shape::Array(eval_static_len(len_expr)?, Box::new(elem_shape)),
+        };
+        let leaves = defs.shape_leaves(&shape);
+        let stride = leaves.len();
+        if offset + stride > MAX_ARRAY_LEN * 4 {
+            return Err(Error::at(&s.loc, format!("interface `{}` exceeds maximum flattened signal count", def.name)));
+        }
+        for (ns, ds) in leaves {
+            let net_name = if ns.is_empty() { s.name.to_string() } else { format!("{}_{ns}", s.name) };
+            let disp_name = format!("{}{ds}", s.name);
+            signals.push(net_name);
+            display_signals.push(disp_name);
+        }
+        fields.push(IfaceField { name: s.name.to_string(), shape, offset, stride });
+        offset += stride;
+    }
+    stack.pop();
+    defs.ifaces.insert(id.clone(), Iface { name: def.name.to_string(), fields, signals, display_signals });
+    Ok(())
 }
 
 /// The one pin a name or number refers to: `ends = (A, K)`, `[A, K]`.
@@ -517,43 +677,25 @@ impl<'a> Defs<'a> {
             part.set_field(k, v);
         }
         for decl in &def.ifaces {
-            let iid = self.resolve_kind(id.0, &decl.ty, Kind::Interface, &decl.loc)?;
-            let iface = &self.ifaces[&iid];
-            let pins: Vec<String> = match &decl.map {
-                IfaceMap::Pos(v) => {
-                    if v.len() != iface.signals.len() {
-                        return Err(Error::at(
-                            &decl.loc,
-                            format!(
-                                "`{}` has {} signals ({}), got {} pin(s)",
-                                iface.name,
-                                iface.signals.len(),
-                                iface.signals.join(", "),
-                                v.len()
-                            ),
-                        ));
-                    }
-                    v.iter().map(|n| n.to_string()).collect()
-                }
-                IfaceMap::Named(v) => {
-                    for (i, (k, _)) in v.iter().enumerate() {
-                        if v[..i].iter().any(|(prev, _)| prev == k) {
-                            return Err(Error::at(&k.loc, format!("signal `{k}` mapped twice")));
-                        }
-                    }
-                    let mut out = Vec::new();
-                    for s in &iface.signals {
-                        match v.iter().find(|(k, _)| k == s) {
-                            Some((_, pin)) => out.push(pin.to_string()),
-                            None => return Err(Error::at(&decl.loc, format!("signal `{s}` of `{}` is not mapped", iface.name))),
-                        }
-                    }
-                    if let Some((k, _)) = v.iter().find(|(k, _)| !iface.signals.contains(k)) {
-                        return Err(Error::at(&k.loc, format!("`{}` has no signal `{k}`", iface.name)));
-                    }
-                    out
-                }
+            let base_shape = match &decl.ty {
+                Some(ty) => Shape::Iface(self.resolve_kind(id.0, ty, Kind::Interface, &decl.loc)?),
+                None => Shape::Net,
             };
+            let shape = match &decl.len {
+                Some(len_expr) => Shape::Array(eval_static_len(len_expr)?, Box::new(base_shape)),
+                None => base_shape,
+            };
+            let leaves = self.shape_leaves(&shape);
+            let mut slots: Vec<Option<String>> = vec![None; leaves.len()];
+            self.fill_iface_pins(&decl.name.text, &shape, &decl.map, &decl.loc, &leaves, 0, &mut slots)?;
+            let mut pins = Vec::with_capacity(slots.len());
+            for (k, slot) in slots.into_iter().enumerate() {
+                let Some(p) = slot else {
+                    let sig = leaves[k].1.trim_start_matches('.');
+                    return Err(Error::at(&decl.loc, format!("signal `{sig}` of `{}` is not mapped", self.shape_name(&shape))));
+                };
+                pins.push(p);
+            }
             for p in &pins {
                 if part.lookup(p).is_empty() {
                     return Err(Error::at(&decl.loc, format!("`{}` has no pin `{p}`; pins: {}", part.name, part.pin_names())));
@@ -562,7 +704,7 @@ impl<'a> Defs<'a> {
             if part.ifaces.iter().any(|i| i.name == decl.name) || !part.lookup(&decl.name).is_empty() {
                 return Err(Error::at(&decl.name.loc, format!("`{}` already has a pin or interface named `{}`", part.name, decl.name)));
             }
-            part.ifaces.push(PartIface { name: decl.name.to_string(), iface: iid, pins });
+            part.ifaces.push(PartIface { name: decl.name.to_string(), shape, pins });
         }
         if let Some(e) = &def.ends {
             let left = one_pin(&part, &e.left)?;
@@ -581,6 +723,162 @@ impl<'a> Defs<'a> {
         let arc = Arc::new(part);
         self.parts.borrow_mut().insert(id.clone(), Arc::clone(&arc));
         Ok(arc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_iface_val(
+        &self,
+        decl_name: &str,
+        shape: &Shape,
+        val: &IfaceVal,
+        leaves: &[(String, String)],
+        base_off: usize,
+        slots: &mut [Option<String>],
+    ) -> Result<()> {
+        match val {
+            IfaceVal::Pin(p) => {
+                if slots.len() != 1 {
+                    return Err(Error::at(
+                        &p.loc,
+                        format!("`{}` has {} signals: expected `(...)`, got single pin `{p}`", self.shape_name(shape), slots.len()),
+                    ));
+                }
+                if slots[0].is_some() {
+                    let sig = leaves[base_off].1.trim_start_matches('.');
+                    return Err(Error::at(&p.loc, format!("signal `{sig}` mapped twice")));
+                }
+                slots[0] = Some(p.to_string());
+                Ok(())
+            }
+            IfaceVal::Group(m, gloc) => self.fill_iface_pins(decl_name, shape, m, gloc, leaves, base_off, slots),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_iface_pins(
+        &self,
+        decl_name: &str,
+        shape: &Shape,
+        map: &IfaceMap,
+        loc: &Loc,
+        leaves: &[(String, String)],
+        base_off: usize,
+        slots: &mut [Option<String>],
+    ) -> Result<()> {
+        match map {
+            IfaceMap::Pos(vals) => {
+                // 1. Structured match on Array elements (`((A, B), (C, D))`)
+                if let Shape::Array(n, elem) = shape
+                    && vals.len() == *n
+                    && (*n != slots.len() || vals.iter().any(|v| matches!(v, IfaceVal::Group(..))))
+                {
+                    let stride = self.shape_stride(elem);
+                    for (k, v) in vals.iter().enumerate() {
+                        let off = k * stride;
+                        self.fill_iface_val(decl_name, elem, v, leaves, base_off + off, &mut slots[off..off + stride])?;
+                    }
+                    return Ok(());
+                }
+                // 2. Structured match on Interface fields
+                if let Shape::Iface(iid) = shape {
+                    let iface = &self.ifaces[iid];
+                    if vals.len() == iface.fields.len()
+                        && (iface.fields.len() != slots.len() || vals.iter().any(|v| matches!(v, IfaceVal::Group(..))))
+                    {
+                        for (f, v) in iface.fields.iter().zip(vals) {
+                            self.fill_iface_val(
+                                decl_name,
+                                &f.shape,
+                                v,
+                                leaves,
+                                base_off + f.offset,
+                                &mut slots[f.offset..f.offset + f.stride],
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                }
+                // 3. Flat pin list matching every leaf signal in order
+                if vals.len() == slots.len() && vals.iter().all(|v| matches!(v, IfaceVal::Pin(_))) {
+                    for (k, v) in vals.iter().enumerate() {
+                        let IfaceVal::Pin(p) = v else { unreachable!() };
+                        if slots[k].is_some() {
+                            let sig = leaves[base_off + k].1.trim_start_matches('.');
+                            return Err(Error::at(&p.loc, format!("signal `{sig}` mapped twice")));
+                        }
+                        slots[k] = Some(p.to_string());
+                    }
+                    return Ok(());
+                }
+                let sig_list: Vec<&str> = leaves[base_off..base_off + slots.len()].iter().map(|(_, d)| d.trim_start_matches('.')).collect();
+                Err(Error::at(
+                    loc,
+                    format!(
+                        "`{}` has {} signals ({}), got {} item(s)",
+                        self.shape_name(shape),
+                        slots.len(),
+                        sig_list.join(", "),
+                        vals.len()
+                    ),
+                ))
+            }
+            IfaceMap::Named(entries) => {
+                let Shape::Iface(iid) = shape else {
+                    return Err(Error::at(
+                        loc,
+                        format!("`{decl_name}` ({}) is not an interface: use positional `(...)`", self.shape_name(shape)),
+                    ));
+                };
+                for (target, val) in entries {
+                    let iface = &self.ifaces[iid];
+                    let Some(first) = iface.fields.iter().find(|f| f.name == target.base.text) else {
+                        return Err(Error::at(&target.base.loc, format!("`{}` has no signal `{}`", iface.name, target.base)));
+                    };
+                    let mut cur_shape = first.shape.clone();
+                    let mut cur_off = first.offset;
+                    let mut cur_len = first.stride;
+                    for step in &target.steps {
+                        match step {
+                            SigStep::Field(fname) => {
+                                let Shape::Iface(sub_id) = &cur_shape else {
+                                    return Err(Error::at(
+                                        &fname.loc,
+                                        format!("`{}` has no field `.{fname}`", self.shape_name(&cur_shape)),
+                                    ));
+                                };
+                                let sub_iface = &self.ifaces[sub_id];
+                                let Some(f) = sub_iface.fields.iter().find(|f| f.name == fname.text) else {
+                                    return Err(Error::at(&fname.loc, format!("`{}` has no signal `{fname}`", sub_iface.name)));
+                                };
+                                cur_off += f.offset;
+                                cur_len = f.stride;
+                                cur_shape = f.shape.clone();
+                            }
+                            SigStep::Index(idx_expr, iloc) => {
+                                let Shape::Array(arr_len, elem) = &cur_shape else {
+                                    return Err(Error::at(iloc, format!("`{}` is not an array", self.shape_name(&cur_shape))));
+                                };
+                                let i = eval_static_int(idx_expr)?;
+                                if i < 0 || i as usize >= *arr_len {
+                                    return Err(Error::at(iloc, format!("index {i} out of bounds for array of length {arr_len}")));
+                                }
+                                let stride = self.shape_stride(elem);
+                                cur_off += (i as usize) * stride;
+                                cur_len = stride;
+                                cur_shape = (**elem).clone();
+                            }
+                        }
+                    }
+                    // Check for duplicate mapping before writing
+                    if let Some(dup_idx) = (cur_off..cur_off + cur_len).find(|&k| slots[k].is_some()) {
+                        let sig = leaves[base_off + dup_idx].1.trim_start_matches('.');
+                        return Err(Error::at(&target.loc, format!("signal `{sig}` mapped twice")));
+                    }
+                    self.fill_iface_val(decl_name, &cur_shape, val, leaves, base_off + cur_off, &mut slots[cur_off..cur_off + cur_len])?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 

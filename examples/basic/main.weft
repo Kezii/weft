@@ -1,8 +1,8 @@
 use kicad::Device::{R, C, LED};
 use kicad::Regulator_Linear::AMS1117_3_3;
 
-module led(vcc, gnd) {
-  vcc -- R(1k) -- LED("YELLOW")[A, K] -- gnd;
+module led(vcc, gnd, const color = "YELLOW", const r = 1k) {
+  vcc -- R(r) -- LED(color)[A, K] -- gnd;
 }
 
 module Root() {

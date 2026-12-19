@@ -171,18 +171,48 @@ pub struct PinDecl {
     pub dir: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+pub enum SigStep {
+    Field(Name),
+    Index(IntExpr, Loc),
+}
+
+#[derive(Debug, Clone)]
+pub struct SigTarget {
+    pub base: Name,
+    pub steps: Vec<SigStep>,
+    pub loc: Loc,
+}
+
+impl SigTarget {
+    pub fn for_each_var<'a>(&'a self, f: &mut impl FnMut(&'a Name)) {
+        for s in &self.steps {
+            if let SigStep::Index(e, _) = s {
+                e.for_each_var(f);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum IfaceVal {
+    Pin(Name),
+    Group(IfaceMap, Loc),
+}
+
+#[derive(Debug, Clone)]
 pub enum IfaceMap {
-    /// ("TX1+", "TX1-"): in the order of the interface's signals.
-    Pos(Vec<Name>),
-    /// (p = "TX1+", n = "TX1-")
-    Named(Vec<(Name, Name)>),
+    /// `("TX1+", "TX1-")` or `((CK0, "CK0#"), (CK1, "CK1#"))`
+    Pos(Vec<IfaceVal>),
+    /// `(p = "TX1+", n = "TX1-")` or `(d = (D0, D1), dqs[0].p = DQS0)`
+    Named(Vec<(SigTarget, IfaceVal)>),
 }
 
 #[derive(Debug)]
 pub struct IfaceDecl {
     pub name: Name,
-    pub ty: Path,
+    pub len: Option<IntExpr>,
+    pub ty: Option<Path>,
     pub map: IfaceMap,
     pub loc: Loc,
 }
@@ -204,30 +234,164 @@ pub struct PartDef {
     pub end: Loc,
 }
 
+#[derive(Debug, Clone)]
+pub struct SignalDecl {
+    pub name: Name,
+    pub len: Option<IntExpr>,
+    /// Either a pin direction (`Out`, `Od`, ...) or a sub-interface path (`DiffPair`, `ns::Bus`).
+    pub ty: Option<Path>,
+    pub loc: Loc,
+}
+
 #[derive(Debug)]
 pub struct InterfaceDef {
     pub name: Name,
-    /// (signal, optional direction): directions are not checked in v0.
-    pub signals: Vec<(Name, Option<String>)>,
+    pub signals: Vec<SignalDecl>,
     pub loc: Loc,
     pub end: Loc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl IntOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            IntOp::Add => "+",
+            IntOp::Sub => "-",
+            IntOp::Mul => "*",
+            IntOp::Div => "/",
+            IntOp::Rem => "%",
+        }
+    }
+}
+
+/// Compile-time integer expression used in array sizes, indices, slices,
+/// repeat counts, loop bounds, and `const` arguments.
+#[derive(Debug, Clone)]
+pub enum IntExpr {
+    Lit(i64, Loc),
+    Var(Name),
+    Neg(Box<IntExpr>, Loc),
+    Bin(IntOp, Box<IntExpr>, Box<IntExpr>, Loc),
+}
+
+impl IntExpr {
+    pub fn loc(&self) -> &Loc {
+        match self {
+            IntExpr::Lit(_, l) | IntExpr::Neg(_, l) | IntExpr::Bin(_, _, _, l) => l,
+            IntExpr::Var(n) => &n.loc,
+        }
+    }
+
+    pub fn show(&self) -> String {
+        match self {
+            IntExpr::Lit(v, _) => v.to_string(),
+            IntExpr::Var(n) => n.text.clone(),
+            IntExpr::Neg(e, _) => format!("-{}", e.show()),
+            IntExpr::Bin(op, a, b, _) => format!("({} {} {})", a.show(), op.symbol(), b.show()),
+        }
+    }
+
+    pub fn for_each_var<'a>(&'a self, f: &mut impl FnMut(&'a Name)) {
+        match self {
+            IntExpr::Lit(..) => {}
+            IntExpr::Var(n) => f(n),
+            IntExpr::Neg(e, _) => e.for_each_var(f),
+            IntExpr::Bin(_, a, b, _) => {
+                a.for_each_var(f);
+                b.for_each_var(f);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PortKind {
+    /// Electrical port: net, bundle, array, or component port.
+    Port { len: Option<IntExpr>, ty: Option<Path>, ty_len: Option<IntExpr> },
+    /// Compile-time value parameter: `const r_top` or `const color = "YELLOW"`.
+    Const { default: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+pub struct PortDef {
+    pub name: Name,
+    pub kind: PortKind,
+}
+
+impl PortDef {
+    pub fn is_const(&self) -> bool {
+        matches!(self.kind, PortKind::Const { .. })
+    }
+
+    pub fn display(&self) -> String {
+        match &self.kind {
+            PortKind::Const { default: None } => format!("const {}", self.name),
+            PortKind::Const { default: Some(d) } => {
+                let bare = crate::lex::is_ident(d)
+                    || (d.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-') && !d.chars().any(char::is_whitespace));
+                if bare { format!("const {} = {d}", self.name) } else { format!("const {} = {d:?}", self.name) }
+            }
+            PortKind::Port { len, ty, ty_len } => {
+                let mut s = self.name.to_string();
+                if let Some(n) = len {
+                    s.push_str(&format!("[{}]", n.show()));
+                }
+                if let Some(t) = ty {
+                    s.push_str(": ");
+                    s.push_str(&t.join("::"));
+                    if let Some(n) = ty_len {
+                        s.push_str(&format!("[{}]", n.show()));
+                    }
+                }
+                s
+            }
+        }
+    }
+
+    pub fn detail(&self) -> String {
+        match &self.kind {
+            PortKind::Const { default: None } => "const".into(),
+            PortKind::Const { default: Some(d) } => format!("const = {d}"),
+            PortKind::Port { len, ty, ty_len } => {
+                let base = ty.as_ref().map_or_else(|| "net".to_string(), |t| t.join("::"));
+                match len.as_ref().or(ty_len.as_ref()) {
+                    Some(n) => format!("{base}[{}]", n.show()),
+                    None => base,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct ModuleDef {
     pub name: Name,
-    /// (name, type): the type is a part (component port) or an interface.
-    pub ports: Vec<(Name, Option<Path>)>,
+    /// Electrical ports and `const` value parameters, in header order.
+    pub ports: Vec<PortDef>,
     pub body: Vec<Stmt>,
     pub loc: Loc,
     pub end: Loc,
 }
 
+#[derive(Debug, Clone)]
+pub struct NetDecl {
+    pub name: Name,
+    pub len: Option<IntExpr>,
+}
+
 #[derive(Debug)]
 pub enum Stmt {
-    Net(Vec<Name>, Option<Path>),
+    Net { decls: Vec<NetDecl>, ty: Option<Path>, ty_len: Option<IntExpr> },
     Nc(Vec<Node>),
-    Bind(Name, Call, Loc),
+    Bind { name: Name, len: Option<IntExpr>, call: Call, loc: Loc },
     Chain(Chain),
 }
 
@@ -243,12 +407,46 @@ pub enum Elem {
     Tuple(Vec<Node>, Loc),
     Call(Option<Name>, Call),
     Branch(Chain),
+    Repeat(IntExpr, Box<Elem>, Loc),
+}
+
+#[derive(Debug, Clone)]
+pub enum SliceItem {
+    Single(IntExpr),
+    Range { start: IntExpr, end: IntExpr, inclusive: bool, loc: Loc },
+}
+
+impl SliceItem {
+    pub fn show(&self) -> String {
+        match self {
+            SliceItem::Single(e) => e.show(),
+            SliceItem::Range { start, end, inclusive: false, .. } => format!("{}..{}", start.show(), end.show()),
+            SliceItem::Range { start, end, inclusive: true, .. } => format!("{}..={}", start.show(), end.show()),
+        }
+    }
+
+    pub fn for_each_var<'a>(&'a self, f: &mut impl FnMut(&'a Name)) {
+        match self {
+            SliceItem::Single(e) => e.for_each_var(f),
+            SliceItem::Range { start, end, .. } => {
+                start.for_each_var(f);
+                end.for_each_var(f);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Sub {
+    Field(Name),
+    Chunks(IntExpr, Loc),
+    Index { keep_outer: bool, items: Vec<SliceItem>, loc: Loc },
 }
 
 #[derive(Debug, Clone)]
 pub struct Node {
     pub base: Name,
-    pub subs: Vec<Name>,
+    pub subs: Vec<Sub>,
     pub loc: Loc,
 }
 
@@ -256,10 +454,46 @@ impl Node {
     pub fn show(&self) -> String {
         let mut s = self.base.text.clone();
         for x in &self.subs {
-            s.push('.');
-            s.push_str(x);
+            match x {
+                Sub::Field(n) => {
+                    s.push('.');
+                    s.push_str(n);
+                }
+                Sub::Chunks(k, _) => {
+                    s.push_str(".chunks(");
+                    s.push_str(&k.show());
+                    s.push(')');
+                }
+                Sub::Index { keep_outer, items, .. } => {
+                    s.push('[');
+                    if *keep_outer {
+                        s.push_str(".., ");
+                    }
+                    for (i, it) in items.iter().enumerate() {
+                        if i > 0 {
+                            s.push_str(", ");
+                        }
+                        s.push_str(&it.show());
+                    }
+                    s.push(']');
+                }
+            }
         }
         s
+    }
+
+    pub fn for_each_expr_var<'a>(&'a self, f: &mut impl FnMut(&'a Name)) {
+        for sub in &self.subs {
+            match sub {
+                Sub::Chunks(k, _) => k.for_each_var(f),
+                Sub::Index { items, .. } => {
+                    for it in items {
+                        it.for_each_var(f);
+                    }
+                }
+                Sub::Field(_) => {}
+            }
+        }
     }
 }
 
@@ -288,6 +522,8 @@ pub enum Value {
     Text(String),
     Node(Node),
     Tuple(Vec<Node>, Loc),
+    Array(Vec<Value>, Loc),
+    Expr(IntExpr),
 }
 
 #[derive(Debug)]
@@ -299,12 +535,22 @@ pub enum Arg {
 // ---------------------------------------------------------------- shared walkers
 
 impl Value {
-    /// Visits every `Node` directly inside this argument value.
+    /// Visits every `Node` inside this argument value.
     pub fn for_each_node<'a>(&'a self, f: &mut impl FnMut(&'a Node)) {
         match self {
             Value::Node(n) => f(n),
             Value::Tuple(ns, _) => ns.iter().for_each(f),
-            Value::Text(_) => {}
+            Value::Array(vs, _) => vs.iter().for_each(|v| v.for_each_node(f)),
+            Value::Text(_) | Value::Expr(_) => {}
+        }
+    }
+
+    /// Visits every variable `Name` inside `IntExpr` values.
+    pub fn for_each_expr_var<'a>(&'a self, f: &mut impl FnMut(&'a Name)) {
+        match self {
+            Value::Expr(e) => e.for_each_var(f),
+            Value::Array(vs, _) => vs.iter().for_each(|v| v.for_each_expr_var(f)),
+            Value::Text(_) | Value::Node(_) | Value::Tuple(..) => {}
         }
     }
 }
@@ -320,14 +566,24 @@ impl Call {
     }
 }
 
+impl Elem {
+    pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Elem)) {
+        match self {
+            Elem::Branch(b) => b.walk(f),
+            Elem::Repeat(_, inner, _) => {
+                f(self);
+                inner.walk(f);
+            }
+            _ => f(self),
+        }
+    }
+}
+
 impl Chain {
     /// Visits every non-branch element in this chain and its nested branches.
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Elem)) {
         for e in &self.elems {
-            match e {
-                Elem::Branch(b) => b.walk(f),
-                _ => f(e),
-            }
+            e.walk(f);
         }
     }
 }
@@ -337,13 +593,13 @@ impl ModuleDef {
     pub fn for_each_call<'a>(&'a self, mut f: impl FnMut(Option<&'a Name>, &'a Call)) {
         for st in &self.body {
             match st {
-                Stmt::Bind(n, c, _) => f(Some(n), c),
+                Stmt::Bind { name, call, .. } => f(Some(name), call),
                 Stmt::Chain(ch) => ch.walk(&mut |e| {
                     if let Elem::Call(n, c) = e {
                         f(n.as_ref(), c);
                     }
                 }),
-                Stmt::Net(..) | Stmt::Nc(..) => {}
+                Stmt::Net { .. } | Stmt::Nc(..) => {}
             }
         }
     }
@@ -354,14 +610,14 @@ impl ModuleDef {
         for st in &self.body {
             match st {
                 Stmt::Nc(ns) => ns.iter().for_each(&mut f),
-                Stmt::Bind(_, c, _) if include_call_args(c) => c.for_each_arg_node(&mut f),
+                Stmt::Bind { call, .. } if include_call_args(call) => call.for_each_arg_node(&mut f),
                 Stmt::Chain(ch) => ch.walk(&mut |e| match e {
                     Elem::Node(n) => f(n),
                     Elem::Tuple(ns, _) => ns.iter().for_each(&mut f),
                     Elem::Call(_, c) if include_call_args(c) => c.for_each_arg_node(&mut f),
-                    Elem::Call(..) | Elem::Branch(_) => {}
+                    Elem::Call(..) | Elem::Branch(_) | Elem::Repeat(..) => {}
                 }),
-                Stmt::Net(..) | Stmt::Bind(..) => {}
+                Stmt::Net { .. } | Stmt::Bind { .. } => {}
             }
         }
     }

@@ -20,17 +20,16 @@ part Ch32h417 = CH32H417MEU6_C54973456 {
   iface usart1 : Uart     = (tx = "PA9/OTG_VBUS", rx = "PA10/OTG_ID");
 }
 
-// 100 nF per supply pin, each next to its pin; bulk 10 uF on VDD33 (near
-// VDDK) and VDDIO; 2.2 uF on each regulator output and on the main VIO18 pin.
+// 100 nF per physical supply pad, each next to its pin; bulk 10 uF on VDD33
+// (near VDDK) and VDDIO; 2.2 uF on each regulator output and on VIO18.
 module McuSupply(u: Ch32h417, v3v3, gnd) {
   v3v3 ~ u.VDD33 ~ u.VDD33A ~ u.VDDIO ~ u.VIO18;
   gnd ~ u.EP;
-  v3v3 -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- [C(100nF) -- gnd]
-       -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- [C(100nF) -- gnd]
-       -- [C(10uF) -- gnd] -- C(10uF) -- gnd;
-  u.VDDK -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- C(2.2uF) -- gnd;
-  u.VIO18 -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- [C(100nF) -- gnd] -- C(2.2uF) -- gnd;
-  u.VDD12A -- [C(100nF) -- gnd] -- C(2.2uF) -- gnd;
+  (u.VDD33.pins, u.VDDIO.pins, u.VDD33A.pins) -- C(100nF) -- gnd;
+  v3v3 -- 2 * [C(10uF) -- gnd];
+  u.VDDK   -- C(2.2uF) -- gnd;  u.VDDK.pins   -- C(100nF) -- gnd;
+  u.VIO18  -- C(2.2uF) -- gnd;  u.VIO18.pins  -- C(100nF) -- gnd;
+  u.VDD12A -- C(2.2uF) -- gnd;  u.VDD12A.pins -- C(100nF) -- gnd;
 }
 
 // HSE: 25 MHz, ESR <= 80R, +-30 ppm, CL ~12 pF -> 18 pF load capacitors.

@@ -276,6 +276,59 @@ pub(crate) fn member_chain(prefix: &str) -> Option<(Vec<String>, String, usize)>
             i = j - 2;
             continue; // a bracket follows a word or another bracket directly
         }
+        if i >= 2 && c[i - 1] == ']' {
+            let mut depth = 1i32;
+            let mut j = i - 1;
+            while j > 0 && depth > 0 {
+                j -= 1;
+                match c[j] {
+                    ']' => depth += 1,
+                    '[' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            let inner: String = c[j + 1..i - 1].iter().collect();
+            let inner_t = inner.trim();
+            let tag = if inner_t.starts_with("..") {
+                "[..,]"
+            } else if inner_t.contains(',') || inner_t.contains("..") {
+                "[..]"
+            } else {
+                "[]"
+            };
+            segs.push(tag.into());
+            i = j;
+            continue;
+        }
+        if i >= 2 && c[i - 1] == ')' {
+            let mut depth = 1i32;
+            let mut j = i - 1;
+            while j > 0 && depth > 0 {
+                j -= 1;
+                match c[j] {
+                    ')' => depth += 1,
+                    '(' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            let end = j;
+            while j > 0 && is_word(c[j - 1]) {
+                j -= 1;
+            }
+            let fn_name: String = c[j..end].iter().collect();
+            if fn_name != "chunks" || j == 0 || c[j - 1] != '.' {
+                return None;
+            }
+            segs.push("chunks()".into());
+            i = j - 1;
+            continue;
+        }
         let end = i;
         while i > 0 && is_word(c[i - 1]) {
             i -= 1;

@@ -14,21 +14,30 @@ use     := "use" seg ("::" seg)* ("::" "*" | "::" "{" name ("," name)* "}")? ("a
 part    := "part" IDENT "=" ("kicad" STRING | path) "{" pbody* "}"
 pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ":" Dir ";"     // PTOK: ident, number or string
          | "pins" PTOK ("," PTOK)* ":" Dir ";"
-         | "iface" IDENT ":" path "=" "(" positional-or-named ")" ";"
+         | "iface" IDENT ("[" expr "]")? (":" path)? "=" igroup ";"
          | "ends" "=" "(" PTOK "," PTOK ")" ";"              // forward direction
          | "polarized" "=" ("true" | "false") ";"
          | IDENT "=" value ";"                              // a field
-interface := "interface" IDENT "{" (IDENT (":" Dir)? ";")* "}"
-module  := "module" IDENT "(" (IDENT (":" path)? ",")* ")" "{" stmt* "}"
-stmt    := "net" IDENT ("," IDENT)* (":" path)? ";"
+igroup  := "(" ((PTOK | igroup) ,* | starget "=" (PTOK | igroup) ,*) ")"
+starget := IDENT ("." IDENT | "[" expr "]")*
+interface := "interface" IDENT "{" (IDENT ("[" expr "]")? (":" (Dir | path))? ";")* "}"
+module  := "module" IDENT "(" (port ",")* ")" "{" stmt* "}"
+port    := "const" IDENT ("=" scalar)?
+         | IDENT ("[" expr "]")? (":" path ("[" expr "]")?)?
+stmt    := "net" (IDENT ("[" expr "]")?) ,+ (":" path ("[" expr "]")?)? ";"
          | "nc" node ("," node)* ";"
-         | IDENT "=" call ";"                               // instance
+         | IDENT ("[" expr "]")? "=" call ";"               // instance or component/module array
          | chain ";"
 chain   := elem (("--" | "~") elem)*
-elem    := "[" chain "]" | "(" node ("," node)+ ")" | IDENT ":" call ends? | call ends? | node
+elem    := atom "*" elem | "[" chain "]" | "(" node ("," node)+ ")"
+         | IDENT ":" call ends? | call ends? | node
 ends    := "[" PTOK "," PTOK "]"                   // the two ends, the left one first
 call    := path "(" (value | IDENT "=" value) ,* ")"
-node    := IDENT ("." (IDENT | INT) | "[" STRING "]")*
+value   := STRING | NUMBER | "[" value ,+ "]" | expr | node | "(" node ("," node)+ ")"
+node    := IDENT ("." "chunks" "(" expr ")" | "." (IDENT | INT) | "[" STRING "]" | "[" ("..," )? slice ("," slice)* "]")*
+slice   := expr ((".." | "..=") expr)?
+expr    := expr ("+" | "-" | "*" | "/" | "%") expr | "-" expr | atom
+atom    := INT | IDENT | "(" expr ")"
 ```
 
 `bom { Part(value)? { field = value; ...; fitted = true|false; } ... }` is accepted **only in the BOM file**.
@@ -61,22 +70,37 @@ the same name are an error only when that name is used (qualify or import explic
 - `polarized = true`: this two-terminal may not go in a chain without naming its
   ends there (no guessing at a polarity). Needs `ends`.
 - Dir (pin type): `In Out Io Od Oe Tri Passive PowerIn PowerOut Nc Free Unspecified`.
-- `iface name : Iface = (...)`: positional `("TX+", "TX-")` follows the interface's signal
-  order; named `(scl = "SCL/OUT2", sda = "SDA/OUT1")`. Pin tokens may be pin names or numbers.
-  Use as `u.name` (whole bundle) or `u.name.signal`.
+- `iface name[N]? (: Iface)? = (...)`: untyped wire array (`iface a[4] = (2, 1, 4, 3);`),
+  flat or nested interface (`iface tx : DiffPair = ("TX+", "TX-");`), or array of interfaces
+  (`iface ck[2] : DiffPair = ((p = J1, n = J2), (p = J15, n = P12));`). Named targets may
+  index or dot into sub-signals (`dqs[0].p = A1`, `dq = (1, 2, 3, 4)`).
+  Use as `u.name`, `u.name.signal`, `u.name[i]`, `u.name[a..b]`, `u.name[a..=b]`, or gather `u.name[0, 1, 4, 5]`.
+- `u.PIN.pins`: exposes all physical pads of `u.PIN` (even when `pin VCC = 1, 2, 3 : PowerIn;` joins
+  them under `u.VCC`) as a wire array `net[N]`, for per-pad decoupling (`u.VCC.pins -- C(100nF) -- gnd;`
+  or `(u.VDD33.pins, u.VDDIO.pins) -- C(100nF) -- gnd;`).
+- `.join` on a wire array (`led.VDD.join`, `u.dm.join`) unions all wires of the array onto a single net
+  so it can connect directly to a scalar rail (`v3v3 ~ led.VDD.join;`).
+- `.chunks(K)` reshapes a length-`N` array (`N % K == 0`) into a 2D array `[N/K][K]`; `[.., ...]` slices
+  the inner dimension across every outer element (`fpga_dq.chunks(8)[.., 0, 1, 4, 5]`).
+- Field projection across interface/component arrays: `u.ck.p -- R(100) -- u.ck.n;` projects `.p` and
+  `.n` across `DiffPair[N]` to `net[N]`.
 
 ### interface
-A named ordered list of signals: `interface DiffPair { p; n; }`. Directions are
-documentation only (not checked). `std::iface` provides `DiffPair, I2c(scl,sda),
+A named ordered group of signals, signal arrays, and nested sub-interfaces:
+`interface Lane { dq[8]: Io; dqs[2]: DiffPair; }`. Circular nesting is rejected.
+Directions are documentation only (not checked). `std::iface` provides `DiffPair, I2c(scl,sda),
 Uart(tx,rx), Spi(sck,mosi,miso,cs), Swd(swdio,swclk), Usb2(dp,dm)`.
 
 ### module
-`module M(a, b, u: Part, x: Iface) { ... }`. Untyped port = net. `u: Part` = a component
-(its pins are reached as `u.PIN`, so straps/decoupling for a chip live in one module with
-one port). `x: Iface` = bundle. The top module is the one called `Root`, in the source file
-only: a file without it does not compile (`weft build --top MODULE` for another one). Its ports
-become hierarchical labels (interface ports: `<port>_<signal>`). A module no entry point reaches
-is dead code: warned, with the line of its definition.
+`module M(a, bus[8], ck[2]: DiffPair, u: Part, const r_top, const r_bot = 10k) { ... }`.
+Untyped port = net (`port[N]` = wire array, where `N` may depend on `const` parameters of the same
+module, e.g. `module Pull(lines[n], vcc, const n)`). `u: Part` = a component.
+`x: Iface` or `x[N]: Iface` (also `x: Iface[N]`) = bundle / array of bundles.
+`const name (= default)?` = compile-time scalar/integer value parameter (usable as a part/module
+value argument or in integer arithmetic `+ - * / %`).
+The top module is the one called `Root`, in the source file only (`Root` cannot require `const`
+parameters without defaults): its ports become hierarchical labels (`<port>_<signal>`, e.g.
+`dq_0`, `ck_0_p`). A module no entry point reaches is dead code: warned, with the line of its definition.
 
 Instantiation: `M(a, b)` or `inst = M(port = a, ...)`; positional or by port name, every port
 must be connected exactly once. A module instantiated several times is fine; its components
@@ -93,9 +117,14 @@ are reported once in diagnostics. Modules cannot appear inside a chain.
 | `a ~ b ~ c;` | nodes on the same net |
 | `a -- R(1k) -- b;` | parts in series; consecutive parts get an anonymous net (`_N1`) |
 | `a -- [C(1pF) -- GND] -- b;` | branch from the current node |
+| `a -- 23 * [C(100nF) -- GND];` | repeat shunt branch `N` times (`0 <= N <= 4096`) |
+| `a -- 2 * L(10nH) -- b;` | repeat two-terminal part `N` times in series (`1 <= N <= 4096`) |
+| `4 * Sub(a, b);` | repeat standalone module call `N` times (`0 <= N <= 4096`) |
+| `Sub(ck_arr, [v0, v1, v2]);` | vectorized module call: rank `+1` args broadcast `Sub` across `N` instances |
+| `led[3] = Ws2816a();` | component/module array (`led.DI`, `led.VDD.join`, `led[0..2].DO`, `nc led[2].DO`) |
 | `a -- x: R(1k) -- b;` | named part inside a chain (`x.1` etc. usable afterwards) |
 | `a -- LED("Y")[A, K] -- b;` | a two-terminal with its ends named: `A` on the left, `K` on the right |
-| `(a, b) ~ iface;` | tuple of nets matched by position to a bundle |
+| `(a, b[0..3]) ~ iface;` | tuple of nets / sub-bundles splatted in leaf order |
 
 - Elements of `~`/`--` are nodes: net, port, `u.PIN`, `u.3`, `u["D+"]`, single signal
   `u.i2c.scl`, bundle `u.i2c`.
@@ -185,7 +214,7 @@ scripts and build outputs (`target/<name>-<fingerprint>/`).
 ## Not implemented (in the draft spec only)
 
 `A + B` composition, field types / `?` optional / ranges / tolerances, `||` parallel,
-modules or 3+-pin parts in chains, `for`/`if`, `pub`, `net N "name" : power(..)`, `die/package`,
+modules or 3+-pin parts in chains, `for`/`if` control flow (use vectorial combinators and module broadcasting instead), `pub`, `net N "name" : power(..)`, `die/package`,
 `periph` / pinmux / `@` maps, `~?` and `.bonded`, interface roles/topologies/`require`,
 voltage and rating checks, `board { }`, `weft!` Rust macro, per-instance DNP (variants). If a design needs one
 of these, say so and propose the language change instead of working around it.

@@ -2,11 +2,11 @@
 ; their prefix when a theme lacks them). Patterns do not overlap, so the
 ; result does not depend on the editor's precedence rules.
 
-["use" "as" "part" "kicad" "pin" "pins" "iface" "interface" "module" "net" "nc" "bom"] @keyword
+["use" "as" "part" "kicad" "pin" "pins" "iface" "interface" "module" "const" "net" "nc" "bom"] @keyword
 
-["--" "~"] @operator
+["--" "~" ".." "..=" "+" "-" "*" "/" "%"] @operator
 (glob) @operator
-["=" ":" "::" "." "-"] @punctuation.delimiter
+["=" ":" "::" "."] @punctuation.delimiter
 ["," ";"] @punctuation.delimiter
 ["(" ")" "[" "]" "{" "}"] @punctuation.bracket
 
@@ -30,22 +30,25 @@
 (port type: (path (identifier) @type .))
 (bom_entry part: (path (identifier) @type .))
 
-; part bodies
+; part and interface bodies
 (direction) @constant
 (field_assignment name: (identifier) @property)
 (iface_declaration name: (identifier) @property)
 (iface_declaration type: (path (identifier) @type .))
-(signal_mapping signal: (identifier) @property)
+(signal_target signal: (identifier) @property)
 (signal_declaration name: (identifier) @property)
+(signal_declaration type: (path (identifier) @type .))
 (pin_name) @property
 
 ; statements
-(net_declaration name: (identifier) @variable)
+(net_item name: (identifier) @variable)
 (net_declaration type: (path (identifier) @type .))
+(repeat_element count: (identifier) @variable)
 (binding name: (identifier) @variable)
 (named_call name: (identifier) @variable)
 (named_call_ends name: (identifier) @variable)
 (call callee: (path (identifier) @constructor .))
 (named_argument name: (identifier) @property)
+(method_call method: (identifier) @function.method)
 (node base: (identifier) @variable)
 (node member: (identifier) @property)
