@@ -47,11 +47,12 @@ Two ways to use it:
 
 | path | what |
 |------|------|
-| `weft/` | Rust crate: the `weft` binary (cargo-like CLI) |
+| `weft/` | Rust crate (`lib.rs` + `main.rs`): the `weft` library and CLI binary |
 | `weft/src/main.rs` | CLI: `new`, `build`, `check`, `bom`, `ir`, `test`, `diff`, `import`, `lib`, `lsp` |
-| `weft/src/lex.rs` | lexer: Rust's token rules (`rustc_lexer`) → token trees; never gives up, reports every error |
+| `weft/src/diag.rs` | diagnostics: `Loc`, `Error`, `Fix`, `Result` |
+| `weft/src/lex.rs` | lexer: Rust's token rules (`rustc_lexer`) → token trees, `is_ident`; never gives up, reports every error |
 | `weft/src/parse.rs` | parser → AST, with error recovery (`parse_partial` for a file being edited); every name keeps where it is written (`Name`), calls and definitions where they end |
-| `weft/src/elab.rs` | parts, module flattening, net union-find, designators, IR JSON |
+| `weft/src/elab/` | elaboration split into `resolve.rs` (symbol table, composition), `nets.rs` (union-find), `mod.rs` (module/chain flattening), `identity.rs` (lock identities, designators), `erc.rs` (pin checks), `ir.rs` (`serde` IR JSON) |
 | `weft/src/compile.rs` | file loading, `use` resolution (incl. `use kicad::Lib`), top module choice |
 | `weft/src/manifest.rs` | `Weft.toml`, project sym-lib-table |
 | `weft/src/lock.rs` | `weft.lock`: designators kept stable across builds |
@@ -67,7 +68,7 @@ Two ways to use it:
 | `weft/src/lsp.rs` | `weft lsp`: language server protocol (diagnostics on unsaved buffers, requests) |
 | `weft/src/ide.rs` | completion (context from the text before the cursor); the names of the AST with their role, what each refers to and where it is declared; hover, go to definition. Meaning from `elab`'s name resolution |
 | `weft/src/nav.rs` | project-wide LSP features on `ide`'s names: references, checked rename (with weft.lock), signature help, symbols, inlay hints (designators, pin types, what each BOM entry matches) |
-| `weft/src/fixes.rs` | LSP code actions: the text edits behind quick fixes (a `use` for an undefined name, `bom.weft` entries for groups lacking a required field), from `parse::Fix` data that the errors carry |
+| `weft/src/fixes.rs` | LSP code actions: the text edits behind quick fixes (a `use` for an undefined name, `bom.weft` entries for groups lacking a required field), from `diag::Fix` data that the errors carry |
 | `editors/` | editor support: tree-sitter grammar, Zed extension (see `editors/README.md`) |
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
 | `tests/run.sh` | integration tests and mutations (see below) |
@@ -92,7 +93,7 @@ rebuilding `weft`.
 
 ```json
 {
-  "version": 0, "top": "UsbCPort",
+  "version": 0, "top": "Root",
   "ports": ["V3V3", "GND"],
   "components": [
     {"ref": "R1", "path": "Hd3ss3220Config/R(gnd,u.ADDR)", "part": "R", "lib_id": "Device:R",
@@ -134,8 +135,8 @@ rebuilding `weft`.
 ## Weft.toml
 
 See the doc comment in `weft/src/manifest.rs`. Keys: `[package]` name,
-source, top, symbols, out, ref_base; `[sheets]` module = file; `[libs]`; `[bom]` file, required, out;
-`[[test]]` name, reference, source, top, names, strict_pins, footprints.
+source, symbols, out, ref_base; `[sheets]` module = file; `[libs]`; `[bom]` file, required, out;
+`[[test]]` name, reference, source, names, strict_pins, footprints.
 
 ## weft.lock
 

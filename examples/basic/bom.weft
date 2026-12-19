@@ -1,6 +1,7 @@
-use kicad::Device::{R, L, C};
+use kicad::Device::{R, C, LED};
 
 bom {
-  C(1uF) {footprint = "Capacitor_SMD:C_0402_1005Metric"; }
-  L(1uH) { footprint = "Inductor_SMD:L_0402_1005Metric"; }
+  R   { footprint = "Resistor_SMD:R_0402_1005Metric"; }
+  C   { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+  LED { footprint = "LED_SMD:LED_0603_1608Metric"; }
 }

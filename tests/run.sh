@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Integration tests for weft.
 #
 # 1. Every project with a Weft.toml under examples/ runs `weft test`
@@ -49,7 +49,11 @@ fi
 for manifest in $(find "$root/examples" -name Weft.toml | sort); do
   dir=$(dirname "$manifest")
   name=${dir#"$root"/}
-  if (cd "$dir" && "$weft" test) > "$tmp/log" 2>&1; then ok "$name"; else bad "$name" "$tmp/log"; fi
+  if grep -q '^\[\[test\]\]' "$manifest"; then
+    if (cd "$dir" && "$weft" test) > "$tmp/log" 2>&1; then ok "$name"; else bad "$name" "$tmp/log"; fi
+  else
+    if (cd "$dir" && "$weft" check) > "$tmp/log" 2>&1; then ok "$name (check)"; else bad "$name (check)" "$tmp/log"; fi
+  fi
 done
 
 # ---- 2. mutations ----
@@ -175,7 +179,10 @@ for manifest in $(find "$root/examples" -name Weft.toml | sort); do
   rm -rf "$tmp/fresh"; cp -r "$(dirname "$dir")" "$tmp/fresh"
   copy="$tmp/fresh/$(basename "$dir")"
   grep -q '^\[sheets\]' "$manifest" && continue   # KiCad numbers sheets: no lock
-  (cd "$copy" && "$weft" check) > "$tmp/log" 2>&1
+  if ! (cd "$copy" && "$weft" check) > "$tmp/log" 2>&1; then
+    bad "$name: weft check failed" "$tmp/log"
+    continue
+  fi
   for f in weft.lock; do
     if [ -f "$dir/$f" ] && cmp -s "$dir/$f" "$copy/$f"; then
       ok "$name: $f up to date"
@@ -546,7 +553,10 @@ lock_case() {
   cp -r "$(dirname "$proj")"/. "$work/"
   local copy="$work/$(basename "$proj")"
   python3 -c "import sys; p=sys.argv[1]; s=open(p).read(); t=$expr; assert t != s, 'no change'; open(p,'w').write(t)" "$copy/$file" || { bad "lock: $name: the edit did not apply"; return; }
-  (cd "$copy" && "$weft" check) > "$tmp/log" 2>&1
+  if ! (cd "$copy" && "$weft" check) > "$tmp/log" 2>&1; then
+    bad "lock: $name (check failed)" "$tmp/log"
+    return
+  fi
   local got; got=$(diff "$proj/weft.lock" "$copy/weft.lock" | grep '^[<>]' | tr '\n' ';')
   if [ "$got" = "$want" ]; then ok "lock: $name"; else echo "got:  $got" >> "$tmp/log"; echo "want: $want" >> "$tmp/log"; bad "lock: $name" "$tmp/log"; fi
 }
@@ -579,8 +589,8 @@ else
 fi
 # symbol UUIDs follow identity: reordering the source changes nothing
 python3 -c "import sys; p=sys.argv[1]; s=open(p).read(); a='  VOUT -- [C0805(22uF) -- GND] -- C0805(22uF) -- GND;\n'; b='  u.VBST -- C(100nF) -- u.SW;\n'; assert a in s and b in s; open(p,'w').write(s.replace(b, '').replace(a, a + b))" "$tmp/sheets/dcdc/dcdc.weft"
-(cd "$tmp/sheets/dcdc" && "$weft" build) > "$tmp/log" 2>&1
-if diff <(grep -A12 '(symbol$' "$ex/board/dcdc.kicad_sch" | grep -o 'uuid "[^"]*"' | sort) \
+if (cd "$tmp/sheets/dcdc" && "$weft" build) > "$tmp/log" 2>&1 &&
+   diff <(grep -A12 '(symbol$' "$ex/board/dcdc.kicad_sch" | grep -o 'uuid "[^"]*"' | sort) \
         <(grep -A12 '(symbol$' "$sheet" | grep -o 'uuid "[^"]*"' | sort) >> "$tmp/log"; then
   ok "sheets: symbol UUIDs survive reordering"
 else
@@ -689,9 +699,9 @@ fi
 # usb_c: nets without a declared name are named after the outermost pin
 # reference (`j.tx1` -> j.tx1_p, j.tx1_n), also through a component port
 # (`u` in Hd3ss3220Config is `mux`); never after a submodule's port.
-(cd "$root/examples/usb_c" && "$weft" build -o "$tmp/names.kicad_sch") > "$tmp/log" 2>&1
-grep -o '(label "[^"]*"' "$tmp/names.kicad_sch" | sort -u > "$tmp/names"
-if grep -q '"j.tx1_p"' "$tmp/names" && grep -q '"j.CC1"' "$tmp/names" && grep -q '"mux.DIR"' "$tmp/names" \
+if (cd "$root/examples/usb_c" && "$weft" build -o "$tmp/names.kicad_sch") > "$tmp/log" 2>&1 &&
+   grep -o '(label "[^"]*"' "$tmp/names.kicad_sch" | sort -u > "$tmp/names" &&
+   grep -q '"j.tx1_p"' "$tmp/names" && grep -q '"j.CC1"' "$tmp/names" && grep -q '"mux.DIR"' "$tmp/names" \
    && ! grep -q '#\|"_N' "$tmp/names"; then
   ok "net names: from the outermost pin reference"
 else

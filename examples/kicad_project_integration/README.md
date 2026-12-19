@@ -55,7 +55,7 @@ Notes:
   KiCad creates for a new sheet, is fine).
 - The generated files embed their symbols, so the KiCad project needs no weft
   library.
-- Without `top` or `out` in `Weft.toml`, a project with `[sheets]` builds no
+- Without `out` in `Weft.toml`, a project with `[sheets]` builds no
   top schematic; `weft bom` refers you to KiCad.
 - ERC on the root reports `VIN` and `GND` of the regulators as power inputs
   not driven: the supply comes from a connector, and the root has no
