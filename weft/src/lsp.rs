@@ -420,13 +420,14 @@ impl Server {
                 documentation: None,
             })
             .collect();
+        let active = s.active.map(|a| a as u32);
         let info = SignatureInformation {
             label: s.label,
             documentation: s.doc.map(|d| Documentation::MarkupContent(MarkupContent { kind: MarkupKind::Markdown, value: d })),
             parameters: Some(params),
-            active_parameter: Some(s.active as u32),
+            active_parameter: active,
         };
-        Some(SignatureHelp { signatures: vec![info], active_signature: Some(0), active_parameter: Some(s.active as u32) })
+        Some(SignatureHelp { signatures: vec![info], active_signature: Some(0), active_parameter: active })
     }
 
     fn document_symbols(&mut self, p: DocumentSymbolParams) -> Option<DocumentSymbolResponse> {

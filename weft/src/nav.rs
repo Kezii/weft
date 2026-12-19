@@ -39,6 +39,12 @@ pub fn generated(p: &Path) -> bool {
 /// Loads the project from its main source (else the file alone), with the
 /// editor's buffers, and calls `f` with the index of ctx's file.
 fn with_project<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile], usize) -> R) -> Option<R> {
+    if let Some(files) = ctx.loaded
+        && let Some(fi) = files.iter().position(|f| f.canon == ctx.path)
+        && let Ok(defs) = elab::collect(files)
+    {
+        return Some(f(&defs, files, fi));
+    }
     let mut starts: Vec<PathBuf> = ctx.main.iter().cloned().collect();
     starts.push(ctx.path.to_path_buf());
     let mut overlays = vec![ctx.opts.overlay.clone()];
@@ -57,7 +63,7 @@ fn with_project<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile], usize) -> R) 
                 ..Default::default()
             };
             let Ok(files) = compile::load(start, &opts) else { continue };
-            let Some(fi) = files.iter().position(|f| canon(&f.path) == ctx.path) else { continue };
+            let Some(fi) = files.iter().position(|f| f.canon == ctx.path) else { continue };
             let Ok(defs) = elab::collect(&files) else { continue };
             return Some(f(&defs, &files, fi));
         }
@@ -79,8 +85,44 @@ pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
     let o = ide::name_at(&items, ctx.text, ctx.line, ctx.col)?;
     with_project(ctx, |defs, files, fi| {
         let decl = ide::declaration(&ide::resolve(&o, defs, files, fi)?, defs, files, fi)?;
-        let def = ide::place(files, decl.0, decl.1.as_ref());
+        let target_def = ide::place(files, decl.0, decl.1.as_ref());
         let mut texts: HashMap<PathBuf, (String, crate::diag::LineIndex)> = HashMap::new();
+
+        // A file-local `use ... as Alias` is scoped to this file (and can be
+        // renamed even when its target lives in a generated library).
+        let is_alias_occ = |x: &ide::Occ| matches!(x.role, Role::UseAlias(..) | Role::Path(_, 0, _));
+        let local_item = items.iter().any(|it| match it {
+            Item::Part(p) => p.name == o.name.text,
+            Item::Interface(i) => i.name == o.name.text,
+            Item::Module(m) => m.name == o.name.text,
+            Item::Use { .. } | Item::Bom(_) => false,
+        });
+        if is_alias_occ(&o)
+            && !local_item
+            && let Some(alias_name) = ide::alias_decl(&items, &o.name.text)
+        {
+            let path = ide::file_path(files, fi);
+            let def = ide::place(files, fi, Some(alias_name));
+            let (src, idx) = file_text(&mut texts, ctx, &path);
+            let at_def = span_in(&path, alias_name, src, idx);
+            let mut spans: Vec<Span> = ide::names(&items)
+                .iter()
+                .filter(|x| x.name.text == o.name.text && is_alias_occ(x))
+                .filter(|x| {
+                    let d = ide::resolve(x, defs, files, fi).and_then(|t| ide::declaration(&t, defs, files, fi));
+                    d.is_some_and(|(f, n)| ide::place(files, f, n.as_ref()) == target_def)
+                })
+                .map(|x| span_in(&path, x.name, src, idx))
+                .collect();
+            spans.sort_by_key(|s| (s.line, s.s));
+            spans.retain(|x| include_decl || *x != at_def);
+            if include_decl && !spans.contains(&at_def) {
+                spans.insert(0, at_def);
+            }
+            return Some(Refs { def, name: o.name.text.clone(), spans });
+        }
+
+        let def = target_def;
         let mut spans = Vec::new();
         for i in 0..files.len() {
             let path = ide::file_path(files, i);
@@ -298,16 +340,15 @@ pub struct Signature {
     pub label: String,
     /// Parameters as (start, end) in characters of the label.
     pub params: Vec<(usize, usize)>,
-    pub active: usize,
+    pub active: Option<usize>,
     pub doc: Option<String>,
 }
 
-/// Inside `Module(...)` or `Part(...)`: the ports or the fields, with the one
-/// being written.
+/// Inside `Module(...)` or `Part(...)` (single- or multi-line): the ports or
+/// the fields, with the one being written.
 pub fn signature(ctx: &Ctx) -> Option<Signature> {
-    let pre = ide::prefix(ctx);
-    let (callee, open) = ide::open_call_at(&pre)?;
-    let args: Vec<char> = pre.chars().skip(open + 1).collect();
+    let (callee, args_str) = ide::open_call_context(ctx)?;
+    let args: Vec<char> = args_str.chars().collect();
     // top-level commas before the cursor, and the argument being written
     let (mut depth, mut commas, mut start, mut quoted) = (0i32, 0usize, 0usize, false);
     for (i, &c) in args.iter().enumerate() {
@@ -361,16 +402,10 @@ pub fn signature(ctx: &Ctx) -> Option<Signature> {
         label.push(')');
         let word = |p: &String| p.split([':', ' ']).next().unwrap_or("").to_string();
         let active = match &named {
-            Some(n) => params.iter().position(|p| word(p) == *n).unwrap_or(params.len()),
+            Some(n) => params.iter().position(|p| word(p) == *n),
             // a part takes one positional argument, its value
-            None if kind == Kind::Part => {
-                if commas == 0 {
-                    0
-                } else {
-                    params.len()
-                }
-            }
-            None => commas,
+            None if kind == Kind::Part => (commas == 0).then_some(0),
+            None => (commas < params.len()).then_some(commas),
         };
         Some(Signature { label, params: offsets, active, doc })
     })
@@ -452,15 +487,6 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
                 for (p, t) in &m.ports {
                     s.children.push(sym(p, SymKind::Port, t.as_ref().map(|t| t.join("::"))));
                 }
-                fn chain<'a>(c: &'a parse::Chain, out: &mut Vec<(&'a Name, String, SymKind)>) {
-                    for e in &c.elems {
-                        match e {
-                            Elem::Call(Some(n), call) => out.push((n, call.callee.join("::"), SymKind::Component)),
-                            Elem::Branch(b) => chain(b, out),
-                            _ => {}
-                        }
-                    }
-                }
                 let mut named: Vec<(&Name, String, SymKind)> = Vec::new();
                 for st in &m.body {
                     match st {
@@ -469,7 +495,11 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
                             named.extend(names.iter().map(|n| (n, ty.clone(), SymKind::Net)));
                         }
                         Stmt::Bind(n, call, _) => named.push((n, call.callee.join("::"), SymKind::Component)),
-                        Stmt::Chain(c) => chain(c, &mut named),
+                        Stmt::Chain(c) => c.walk(&mut |e| {
+                            if let Elem::Call(Some(n), call) = e {
+                                named.push((n, call.callee.join("::"), SymKind::Component));
+                            }
+                        }),
                         Stmt::Nc(_) => {}
                     }
                 }

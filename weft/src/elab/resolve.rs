@@ -255,13 +255,13 @@ impl<'a> Defs<'a> {
                 continue;
             }
             let Some(m) = self.modules.get(&id) else { continue };
-            for call in module_calls(&m.body) {
+            m.for_each_call(|_, call| {
                 if let Ok((to, Kind::Module)) = self.resolve(id.0, &call.callee, &call.loc)
                     && !live.contains(&to)
                 {
                     queue.push(to);
                 }
-            }
+            });
         }
         let mut dead: Vec<&'a ModuleDef> = Vec::new();
         for (id, m) in &self.modules {
@@ -361,29 +361,6 @@ impl<'a> Defs<'a> {
             })
             .collect()
     }
-}
-
-/// The calls a module body makes, parts and modules alike: which of the two a
-/// call names is decided by resolution.
-fn module_calls(body: &[Stmt]) -> Vec<&Call> {
-    fn chain<'a>(ch: &'a Chain, out: &mut Vec<&'a Call>) {
-        for e in &ch.elems {
-            match e {
-                Elem::Call(_, c) => out.push(c),
-                Elem::Branch(b) => chain(b, out),
-                Elem::Node(_) | Elem::Tuple(..) => {}
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for st in body {
-        match st {
-            Stmt::Bind(_, c, _) => out.push(c),
-            Stmt::Chain(ch) => chain(ch, &mut out),
-            Stmt::Net(..) | Stmt::Nc(..) => {}
-        }
-    }
-    out
 }
 
 pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {

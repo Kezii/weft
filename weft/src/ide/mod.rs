@@ -1,0 +1,229 @@
+//! Completion, hover and go to definition, for the language server (`lsp.rs`
+//! speaks the protocol, this module knows the language).
+//!
+//! Layout:
+//! - `scan.rs`     — cursor/text scanners (comments, strings, multi-line calls, member chains)
+//! - `resolve.rs`  — AST name extraction, local typing, and semantic resolution
+//! - `complete.rs` — context-aware completion providers
+//! - `hover.rs`    — hover markdown, BOM field lookup, and go-to-definition
+
+mod complete;
+mod hover;
+mod resolve;
+mod scan;
+
+pub use complete::complete;
+pub(crate) use hover::module_signature;
+pub use hover::{Place, definition, hover};
+pub(crate) use resolve::{
+    Local, Occ, Role, alias_decl, declaration, file_path, module_locals, module_names, name_at, names, parse, place, resolve,
+};
+pub(crate) use scan::{file_items, open_call_context};
+
+use crate::compile::{self, Options};
+use crate::elab::{self, Defs, Part, SourceFile};
+use std::path::{Path, PathBuf};
+
+pub(crate) use crate::lex::is_ident;
+
+pub struct Ctx<'a> {
+    /// Canonical path of the file.
+    pub path: &'a Path,
+    pub text: &'a str,
+    /// Cursor: line (0-based) and column in characters.
+    pub line: usize,
+    pub col: usize,
+    /// Project libraries and the editor's buffers.
+    pub opts: &'a Options,
+    /// The last text of this file that loaded, if any.
+    pub last_good: Option<&'a str>,
+    /// The project's main source, if any.
+    pub main: Option<PathBuf>,
+    /// Cached loaded project files from the current LSP generation, if fresh.
+    pub loaded: Option<&'a [SourceFile]>,
+    /// Cached elaborated designs from the current LSP generation, if fresh.
+    pub designs: Option<&'a [elab::Design]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CKind {
+    Keyword,
+    Module,
+    Part,
+    Interface,
+    Namespace,
+    Net,
+    Field,
+    Pin,
+    File,
+    Footprint,
+}
+
+pub struct CItem {
+    pub label: String,
+    pub kind: CKind,
+    pub detail: Option<String>,
+    /// Text to insert instead of the label.
+    pub insert: Option<String>,
+    /// Replace from this column (characters) to the cursor, instead of the
+    /// editor's idea of the current word (for `:` in footprints, `["D+"]`).
+    pub replace_from: Option<usize>,
+    /// Text the editor matches against what was typed in the replaced range.
+    pub filter: Option<String>,
+}
+
+impl CItem {
+    pub(crate) fn new(label: impl Into<String>, kind: CKind) -> Self {
+        CItem { label: label.into(), kind, detail: None, insert: None, replace_from: None, filter: None }
+    }
+    pub(crate) fn detail(mut self, d: impl Into<String>) -> Self {
+        self.detail = Some(d.into());
+        self
+    }
+    pub(crate) fn insert(mut self, t: impl Into<String>) -> Self {
+        self.insert = Some(t.into());
+        self
+    }
+    pub(crate) fn replace_from(mut self, c: usize) -> Self {
+        self.replace_from = Some(c);
+        self
+    }
+}
+
+pub struct Completion {
+    pub items: Vec<CItem>,
+    /// The list was cut: the editor should ask again as the user types.
+    pub incomplete: bool,
+}
+
+/// Footprints ("Lib:Name"), built once by the server.
+pub type Footprints = Vec<String>;
+
+/// Loads the file (reusing the cached project snapshot when `reuse_loaded` is
+/// true and `ctx.path` is in it; otherwise blanking the cursor line or falling
+/// back to `last_good`) and calls `f` with `(defs, files, fi)` where `fi` is
+/// the index of `ctx.path`.
+pub(crate) fn with_defs_at<R>(ctx: &Ctx, reuse_loaded: bool, f: impl FnOnce(&Defs, &[SourceFile], usize) -> R) -> Option<R> {
+    if reuse_loaded
+        && let Some(files) = ctx.loaded
+        && let Some(fi) = (0..files.len()).find(|&i| file_path(files, i) == ctx.path)
+        && let Ok(defs) = elab::collect(files)
+    {
+        return Some(f(&defs, files, fi));
+    }
+    let blank: String = ctx.text.lines().enumerate().map(|(i, l)| if i == ctx.line { "" } else { l }).collect::<Vec<_>>().join("\n");
+    let mut texts = vec![blank];
+    if let Some(g) = ctx.last_good {
+        texts.push(g.to_string());
+    }
+    for t in texts {
+        let mut overlay = ctx.opts.overlay.clone();
+        overlay.insert(ctx.path.to_path_buf(), t);
+        let opts = Options { libs: ctx.opts.libs.clone(), cache: ctx.opts.cache.clone(), overlay, ..Default::default() };
+        let Ok(files) = compile::load(ctx.path, &opts) else { continue };
+        let Ok(defs) = elab::collect(&files) else { continue };
+        return Some(f(&defs, &files, 0));
+    }
+    None
+}
+
+/// Loads the file (cursor line blanked, else the last good text) and calls
+/// `f` with the resolved definitions; file 0 is this file.
+pub(crate) fn with_defs<R>(ctx: &Ctx, f: impl FnOnce(&Defs, &[SourceFile]) -> R) -> Option<R> {
+    with_defs_at(ctx, false, |defs, files, _| f(defs, files))
+}
+
+/// Pins grouped by name: (label, numbers, direction).
+pub(crate) fn pin_groups(p: &Part) -> Vec<(String, Vec<String>, String)> {
+    let mut v: Vec<(String, Vec<String>, String)> = Vec::new();
+    for pin in &p.pins {
+        let label = pin.name.clone().unwrap_or_else(|| pin.number.clone());
+        match v.iter_mut().find(|(l, ..)| *l == label) {
+            Some(g) => g.1.push(pin.number.clone()),
+            None => v.push((label, vec![pin.number.clone()], pin.dir.clone())),
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nav;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_project(files: &[(&str, &str)]) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("weft_ide_test_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in files {
+            let p = dir.join(name);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, body).unwrap();
+        }
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn as_alias_hover_goto_references_and_rename() {
+        let dir = tmp_project(&[
+            (
+                "lib.weft",
+                "part R = kicad \"Device:R\" {\n  pins 1, 2 : Passive;\n}\npart D = kicad \"Device:LED\" {\n  pin A = 2 : Passive;\n  pin K = 1 : Passive;\n  ends = (A, K);\n  polarized = true;\n}\n",
+            ),
+            ("main.weft", "use lib::R as Res;\nuse lib as L;\nmodule Root(a, b) {\n  a -- Res(10k) -- L::D(\"RED\")[A, K] -- b;\n}\n"),
+        ]);
+        let main = dir.join("main.weft");
+        let text = std::fs::read_to_string(&main).unwrap();
+        let mut overlay = HashMap::new();
+        overlay.insert(main.clone(), text.clone());
+        let opts = Options { overlay, ..Default::default() };
+        let loaded = compile::load(&main, &opts).unwrap();
+        let mk = |line, col| Ctx {
+            path: &main,
+            text: &text,
+            line,
+            col,
+            opts: &opts,
+            last_good: None,
+            main: Some(main.clone()),
+            loaded: Some(&loaded),
+            designs: None,
+        };
+
+        // Hover & goto-definition on `as Res` (line 0, col 15) and `Res(10k)` (line 3, col 8)
+        let h_alias = hover(&mk(0, 15)).expect("hover on `as Res`");
+        assert!(h_alias.contains("Device:R"), "got: {h_alias}");
+        let def_alias = definition(&mk(0, 15)).expect("goto on `as Res`");
+        assert_eq!(def_alias.path, dir.join("lib.weft"));
+        assert_eq!(def_alias.line, 0);
+
+        // Hover on namespace alias `as L` (line 1, col 11)
+        let h_ns = hover(&mk(1, 11)).expect("hover on `as L`");
+        assert!(h_ns.contains("namespace `lib`"), "got: {h_ns}");
+
+        // Hover on pin inside call ends `[A, K]` (line 3, col 31 -> `A`)
+        let h_end = hover(&mk(3, 31)).expect("hover on call end `A`");
+        assert!(h_end.contains("pin 2 of `D`"), "got: {h_end}");
+
+        // References & rename of `Res` stays local to main.weft (both `as Res` and `Res(10k)`)
+        let refs = nav::references(&mk(3, 8), true).expect("refs on Res");
+        assert_eq!(refs.spans.len(), 2);
+        assert!(refs.spans.iter().all(|s| s.path == main));
+        let edits = nav::rename(&mk(3, 8), "Resistor").expect("rename alias Res");
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, main);
+
+        // References & rename of namespace alias `L`
+        let ns_refs = nav::references(&mk(1, 11), true).expect("refs on L");
+        assert_eq!(ns_refs.spans.len(), 2);
+        let ns_edits = nav::rename(&mk(1, 11), "Parts").expect("rename namespace alias L");
+        assert_eq!(ns_edits.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

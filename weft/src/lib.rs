@@ -1,5 +1,6 @@
 //! weft — electrical schematics as code, compiled to KiCad.
 
+pub mod ast;
 pub mod bom;
 pub mod compile;
 pub mod diag;
