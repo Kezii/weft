@@ -171,7 +171,8 @@ fn describe_member(defs: &Defs, locals: &BTreeMap<String, Local>, segs: &[String
             if let Some(i) = p.ifaces.iter().find(|i| i.name == name) {
                 let f = defs.iface(&i.iface)?;
                 let map: Vec<String> = f.signals.iter().zip(&i.pins).map(|(s, pin)| format!("`{s}` = `{pin}`")).collect();
-                return Some(format!("`{}.{name}`: {} of `{}`\n\n{}", segs[0], f.name, p.name, map.join(" · ")));
+                let owner = if segs[0].is_empty() { String::new() } else { format!("{}.", segs[0]) };
+                return Some(format!("`{owner}{name}`: {} of `{}`\n\n{}", f.name, p.name, map.join(" · ")));
             }
             let g = pin_groups(&p).into_iter().find(|(l, nums, _)| l == name || nums.iter().any(|n| n == name))?;
             let owner = if segs[0].is_empty() { String::new() } else { format!("{}.", segs[0]) };

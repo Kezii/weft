@@ -16,7 +16,7 @@ pub use complete::complete;
 pub(crate) use hover::module_signature;
 pub use hover::{Place, definition, hover};
 pub(crate) use resolve::{
-    Local, Occ, Role, alias_decl, declaration, file_path, module_locals, module_names, name_at, names, parse, place, resolve,
+    Local, Occ, Role, Target, alias_decl, declaration, file_path, module_locals, module_names, name_at, names, parse, place, resolve,
 };
 pub(crate) use scan::{file_items, open_call_context};
 
@@ -224,6 +224,36 @@ mod tests {
         let ns_edits = nav::rename(&mk(1, 11), "Parts").expect("rename namespace alias L");
         assert_eq!(ns_edits.len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_value_ident_is_not_local_net_and_bad_use_does_not_brick_ide() {
+        let dir = tmp_project(&[
+            ("lib.weft", "part LED = kicad \"Device:LED\" {\n  pins 1, 2 : Passive;\n}\n"),
+            ("main.weft", "use lib::{LED, Typo};\nmodule Root(a, b) {\n  a -- LED(RED) -- b;\n}\n"),
+        ]);
+        let main = dir.join("main.weft");
+        let text = std::fs::read_to_string(&main).unwrap();
+        let mut overlay = HashMap::new();
+        overlay.insert(main.clone(), text.clone());
+        let opts = Options { overlay, ..Default::default() };
+        let loaded = compile::load(&main, &opts).unwrap();
+        let mk = |line, col| Ctx {
+            path: &main,
+            text: &text,
+            line,
+            col,
+            opts: &opts,
+            last_good: None,
+            main: Some(main.clone()),
+            loaded: Some(&loaded),
+            designs: None,
+        };
+        // Even with `Typo` in `use lib::{LED, Typo};`, hover on `LED` still works
+        assert!(hover(&mk(2, 8)).is_some_and(|h| h.contains("Device:LED")));
+        // Bare identifier `RED` inside `LED(RED)` must NOT hover as a net
+        assert!(hover(&mk(2, 12)).is_none(), "part value arg must not be treated as a net");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

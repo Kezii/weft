@@ -14,14 +14,20 @@ pub struct Name {
 }
 
 impl Name {
-    /// Exact byte span of the name text (inside `"..."` when quoted, so escapes
-    /// like `\"` never drift out of sync with the source).
-    pub fn inner_span(&self) -> Span {
+    /// Exact byte span of the name text inside `src` (stripping quotes only
+    /// when actually present, so unterminated UTF-8 strings never split a char).
+    pub fn inner_span_in(&self, src: &str) -> Span {
         let s = self.loc.span;
         if s.is_empty() {
             return s;
         }
-        if self.quoted && s.end >= s.start + 2 { Span { start: s.start + 1, end: s.end - 1 } } else { s }
+        if !self.quoted {
+            return s;
+        }
+        let bytes = src.as_bytes();
+        let start = if bytes.get(s.start as usize) == Some(&b'"') { s.start + 1 } else { s.start };
+        let end = if s.end > start && bytes.get((s.end - 1) as usize) == Some(&b'"') { s.end - 1 } else { s.end };
+        Span { start, end: end.max(start) }
     }
 
     /// Columns (0-based, in characters) of the text, without the quotes.
@@ -32,7 +38,7 @@ impl Name {
 
     /// Exact 0-based `(start_col, end_col)` in characters using the real byte span.
     pub fn span_in(&self, src: &str, idx: &LineIndex) -> (usize, usize) {
-        let inner = self.inner_span();
+        let inner = self.inner_span_in(src);
         if !inner.is_empty() {
             let (_, sc) = idx.line_col(src, inner.start);
             let (_, ec) = idx.line_col(src, inner.end);
@@ -342,21 +348,37 @@ impl ModuleDef {
         }
     }
 
-    /// Visits every `Node` referenced anywhere in the module body (chains,
-    /// tuples, `nc`, and call arguments).
-    pub fn for_each_node<'a>(&'a self, mut f: impl FnMut(&'a Node)) {
+    /// Visits every `Node` referenced in the module body, descending into a
+    /// call's arguments only when `include_call_args(call)` is true.
+    pub fn for_each_node_where<'a>(&'a self, mut include_call_args: impl FnMut(&'a Call) -> bool, mut f: impl FnMut(&'a Node)) {
         for st in &self.body {
             match st {
                 Stmt::Nc(ns) => ns.iter().for_each(&mut f),
-                Stmt::Bind(_, c, _) => c.for_each_arg_node(&mut f),
+                Stmt::Bind(_, c, _) if include_call_args(c) => c.for_each_arg_node(&mut f),
                 Stmt::Chain(ch) => ch.walk(&mut |e| match e {
                     Elem::Node(n) => f(n),
                     Elem::Tuple(ns, _) => ns.iter().for_each(&mut f),
-                    Elem::Call(_, c) => c.for_each_arg_node(&mut f),
-                    Elem::Branch(_) => unreachable!(),
+                    Elem::Call(_, c) if include_call_args(c) => c.for_each_arg_node(&mut f),
+                    Elem::Call(..) | Elem::Branch(_) => {}
                 }),
-                Stmt::Net(..) => {}
+                Stmt::Net(..) | Stmt::Bind(..) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diag::Loc;
+
+    #[test]
+    fn unterminated_utf8_quoted_name_span_never_splits_char() {
+        let src = "part \"Ω\n";
+        let loc = Loc::new("t.weft".into(), 1, 6, Span { start: 5, end: 9 });
+        let n = Name { text: "Ω".into(), loc, quoted: true };
+        let idx = LineIndex::new(src);
+        let (sc, ec) = n.span_in(src, &idx);
+        assert_eq!((sc, ec), (6, 7));
     }
 }

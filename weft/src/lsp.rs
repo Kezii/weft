@@ -682,7 +682,7 @@ impl Server {
         if main == path {
             return true;
         }
-        if let Some(s) = self.snapshot.as_ref().filter(|s| s.generation == self.generation && s.main == main) {
+        if let Some(s) = self.snapshot.as_ref().filter(|s| s.generation == self.generation && s.main == main && !s.files.is_empty()) {
             return s.seen.iter().any(|p| p == path);
         }
         compile::load(main, opts).is_ok_and(|files| {

@@ -40,7 +40,9 @@ pub fn read(cfg: &Config) -> Result<Vec<(String, String)>, Error> {
                 if r.is_empty() || k.is_empty() {
                     return Err(Error::bare(format!("{file}:{}: expected `<designator> <identity>`", i + 1)));
                 }
-                if seen_refs.insert(r.to_string()) && seen_keys.insert(k.to_string()) {
+                if !seen_refs.contains(r) && !seen_keys.contains(k) {
+                    seen_refs.insert(r.to_string());
+                    seen_keys.insert(k.to_string());
                     out.push((r.to_string(), k.to_string()));
                 }
             }
@@ -106,10 +108,11 @@ mod tests {
     #[test]
     fn read_deduplicates_and_rejects_empty_identity() {
         let p = tmp_lock("dedup");
-        std::fs::write(&p, "# comment\nR1 R(A,B)\nR1 R(A,B)\nR2 R(A,B)\nR3 R(C,D)\n").unwrap();
+        std::fs::write(&p, "# comment\nR1 R(A,B)\nR1 R(A,B)\nR2 R(A,B)\nR2 R(C,D)\n").unwrap();
         let cfg = Config { path: p.clone(), write: false };
         let entries = read(&cfg).unwrap();
-        assert_eq!(entries, vec![("R1".into(), "R(A,B)".into()), ("R3".into(), "R(C,D)".into())]);
+        // Line 3 (`R2 R(A,B)`) is skipped for duplicate key without poisoning `R2` for line 4
+        assert_eq!(entries, vec![("R1".into(), "R(A,B)".into()), ("R2".into(), "R(C,D)".into())]);
 
         std::fs::write(&p, "R1   \n").unwrap();
         assert!(read(&cfg).is_err());

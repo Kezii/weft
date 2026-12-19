@@ -84,22 +84,31 @@ pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
     let items = ide::parse(ctx.path, ctx.text);
     let o = ide::name_at(&items, ctx.text, ctx.line, ctx.col)?;
     with_project(ctx, |defs, files, fi| {
-        let decl = ide::declaration(&ide::resolve(&o, defs, files, fi)?, defs, files, fi)?;
+        // A file-local `use ... as Alias` is scoped to this file (and can be
+        // renamed even when its target lives in a generated library). Namespace
+        // aliases (`use a as X;`) and item aliases (`use a::Foo as X;`) occupy
+        // separate lookup tables, so match on `is_ns`.
+        let target = ide::resolve(&o, defs, files, fi)?;
+        let decl = ide::declaration(&target, defs, files, fi)?;
         let target_def = ide::place(files, decl.0, decl.1.as_ref());
         let mut texts: HashMap<PathBuf, (String, crate::diag::LineIndex)> = HashMap::new();
 
-        // A file-local `use ... as Alias` is scoped to this file (and can be
-        // renamed even when its target lives in a generated library).
-        let is_alias_occ = |x: &ide::Occ| matches!(x.role, Role::UseAlias(..) | Role::Path(_, 0, _));
-        let local_item = items.iter().any(|it| match it {
-            Item::Part(p) => p.name == o.name.text,
-            Item::Interface(i) => i.name == o.name.text,
-            Item::Module(m) => m.name == o.name.text,
-            Item::Use { .. } | Item::Bom(_) => false,
-        });
-        if is_alias_occ(&o)
+        let is_ns_target = matches!(target, ide::Target::File(_));
+        let is_alias_occ = |x: &ide::Occ, is_ns: bool| match x.role {
+            Role::UseAlias(..) => true,
+            Role::Path(p, 0, _) => (p.len() > 1) == is_ns,
+            _ => false,
+        };
+        let local_item = !is_ns_target
+            && items.iter().any(|it| match it {
+                Item::Part(p) => p.name == o.name.text,
+                Item::Interface(i) => i.name == o.name.text,
+                Item::Module(m) => m.name == o.name.text,
+                Item::Use { .. } | Item::Bom(_) => false,
+            });
+        if is_alias_occ(&o, is_ns_target)
             && !local_item
-            && let Some(alias_name) = ide::alias_decl(&items, &o.name.text)
+            && let Some(alias_name) = ide::alias_decl(&items, files, &o.name.text, is_ns_target)
         {
             let path = ide::file_path(files, fi);
             let def = ide::place(files, fi, Some(alias_name));
@@ -107,7 +116,7 @@ pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
             let at_def = span_in(&path, alias_name, src, idx);
             let mut spans: Vec<Span> = ide::names(&items)
                 .iter()
-                .filter(|x| x.name.text == o.name.text && is_alias_occ(x))
+                .filter(|x| x.name.text == o.name.text && is_alias_occ(x, is_ns_target))
                 .filter(|x| {
                     let d = ide::resolve(x, defs, files, fi).and_then(|t| ide::declaration(&t, defs, files, fi));
                     d.is_some_and(|(f, n)| ide::place(files, f, n.as_ref()) == target_def)
@@ -350,10 +359,16 @@ pub fn signature(ctx: &Ctx) -> Option<Signature> {
     let (callee, args_str) = ide::open_call_context(ctx)?;
     let args: Vec<char> = args_str.chars().collect();
     // top-level commas before the cursor, and the argument being written
-    let (mut depth, mut commas, mut start, mut quoted) = (0i32, 0usize, 0usize, false);
+    let (mut depth, mut commas, mut start, mut quoted, mut escape) = (0i32, 0usize, 0usize, false, false);
     for (i, &c) in args.iter().enumerate() {
+        if escape {
+            escape = false;
+            continue;
+        }
         match c {
+            '\\' if quoted => escape = true,
             '"' => quoted = !quoted,
+            '\n' => quoted = false,
             _ if quoted => {}
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
@@ -662,10 +677,11 @@ pub fn member_types(ctx: &Ctx) -> Vec<Hint> {
                     None => p.pins.iter().find(|x| x.name.as_ref() == Some(member) || x.number == *member).map(|x| x.dir.clone()),
                 };
                 if let Some(l) = label {
-                    // after `.name`, or after `["name"]` (using real byte spans)
+                    // after `.name`, or after `["name"]` on the same line (using real byte spans)
                     let col = if o.name.quoted && !o.name.loc.span.is_empty() {
                         let after = o.name.loc.span.end as usize;
-                        let close_br = ctx.text.get(after..).and_then(|s| s.find(']')).map_or(after, |i| after + i + 1);
+                        let line_rest = ctx.text.get(after..).map_or("", |s| s.split('\n').next().unwrap_or(""));
+                        let close_br = line_rest.find(']').map_or(after, |i| after + i + 1);
                         idx.line_col(ctx.text, close_br as u32).1
                     } else {
                         o.name.span_in(ctx.text, &idx).1 + if o.name.quoted { 2 } else { 0 }

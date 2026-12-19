@@ -267,6 +267,9 @@ fn run(mut args: Args) -> Result<bool, Error> {
             match args.pos() {
                 Some(src) => {
                     args.done()?;
+                    if locked {
+                        return Err(Error::bare("`--locked` only applies to a project build (with Weft.toml and weft.lock)"));
+                    }
                     let out = PathBuf::from(out.ok_or_else(|| Error::bare("weft build FILE.weft: missing -o OUT.kicad_sch"))?);
                     let work = home::home().join("target").join("standalone");
                     build(&Build {
@@ -283,11 +286,17 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 }
                 None => {
                     args.done()?;
+                    if locked && top.is_some() {
+                        return Err(Error::bare("`--locked` cannot be combined with `--top`"));
+                    }
                     let p = Project::find()?;
                     let mut symbols = p.symbol_sources()?;
                     symbols.extend(syms);
                     let target = p.target();
                     let built = p.builds_top() || top.is_some() || out.is_some();
+                    if locked && !p.builds_top() {
+                        return Err(Error::bare("`--locked` requires a project with a Root build (this project uses [sheets] only)"));
+                    }
                     if built {
                         let out = out.map(PathBuf::from).unwrap_or_else(|| p.out());
                         build(&Build {
@@ -332,9 +341,20 @@ fn run(mut args: Args) -> Result<bool, Error> {
             let top = args.opt("--top")?;
             let locked = cmd == "check" && args.flag("--locked");
             let (src, project, opts) = match args.pos() {
-                Some(s) => (PathBuf::from(s), None, Options::default()),
+                Some(s) => {
+                    if locked {
+                        return Err(Error::bare("`--locked` only applies to a project check (with Weft.toml and weft.lock)"));
+                    }
+                    (PathBuf::from(s), None, Options::default())
+                }
                 None => {
+                    if locked && top.is_some() {
+                        return Err(Error::bare("`--locked` cannot be combined with `--top`"));
+                    }
                     let p = Project::find()?;
+                    if locked && !p.builds_top() {
+                        return Err(Error::bare("`--locked` requires a project with a Root build (this project uses [sheets] only)"));
+                    }
                     let opts = project_opts(&p, cmd == "check" && top.is_none() && !locked)?;
                     (p.path(&p.m.package.source), Some(p), opts)
                 }

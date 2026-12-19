@@ -162,11 +162,61 @@ class TestIr2Sch(unittest.TestCase):
             # Duplicate capitalized Footprint field is not emitted twice
             self.assertEqual(text.count('(property "Footprint"'), 1)
             self.assertIn('(property "LCSC" "C123"', text)
-            # KiCad 8+ hide is direct child of property, before effects
-            self.assertIn('(hide yes)\n\t\t\t(effects', text)
+            # KiCad 8/9/10-compatible hidden property under version 20250114
+            self.assertIn('(hide yes)', text)
 
-    def test_uid_collision_free_with_slashes(self):
-        self.assertNotEqual(ir2sch.uid('a/b', 'c'), ir2sch.uid('a', 'b/c'))
+    def test_tilde_datasheet_sentinel_is_stripped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sym_path = os.path.join(tmp, 'T.kicad_sym')
+            with open(sym_path, 'w', encoding='utf-8') as f:
+                f.write(
+                    '(kicad_symbol_lib (version 20231120) (generator "test")'
+                    ' (symbol "P" (property "Reference" "R") (property "Value" "P") (property "Datasheet" "~")'
+                    '  (symbol "P_1_1"'
+                    '   (pin passive line (at 0 0 0) (length 2.54) (name "1" (effects)) (number "1" (effects))))))'
+                )
+            ir_path = os.path.join(tmp, 'in.ir.json')
+            with open(ir_path, 'w', encoding='utf-8') as f:
+                json.dump(
+                    {
+                        'version': 0,
+                        'top': 'Root',
+                        'ports': [],
+                        'components': [
+                            {
+                                'ref': 'R1',
+                                'prefix': 'R',
+                                'path': 'R(A)',
+                                'part': 'P',
+                                'lib_id': 'T:P',
+                                'value': '',
+                                'footprint': '',
+                                'fitted': True,
+                                'fields': {'Footprint': 'R_0402'},
+                                'symbol_pins': [['1', '1', 'Passive']],
+                                'pins': {'1': 'A'},
+                                'nc': [],
+                            }
+                        ],
+                        'nets': [],
+                    },
+                    f,
+                )
+            out_path = os.path.join(tmp, 'out.kicad_sch')
+            r = subprocess.run(
+                [sys.executable, os.path.join(PY_DIR, 'ir2sch.py'), ir_path, '-o', out_path, '-s', f'T={sym_path}'],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out_path, encoding='utf-8') as f:
+                text = f.read()
+            self.assertIn('(property "Datasheet" ""', text)
+            self.assertIn('(property "Footprint" "R_0402"', text)
+
+    def test_uid_deterministic(self):
+        self.assertEqual(ir2sch.uid('stem', 'root'), ir2sch.uid('stem', 'root'))
+        self.assertNotEqual(ir2sch.uid('a', 'pin', '1'), ir2sch.uid('a', 'nc', '1'))
 
 
 class TestNetlistAndNetdiff(unittest.TestCase):

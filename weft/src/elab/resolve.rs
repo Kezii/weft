@@ -361,6 +361,25 @@ impl<'a> Defs<'a> {
             })
             .collect()
     }
+    /// Validates every explicit item import (`use x::Foo;` / `use x::{Foo};`)
+    /// in non-generated files. Kept separate from `collect` so IDE queries
+    /// remain usable while the user is still editing an import list.
+    pub fn validate_imports(&self) -> Result<()> {
+        let mut errs = Vec::new();
+        for f in self.files {
+            if crate::home::generated(&f.canon) {
+                continue;
+            }
+            for imp in &f.imports {
+                if let Import::Item { file: target, name, loc, .. } = imp
+                    && !self.locals[*target].contains_key(name.as_str())
+                {
+                    errs.push(Error::at(loc, format!("`{}` has no `{name}`", self.files[*target].label)));
+                }
+            }
+        }
+        if errs.is_empty() { Ok(()) } else { Err(Error::many(errs)) }
+    }
 }
 
 pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
@@ -406,24 +425,6 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
         raw_parts.push(part_map);
     }
     let mut defs = Defs { files, locals, raw_parts, parts: RefCell::new(HashMap::new()), ifaces: HashMap::new(), modules };
-    // Validate explicit item imports (`use x::Foo;` / `use x::{Foo};`) even
-    // before `Foo` is referenced in a body.
-    let mut imp_errs = Vec::new();
-    for f in files {
-        if crate::home::generated(&f.canon) {
-            continue;
-        }
-        for imp in &f.imports {
-            if let Import::Item { file: target, name, loc, .. } = imp
-                && !defs.locals[*target].contains_key(name.as_str())
-            {
-                imp_errs.push(Error::at(loc, format!("`{}` has no `{name}`", files[*target].label)));
-            }
-        }
-    }
-    if !imp_errs.is_empty() {
-        return Err(Error::many(imp_errs));
-    }
     for (id, i) in raw_ifaces {
         if i.signals.is_empty() {
             return Err(Error::at(&i.loc, format!("interface `{}` has no signals", i.name)));
@@ -646,7 +647,8 @@ part X = kicad "Lib:Sym" {
                 imports: Vec::new(),
             },
         ];
-        let err = collect(&files).err().unwrap();
+        let defs = collect(&files).expect("collect stays tolerant for IDE");
+        let err = defs.validate_imports().err().unwrap();
         assert!(err.msg.contains("has no `Missing`"), "got: {}", err.msg);
     }
 }

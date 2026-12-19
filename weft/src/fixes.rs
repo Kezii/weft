@@ -84,7 +84,7 @@ fn alias_for(items: &[Item], module: &[String], item: &str) -> Option<String> {
                 Some(a.text.clone())
             }
             UseKind::Glob if p.segs == module => Some(item.to_string()),
-            UseKind::Name(a) if p.segs == module => Some(format!("{}::{item}", a.text)),
+            UseKind::Name(a) if p.segs == module => Some(format!("{}::{}", seg(&a.text), seg(item))),
             _ => None,
         };
         if hit.is_some() {
@@ -95,21 +95,59 @@ fn alias_for(items: &[Item], module: &[String], item: &str) -> Option<String> {
 }
 
 /// Insertion into an existing `use module::{...};` list using its AST brace
-/// span, handling empty `{}` and trailing commas cleanly.
+/// span, handling empty `{}`, trailing commas, and trailing `//` comments.
 fn insert_into_braces(text: &str, idx: &LineIndex, braces: Span, items_text: &str) -> Option<Ins> {
     if braces.end <= braces.start + 1 {
         return None;
     }
     let inside = text.get(braces.start as usize..(braces.end - 1) as usize)?;
-    let trimmed = inside.trim_end();
-    let at = braces.start + trimmed.len() as u32;
+    // Find the end of the last non-comment, non-whitespace token inside `{ ... }`.
+    let mut code_end = 0usize;
+    let mut off = 0usize;
+    for chunk in inside.split_inclusive('\n') {
+        let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+        let code = strip_line_comment(line);
+        let trimmed = code.trim_end();
+        if !trimmed.is_empty() {
+            code_end = off + trimmed.len();
+        }
+        off += chunk.len();
+    }
+    let trimmed = &inside[..code_end];
+    let at = braces.start + code_end as u32;
     let prefix = match trimmed.chars().next_back() {
-        Some('{') => "",
+        Some('{') | None => "",
         Some(',') => " ",
         _ => ", ",
     };
     let (line, col) = idx.line_col(text, at);
     Some(Ins { line, col, text: format!("{prefix}{items_text}") })
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        } else {
+            i += 1;
+        }
+    }
+    line
 }
 
 /// Insertion of one or more `use` lines after the last existing `use`, or after
@@ -199,10 +237,11 @@ pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
             part.clone()
         });
         let name = if name.contains("::") { name } else { seg(&name) };
+        let entry_key: String = name.split("::").map(|s| s.trim_matches('"')).collect::<Vec<_>>().join("::");
         // If an entry for this (part, value) already exists in bom.weft, add
         // only the missing fields to it rather than creating a duplicate entry
         // that would fail compilation with an ambiguity error.
-        if let Some(existing) = find_bom_entry(&items, &name, value.as_deref()) {
+        if let Some(existing) = find_bom_entry(&items, &entry_key, value.as_deref()) {
             let need: Vec<String> = missing
                 .iter()
                 .filter(|m| !existing.fields.iter().any(|(k, _)| k.text == **m))
@@ -408,6 +447,12 @@ mod tests {
         let trailing = "use kicad::Device::{C,};\n";
         let got = apply_ins(trailing, vec![add_use(trailing, p, &["kicad".into(), "Device".into()], Some("R"))]);
         assert_eq!(got, "use kicad::Device::{C, R};\n");
+
+        // Trailing line comment inside braces must not swallow the inserted import
+        let commented = "use kicad::Device::{\n  C, // cap\n};\n";
+        let got = apply_ins(commented, vec![add_use(commented, p, &["kicad".into(), "Device".into()], Some("R"))]);
+        assert!(crate::parse::parse_file(&got, "t.weft").is_ok(), "must parse:\n{got}");
+        assert!(got.contains("C, R // cap"), "inserted before comment:\n{got}");
     }
 
     #[test]

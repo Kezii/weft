@@ -24,11 +24,13 @@ pub(crate) fn prefix(ctx: &Ctx) -> String {
 fn strip_comments_to_cursor(ctx: &Ctx) -> String {
     let mut out = String::new();
     let mut block_depth = 0usize;
-    let mut in_str = false;
     for (li, line) in ctx.text.lines().enumerate().take(ctx.line + 1) {
         if li > 0 {
             out.push('\n');
         }
+        // Weft string literals never span lines, so an unclosed `"` on an
+        // earlier line must not swallow comments on subsequent lines.
+        let mut in_str = false;
         let chars: Vec<char> = line.chars().collect();
         let end = if li == ctx.line { ctx.col.min(chars.len()) } else { chars.len() };
         let mut i = 0;
@@ -120,6 +122,42 @@ pub(crate) fn enclosing(ctx: &Ctx) -> (usize, Option<(String, String)>) {
     (depth, item)
 }
 
+/// If the cursor is inside a `module Foo(..., a: |)` port type annotation
+/// (single- or multi-line, including `Ns::` paths), returns the typed prefix
+/// after the single `:`.
+pub(crate) fn module_port_type_prefix(ctx: &Ctx) -> Option<String> {
+    let clean = strip_comments_to_cursor(ctx);
+    // Walk back from cursor to find an unclosed `(` in a `module Name(` header.
+    let open = clean.rfind('(')?;
+    let inside = &clean[open + 1..];
+    if inside.contains(')') || inside.contains('{') || inside.contains(';') {
+        return None;
+    }
+    let before = clean[..open].trim_end();
+    let name_start = before.rfind(|c: char| !is_word(c)).map_or(0, |i| i + 1);
+    let mod_kw = before[..name_start].trim_end();
+    if !mod_kw.ends_with("module")
+        || mod_kw.len() > "module".len() && is_word(mod_kw[..mod_kw.len() - "module".len()].chars().next_back().unwrap_or(' '))
+    {
+        return None;
+    }
+    let param = inside.rsplit(',').next().unwrap_or(inside);
+    // Find the first single `:` (not `::`) in the current parameter.
+    let bytes = param.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                i += 2;
+                continue;
+            }
+            return Some(param[i + 1..].trim_start().to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
 /// If the cursor is inside an unclosed call `Callee(...` (single-line or
 /// multi-line within the current statement), returns `(callee, args_before_cursor)`.
 pub(crate) fn open_call_context(ctx: &Ctx) -> Option<(String, String)> {
@@ -130,6 +168,11 @@ pub(crate) fn open_call_context(ctx: &Ctx) -> Option<(String, String)> {
     let mut q = false;
     let mut i = 0;
     while i < c.len() {
+        if c[i] == '\n' {
+            q = false;
+            i += 1;
+            continue;
+        }
         if q {
             in_str[i] = true;
             if c[i] == '\\' && i + 1 < c.len() {
@@ -157,15 +200,45 @@ pub(crate) fn open_call_context(ctx: &Ctx) -> Option<(String, String)> {
             '(' if depth > 0 => depth -= 1,
             '(' => {
                 // Skip optional whitespace between callee and `(`
-                let mut end = idx;
-                while end > 0 && c[end - 1].is_whitespace() {
-                    end -= 1;
+                let mut pos = idx;
+                while pos > 0 && c[pos - 1].is_whitespace() {
+                    pos -= 1;
                 }
-                let callee: String =
-                    c[..end].iter().rev().take_while(|x| is_word(**x) || **x == ':').collect::<Vec<_>>().into_iter().rev().collect();
-                if callee.is_empty() {
+                // Scan path segments (`Ident` or `"quoted"`) joined by `::`,
+                // stopping at a single `:` (e.g. tight `r1:R(...)`).
+                let mut segs_rev: Vec<String> = Vec::new();
+                loop {
+                    if pos >= 2 && c[pos - 1] == '"' {
+                        let mut j = pos - 1;
+                        while j > 0 && c[j - 1] != '"' {
+                            j -= 1;
+                        }
+                        if j == 0 {
+                            break;
+                        }
+                        segs_rev.push(c[j..pos - 1].iter().collect());
+                        pos = j - 1;
+                    } else {
+                        let end = pos;
+                        while pos > 0 && is_word(c[pos - 1]) {
+                            pos -= 1;
+                        }
+                        if pos == end {
+                            break;
+                        }
+                        segs_rev.push(c[pos..end].iter().collect());
+                    }
+                    if pos >= 2 && c[pos - 1] == ':' && c[pos - 2] == ':' {
+                        pos -= 2;
+                        continue;
+                    }
+                    break;
+                }
+                if segs_rev.is_empty() {
                     return None;
                 }
+                segs_rev.reverse();
+                let callee = segs_rev.join("::");
                 let args: String = c[idx + 1..].iter().collect();
                 return Some((callee, args));
             }
@@ -240,8 +313,8 @@ pub(crate) fn string_after(prefix: &str, key: &str) -> Option<(String, usize)> {
     (word == key).then(|| (c[q + 1..].iter().collect(), q + 1))
 }
 
-/// Top-level definitions in a `.weft` file, skipping block comments:
-/// returns `(keyword, name)`.
+/// Top-level definitions in a `.weft` file, skipping line/block comments and
+/// string literals: returns `(keyword, name)`.
 pub(crate) fn file_items(path: &Path) -> Vec<(String, String)> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let mut v = Vec::new();
@@ -249,6 +322,7 @@ pub(crate) fn file_items(path: &Path) -> Vec<(String, String)> {
     for l in text.lines() {
         let mut active = String::new();
         let chars: Vec<char> = l.chars().collect();
+        let mut in_str = false;
         let mut i = 0;
         while i < chars.len() {
             if block_depth > 0 {
@@ -261,6 +335,21 @@ pub(crate) fn file_items(path: &Path) -> Vec<(String, String)> {
                 } else {
                     i += 1;
                 }
+            } else if in_str {
+                active.push(chars[i]);
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    active.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    if chars[i] == '"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                }
+            } else if chars[i] == '"' {
+                in_str = true;
+                active.push(chars[i]);
+                i += 1;
             } else if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
                 break;
             } else if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
@@ -271,8 +360,9 @@ pub(crate) fn file_items(path: &Path) -> Vec<(String, String)> {
                 i += 1;
             }
         }
+        let trimmed = active.trim_start();
         for kw in ["part", "interface", "module"] {
-            if let Some(r) = active.strip_prefix(kw).filter(|r| r.starts_with(' ')) {
+            if let Some(r) = trimmed.strip_prefix(kw).filter(|r| r.starts_with(char::is_whitespace)) {
                 let n: String = r.trim_start().chars().take_while(|c| is_word(*c)).collect();
                 if !n.is_empty() {
                     v.push((kw.to_string(), n));
@@ -308,5 +398,38 @@ mod tests {
         let (callee, args) = open_call_context(&ctx(src, 3, 6, &opts)).expect("multiline call");
         assert_eq!(callee, "Foo");
         assert!(args.contains("x,"));
+
+        // Tight named chain call `r1:R(` must not include `r1:` in callee
+        let tight = "module Root() {\n  a -- r1:R(10k, \n}\n";
+        let (callee2, _) = open_call_context(&ctx(tight, 1, 17, &opts)).expect("tight named call");
+        assert_eq!(callee2, "R");
+
+        // Quoted path segment `kicad::"74xx"::HC00(`
+        let quoted = "module Root() {\n  kicad::\"74xx\"::HC00(\n}\n";
+        let (callee3, _) = open_call_context(&ctx(quoted, 1, 22, &opts)).expect("quoted path call");
+        assert_eq!(callee3, "kicad::74xx::HC00");
+    }
+
+    #[test]
+    fn module_port_type_prefix_handles_ns_and_multiline() {
+        let opts = Options::default();
+        assert_eq!(module_port_type_prefix(&ctx("module Foo(a: ", 0, 14, &opts)), Some(String::new()));
+        assert_eq!(module_port_type_prefix(&ctx("module Foo(a: Ns::", 0, 18, &opts)), Some("Ns::".into()));
+        assert_eq!(module_port_type_prefix(&ctx("module Foo(a: Ns::I", 0, 19, &opts)), Some("Ns::I".into()));
+        let multi = "module Foo(\n  x,\n  a: Ns::\n) {}\n";
+        assert_eq!(module_port_type_prefix(&ctx(multi, 2, 10, &opts)), Some("Ns::".into()));
+    }
+
+    #[test]
+    fn file_items_ignores_block_comment_marker_inside_strings() {
+        let p = std::env::temp_dir().join(format!("weft_scan_test_{}.weft", std::process::id()));
+        std::fs::write(
+            &p,
+            "part A = kicad \"X:A\" { desc = \"a/*b\"; }\n/* part Hidden = kicad \"X:H\" {} */\n  part\tB = kicad \"X:B\" {}\n",
+        )
+        .unwrap();
+        let items = file_items(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(items, vec![("part".into(), "A".into()), ("part".into(), "B".into())]);
     }
 }

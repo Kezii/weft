@@ -266,6 +266,9 @@ pub fn check_all_designs(file: &Path, opts: &Options) -> (Vec<PathBuf>, Vec<Sour
         Ok(d) => d,
         Err(e) => return (seen, files, Err(e)),
     };
+    if let Err(e) = defs.validate_imports() {
+        return (seen, files, Err(e));
+    }
     let mut designs = Vec::new();
     let mut errors = Vec::new();
     for (i, top) in targets.into_iter().enumerate() {
@@ -370,6 +373,7 @@ fn check_bom_placement(files: &[SourceFile], bom_file: Option<usize>) -> Result<
 fn elaborate_loaded(files: &[SourceFile], bom_file: Option<usize>, top: Option<&str>, opts: &Options) -> Result<elab::Design, Error> {
     check_bom_placement(files, bom_file)?;
     let defs = elab::collect(files)?;
+    defs.validate_imports()?;
     elaborate_with_defs(files, &defs, bom_file, top, opts)
 }
 

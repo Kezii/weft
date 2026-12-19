@@ -2,7 +2,7 @@
 
 use super::hover::module_signature;
 use super::resolve::{Local, module_def, module_locals};
-use super::scan::{enclosing, file_items, is_word, member_chain, open_call_context, prefix, string_after};
+use super::scan::{enclosing, file_items, is_word, member_chain, module_port_type_prefix, open_call_context, prefix, string_after};
 use super::{CItem, CKind, Completion, Ctx, Footprints, is_ident, pin_groups, with_defs};
 use crate::elab::{self, DefId, Defs, Kind, SourceFile};
 use crate::home;
@@ -39,15 +39,9 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
             }
             return done(v);
         }
-        // Inside `module Foo(a: |)` or `module Foo(a: Ns::|)`: port type completion
-        if t.starts_with("module ")
-            && let Some(inside) = t.split_once('(').map(|(_, r)| r)
-            && !inside.contains(')')
-            && let Some((_, after_colon)) = inside.rsplit_once(':')
-            && !inside.ends_with("::")
-            && !after_colon.contains(',')
-        {
-            let v = with_defs(ctx, |defs, _| callables(defs, after_colon.trim_start(), &[Kind::Interface, Kind::Part])).unwrap_or_default();
+        // Inside `module Foo(a: |)` or `module Foo(a: Ns::|)` (single- or multi-line)
+        if let Some(tp) = module_port_type_prefix(ctx) {
+            let v = with_defs(ctx, |defs, _| callables(defs, &tp, &[Kind::Interface, Kind::Part])).unwrap_or_default();
             return done(v);
         }
         return done(["use", "part", "interface", "module", "bom"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect());

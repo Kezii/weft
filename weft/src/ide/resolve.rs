@@ -56,11 +56,16 @@ pub(crate) fn module_locals(defs: &Defs, fi: usize, m: &ModuleDef) -> BTreeMap<S
             out.insert(n.to_string(), l);
         }
     });
-    m.for_each_node(|n| {
-        if n.subs.is_empty() {
-            out.entry(n.base.to_string()).or_insert(Local::Net);
-        }
-    });
+    // Visit implicit nets in chains/tuples/nc and in *module* call arguments
+    // (bare-identifier arguments to Part calls are text values like `LED(RED)`, not nets).
+    m.for_each_node_where(
+        |c| matches!(defs.lookup(fi, &c.callee), Some((_, Kind::Module))),
+        |n| {
+            if n.subs.is_empty() {
+                out.entry(n.base.to_string()).or_insert(Local::Net);
+            }
+        },
+    );
     out
 }
 
@@ -117,15 +122,20 @@ fn is_explicit_alias(orig: Option<&Name>, alias: &Name) -> bool {
 }
 
 /// If `name` is introduced in `items` by an explicit `use ... as <name>`,
-/// returns that alias declaration `Name`.
-pub(crate) fn alias_decl<'a>(items: &'a [Item], name: &str) -> Option<&'a Name> {
+/// matching namespace aliases when `is_ns` is true or item aliases when `is_ns`
+/// is false, returns that alias declaration `Name`.
+pub(crate) fn alias_decl<'a>(items: &'a [Item], files: &[SourceFile], name: &str, is_ns: bool) -> Option<&'a Name> {
     for it in items {
         let Item::Use { path, kind, .. } = it else { continue };
         match kind {
             UseKind::Name(alias) if alias.text == name && is_explicit_alias(path.names.last(), alias) => {
-                return Some(alias);
+                let full = path.join("::");
+                let decl_is_ns = files.iter().any(|f| f.label == full);
+                if decl_is_ns == is_ns {
+                    return Some(alias);
+                }
             }
-            UseKind::Names(v) => {
+            UseKind::Names(v) if !is_ns => {
                 for (orig, alias) in v {
                     if alias.text == name && is_explicit_alias(Some(orig), alias) {
                         return Some(alias);
@@ -393,7 +403,7 @@ pub(crate) fn declaration(t: &Target, defs: &Defs, files: &[SourceFile], fi: usi
     match t {
         Target::File(f) => Some((*f, None)),
         Target::Def(id, _) => item(id),
-        Target::Local(name, m, _) => Some((fi, Some(local_decl(m, name)?.clone()))),
+        Target::Local(name, m, _) => Some((fi, Some(local_decl(defs, fi, m, name)?.clone()))),
         Target::Member(l, segs, name, _) => match (l, segs.as_slice()) {
             (Local::Comp(id), []) => {
                 let p = defs.part(id)?;
@@ -442,7 +452,7 @@ impl Def<'_> {
 
 /// Where a module-local name is declared: explicit declarations first (port,
 /// `net`, `x = ...`, `x: Part()`), then the first implicit use of a net.
-fn local_decl<'m>(m: &'m ModuleDef, name: &str) -> Option<&'m Name> {
+fn local_decl<'m>(defs: &Defs, fi: usize, m: &'m ModuleDef, name: &str) -> Option<&'m Name> {
     if let Some((p, _)) = m.ports.iter().find(|(p, _)| p == name) {
         return Some(p);
     }
@@ -465,10 +475,13 @@ fn local_decl<'m>(m: &'m ModuleDef, name: &str) -> Option<&'m Name> {
     if found.is_some() {
         return found;
     }
-    m.for_each_node(|n| {
-        if found.is_none() && n.base == name {
-            found = Some(&n.base);
-        }
-    });
+    m.for_each_node_where(
+        |c| matches!(defs.lookup(fi, &c.callee), Some((_, Kind::Module))),
+        |n| {
+            if found.is_none() && n.base == name {
+                found = Some(&n.base);
+            }
+        },
+    );
     found
 }

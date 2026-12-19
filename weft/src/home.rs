@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-type LocalCache = HashMap<(String, PathBuf), (SystemTime, u64, PathBuf)>;
+type LocalCache = HashMap<(PathBuf, String, PathBuf), (SystemTime, u64, PathBuf)>;
 static LOCAL_LIB_CACHE: OnceLock<Mutex<LocalCache>> = OnceLock::new();
 static STOCK_LIB_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), PathBuf>>> = OnceLock::new();
 static HOME_CANON_CACHE: OnceLock<Mutex<Option<(PathBuf, PathBuf)>>> = OnceLock::new();
@@ -49,21 +49,30 @@ pub fn atomic_write(path: &Path, data: &[u8], readonly: bool) -> Result<(), Erro
 /// for the session, so their parsed form can be shared between compilations.
 pub fn generated(p: &Path) -> bool {
     let raw = home();
+    if p.starts_with(&raw) {
+        return true;
+    }
     let h = {
         let mut cache = HOME_CANON_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
         match cache.as_ref() {
-            Some((r, c)) if *r == raw => c.clone(),
-            _ => {
-                let c = raw.canonicalize().unwrap_or_else(|_| raw.clone());
-                *cache = Some((raw, c.clone()));
-                c
-            }
+            Some((r, c)) if *r == raw => Some(c.clone()),
+            _ => match raw.canonicalize() {
+                Ok(c) => {
+                    *cache = Some((raw.clone(), c.clone()));
+                    Some(c)
+                }
+                // Don't poison the cache before WEFT_HOME exists on disk.
+                Err(_) => None,
+            },
         }
+    };
+    let Some(h) = h else {
+        return false;
     };
     if p.starts_with(&h) {
         return true;
     }
-    if p.is_absolute() {
+    if p.is_absolute() && h == raw {
         return false;
     }
     p.canonicalize().is_ok_and(|c| c.starts_with(&h))
@@ -304,10 +313,12 @@ fn convert_kicad_lib(nick: &str, force: bool, log: &mut String) -> Result<PathBu
 pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
     validate_lib_name(nick)?;
     let abs = sym.canonicalize().map_err(|e| Error::bare(format!("library `{nick}`: {}: {e}", sym.display())))?;
+    let root = home();
     let stat = std::fs::metadata(&abs).ok().and_then(|m| m.modified().ok().map(|t| (t, m.len())));
     let cache = LOCAL_LIB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some((mtime, len)) = stat
-        && let Some((cm, cl, out)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(nick.to_string(), abs.clone())).cloned()
+        && let Some((cm, cl, out)) =
+            cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(root.clone(), nick.to_string(), abs.clone())).cloned()
         && (cm, cl) == (mtime, len)
         && out.exists()
     {
@@ -315,7 +326,7 @@ pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
     }
     let bytes = std::fs::read(&abs).map_err(|e| Error::bare(format!("library `{nick}`: {}: {e}", abs.display())))?;
     let h = fnv(nick.bytes().chain(bytes.iter().copied()));
-    let dir = home().join("kicad").join("local").join(format!("{h:016x}"));
+    let dir = root.join("kicad").join("local").join(format!("{h:016x}"));
     let file = dir.join(format!("{nick}.weft"));
     if !file.exists() || !converted_by_this_version(&file) {
         mkdir(&dir)?;
@@ -333,7 +344,7 @@ pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
         mark_converted(&file);
     }
     if let Some((mtime, len)) = stat {
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert((nick.to_string(), abs), (mtime, len, file.clone()));
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert((root, nick.to_string(), abs), (mtime, len, file.clone()));
     }
     Ok(file)
 }
