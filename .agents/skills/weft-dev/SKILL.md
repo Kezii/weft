@@ -49,9 +49,10 @@ Two ways to use it:
 |------|------|
 | `weft/` | Rust crate (`lib.rs` + `main.rs`): the `weft` library and CLI binary |
 | `weft/src/main.rs` | CLI: `new`, `build`, `check`, `bom`, `ir`, `test`, `diff`, `import`, `lib`, `lsp` |
-| `weft/src/diag.rs` | diagnostics: `Loc`, `Error`, `Fix`, `Result` |
-| `weft/src/lex.rs` | lexer: Rust's token rules (`rustc_lexer`) → token trees, `is_ident`; never gives up, reports every error |
-| `weft/src/parse.rs` | parser → AST, with error recovery (`parse_partial` for a file being edited); every name keeps where it is written (`Name`), calls and definitions where they end |
+| `weft/src/diag.rs` | diagnostics: `Span`, `LineIndex`, `Loc`, `Error`, `Fix`, `Result` |
+| `weft/src/ast.rs` | AST nodes (`Name`, `Path`, `Item`, `ModuleDef`, ...) and shared AST walkers (`Chain::walk`, `ModuleDef::for_each_call`, `for_each_node`) |
+| `weft/src/lex.rs` | lexer: Rust's token rules (`rustc_lexer`) → token trees with exact byte spans, `is_ident`; never gives up, reports every error |
+| `weft/src/parse.rs` | parser → `ast` with error recovery (`parse_partial` for a file being edited) |
 | `weft/src/elab/` | elaboration split into `resolve.rs` (symbol table, composition), `nets.rs` (union-find), `mod.rs` (module/chain flattening), `identity.rs` (lock identities, designators), `erc.rs` (pin checks), `ir.rs` (`serde` IR JSON) |
 | `weft/src/compile.rs` | file loading, `use` resolution (incl. `use kicad::Lib`), top module choice |
 | `weft/src/manifest.rs` | `Weft.toml`, project sym-lib-table |
@@ -66,12 +67,12 @@ Two ways to use it:
 | `weft/py/netlist.py` | reads a `kicadsexpr` netlist |
 | `weft/py/netdiff.py` | netlist comparison up to designators and net names |
 | `weft/src/lsp.rs` | `weft lsp`: language server protocol (diagnostics on unsaved buffers, requests) |
-| `weft/src/ide.rs` | completion (context from the text before the cursor); the names of the AST with their role, what each refers to and where it is declared; hover, go to definition. Meaning from `elab`'s name resolution |
+| `weft/src/ide/` | IDE intelligence split into `mod.rs` (types, snapshot lookup), `scan.rs` (comment/string/multi-line scanners), `resolve.rs` (AST name extraction & semantic resolution), `complete.rs` (completions), `hover.rs` (hover & go-to-definition) |
 | `weft/src/nav.rs` | project-wide LSP features on `ide`'s names: references, checked rename (with weft.lock), signature help, symbols, inlay hints (designators, pin types, what each BOM entry matches) |
 | `weft/src/fixes.rs` | LSP code actions: the text edits behind quick fixes (a `use` for an undefined name, `bom.weft` entries for groups lacking a required field), from `diag::Fix` data that the errors carry |
 | `editors/` | editor support: tree-sitter grammar, Zed extension (see `editors/README.md`) |
 | `examples/` | example projects; `examples/*/tests/` holds real KiCad schematics used as test references |
-| `tests/run.sh` | integration tests and mutations (see below) |
+| `tests/run.sh` | integration tests, mutations, and `tests/test_py.py` Python unit tests (see below) |
 | `design/` | full language design (draft: v0 implements a subset), notes |
 | `.agents/skills/` | this skill, and the `weft` language skill |
 | `tools/` | dev utilities: `rustlex.sh` (rustc token check), `tree-sitter.sh` (pinned CLI), `dump_pins.py` |

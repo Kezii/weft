@@ -373,3 +373,39 @@ pub fn lex(src: &str, file: &str) -> Lexed {
     }
     Lexed { toks: top, errs, end, implicit }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diag::LineIndex;
+
+    #[test]
+    fn lex_tracks_exact_utf8_byte_spans_and_nested_comments() {
+        let src = "/* a /* b */ c */\npart \"RΩ\" = kicad \"Device:R\" {}\n";
+        let out = lex(src, "t.weft");
+        assert!(out.errs.is_empty(), "unexpected errors: {:?}", out.errs);
+        assert_eq!(out.toks.len(), 6);
+        let idx = LineIndex::new(src);
+        let TT::Literal(lit, loc) = &out.toks[1] else { panic!("expected string literal") };
+        assert_eq!(lit, "\"RΩ\"");
+        assert_eq!(&src[loc.span.start as usize..loc.span.end as usize], "\"RΩ\"");
+        assert_eq!(idx.line_col(src, loc.span.start), (1, 5));
+        assert_eq!(idx.line_col(src, loc.span.end), (1, 9));
+    }
+
+    #[test]
+    fn is_ident_checks_lexical_identifier_shape() {
+        assert!(is_ident("foo_1"));
+        assert!(is_ident("_x"));
+        assert!(!is_ident(""));
+        assert!(!is_ident("1abc"));
+        assert!(!is_ident("a-b"));
+        assert!(!is_ident("D+"));
+    }
+
+    #[test]
+    fn unclosed_and_unexpected_delimiters_report_errors() {
+        let out = lex("module Root(a { b ]", "t.weft");
+        assert!(out.errs.len() >= 2, "expected delimiter errors: {:?}", out.errs);
+    }
+}

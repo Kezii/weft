@@ -748,13 +748,24 @@ else
   bad "ir2sch: stacked pins reject conflicting nets and allow shared net" "$tmp/log"
 fi
 
-# --top on a project submodule must never overwrite weft.lock.
+# --top on a project submodule must never overwrite weft.lock, and --locked enforces an up-to-date lock.
 rm -rf "$tmp/top-lock" && cp -r "$root/examples/usb_c" "$tmp/top-lock"
 if (cd "$tmp/top-lock" && "$weft" check --top AcCouple && "$weft" build --top AcCouple -o "$tmp/sub.kicad_sch") > "$tmp/log" 2>&1 \
-   && cmp -s "$root/examples/usb_c/weft.lock" "$tmp/top-lock/weft.lock"; then
-  ok "lock: --top does not overwrite weft.lock"
+   && cmp -s "$root/examples/usb_c/weft.lock" "$tmp/top-lock/weft.lock" \
+   && (cd "$tmp/top-lock" && "$weft" check --locked) >> "$tmp/log" 2>&1 \
+   && rm -f "$tmp/top-lock/weft.lock" \
+   && ! (cd "$tmp/top-lock" && "$weft" check --locked) >> "$tmp/log" 2>&1 \
+   && [ ! -f "$tmp/top-lock/weft.lock" ]; then
+  ok "lock: --top does not overwrite weft.lock and --locked checks read-only"
 else
-  bad "lock: --top does not overwrite weft.lock" "$tmp/log"
+  bad "lock: --top does not overwrite weft.lock and --locked checks read-only" "$tmp/log"
+fi
+
+# Python unit tests covering all 6 modules in weft/py/.
+if python3 -m unittest "$root/tests/test_py.py" > "$tmp/log" 2>&1; then
+  ok "python unit tests (weft/py)"
+else
+  bad "python unit tests (weft/py)" "$tmp/log"
 fi
 
 # sexpr/symlib: stray ')', KiCad 10 version sort, cyclic extends, inherited overrides.

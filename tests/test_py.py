@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Unit tests for all 6 Python modules in weft/py/ (no KiCad install required)."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+PY_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'weft', 'py'))
+sys.path.insert(0, PY_DIR)
+
+import ir2sch
+import kicad2weft
+import netdiff
+import netlist
+import sexpr as sx
+import symlib
+
+
+class TestSexpr(unittest.TestCase):
+    def test_roundtrip_and_escapes(self):
+        for s in ['plain', 'a\tb', 'a\nb', 'a\rb', 'a"b\\c', '10kΩ']:
+            self.assertEqual(sx.loads(sx.dumps(s)), s)
+
+    def test_stray_close_paren_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            sx.loads(')')
+        with self.assertRaises(ValueError):
+            sx.loads('(a))')
+
+    def test_unclosed_paren_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            sx.loads('(a (b)')
+
+
+class TestSymlib(unittest.TestCase):
+    def test_kicad_version_sort_order(self):
+        paths = ['/x/10.0/sym-lib-table', '/x/9.0/sym-lib-table', '/x/8.0/sym-lib-table']
+        ordered = [p.split('/')[-2] for p in sorted(paths, key=symlib._kicad_ver_key)]
+        self.assertEqual(ordered, ['8.0', '9.0', '10.0'])
+
+    def test_flatten_overrides_power_and_cycle_guard(self):
+        syms = {
+            'Base': sx.loads('(symbol "Base" (in_bom yes) (power) (property "Value" "Base") (symbol "Base_1_1"))'),
+            'Child': sx.loads('(symbol "Child" (extends "Base") (in_bom no) (property "Value" "Child"))'),
+        }
+        self.assertTrue(symlib._is_power(syms, 'Child'))
+        flat = symlib._flatten(syms, 'Child', 'L:Child')
+        self.assertEqual(sx.value(flat, 'in_bom'), 'no')
+
+        cyc = {
+            'A': sx.loads('(symbol "A" (extends "B"))'),
+            'B': sx.loads('(symbol "B" (extends "A"))'),
+        }
+        with self.assertRaises(KeyError):
+            symlib._flatten(cyc, 'A', 'L:A')
+
+
+class _StubLib:
+    def __init__(self, syms):
+        self._syms = syms
+
+    def get(self, lib_id):
+        return self._syms[lib_id]
+
+
+class TestKicad2Weft(unittest.TestCase):
+    def test_multi_unit_distinct_vs_same_unit_stacked(self):
+        import io
+        # Multi-unit opamp: same pin name '+' across unit 1 and unit 2 must stay distinct
+        sym_multi = sx.loads(
+            '(symbol "LM358" (property "Reference" "U") (property "Value" "LM358")'
+            ' (symbol "LM358_1_1"'
+            '  (pin input line (at 0 0 0) (length 2.54) (name "+" (effects)) (number "3" (effects)))'
+            '  (pin output line (at 0 2.54 0) (length 2.54) (name "OUT" (effects)) (number "1" (effects))))'
+            ' (symbol "LM358_2_1"'
+            '  (pin input line (at 0 0 0) (length 2.54) (name "+" (effects)) (number "5" (effects)))'
+            '  (pin output line (at 0 2.54 0) (length 2.54) (name "OUT" (effects)) (number "7" (effects))))'
+            ' (symbol "LM358_0_1"'
+            '  (pin power_in line (at 0 -2.54 0) (length 2.54) (name "GND" (effects)) (number "4" (effects)))))'
+        )
+        buf = io.StringIO()
+        kicad2weft.emit(_StubLib({'Amp:LM358': sym_multi}), 'Amp:LM358', buf)
+        out = buf.getvalue()
+        # Unit 1 and Unit 2 OUT must NOT be merged onto `pin OUT = 1, 7`
+        self.assertNotIn('1, 7', out)
+        self.assertIn('OUT_1 = 1 : Out;', out)
+        self.assertIn('OUT_2 = 7 : Out;', out)
+        self.assertRegex(out, r'pin GND\s+= 4 : PowerIn;')
+
+        # Same-unit KLC stacked pins with different directions keep same name
+        sym_stacked = sx.loads(
+            '(symbol "ESD" (property "Reference" "D") (property "Value" "ESD")'
+            ' (symbol "ESD_1_1"'
+            '  (pin power_in line (at 0 0 0) (length 2.54) (name "GND" (effects)) (number "3" (effects)))'
+            '  (pin passive line (at 0 0 0) (length 2.54) (name "GND" (effects)) (number "8" (effects)))))'
+        )
+        buf_s = io.StringIO()
+        kicad2weft.emit(_StubLib({'Prot:ESD': sym_stacked}), 'Prot:ESD', buf_s)
+        out_s = buf_s.getvalue()
+        self.assertIn('pin GND = 3 : PowerIn;', out_s)
+        self.assertIn('pin GND = 8 : Passive;', out_s)
+
+    def test_keyword_name_and_quoting(self):
+        self.assertEqual(kicad2weft.part_name('Lib:part'), 'part_')
+        self.assertIn('\\n', kicad2weft.quote('a\nb'))
+
+
+class TestIr2Sch(unittest.TestCase):
+    def _write_sym_and_ir(self, tmp, pins_sexpr, comp):
+        sym_path = os.path.join(tmp, 'Test.kicad_sym')
+        with open(sym_path, 'w', encoding='utf-8') as f:
+            f.write(
+                '(kicad_symbol_lib (version 20231120) (generator "test")'
+                ' (symbol "Part"'
+                '  (property "Reference" "U")'
+                '  (property "Value" "Part")'
+                '  (property "Datasheet" "https://example.com/ds.pdf")'
+                f'  (symbol "Part_1_1" {pins_sexpr})))'
+            )
+        ir_path = os.path.join(tmp, 'in.ir.json')
+        with open(ir_path, 'w', encoding='utf-8') as f:
+            json.dump({'version': 0, 'top': 'Root', 'ports': ['VCC'], 'components': [comp], 'nets': []}, f)
+        return sym_path, ir_path
+
+    def test_hide_syntax_prefix_datasheet_fallback_and_prop_dedup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sym, ir = self._write_sym_and_ir(
+                tmp,
+                '(pin passive line (at 0 0 0) (length 2.54) (name "A" (effects)) (number "1" (effects)))'
+                '(pin passive line (at 0 2.54 0) (length 2.54) (name "B" (effects)) (number "2" (effects)))',
+                {
+                    'ref': 'TP1A',
+                    'prefix': 'TP',
+                    'path': 'Sub/TP(VCC,GND)',
+                    'part': 'Part',
+                    'lib_id': 'Test:Part',
+                    'value': '10k',
+                    'footprint': 'R_0402',
+                    'fitted': True,
+                    'fields': {'Footprint': 'IGNORED_DUP', 'LCSC': 'C123'},
+                    'symbol_pins': [['1', 'A', 'Passive'], ['2', 'B', 'Passive']],
+                    'pins': {'1': 'VCC', '2': 'GND'},
+                    'nc': [],
+                },
+            )
+            out_path = os.path.join(tmp, 'out.kicad_sch')
+            r = subprocess.run(
+                [sys.executable, os.path.join(PY_DIR, 'ir2sch.py'), ir, '-o', out_path, '-s', f'Test={sym}', '--sheet'],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out_path, encoding='utf-8') as f:
+                text = f.read()
+            # Explicit prefix used for sheet unannotated reference (TP?, not TP1A?)
+            self.assertIn('(property "Reference" "TP?"', text)
+            # Datasheet falls back to symbol property
+            self.assertIn('(property "Datasheet" "https://example.com/ds.pdf"', text)
+            # Duplicate capitalized Footprint field is not emitted twice
+            self.assertEqual(text.count('(property "Footprint"'), 1)
+            self.assertIn('(property "LCSC" "C123"', text)
+            # KiCad 8+ hide is direct child of property, before effects
+            self.assertIn('(hide yes)\n\t\t\t(effects', text)
+
+    def test_uid_collision_free_with_slashes(self):
+        self.assertNotEqual(ir2sch.uid('a/b', 'c'), ir2sch.uid('a', 'b/c'))
+
+
+class TestNetlistAndNetdiff(unittest.TestCase):
+    def test_value_normalization(self):
+        self.assertEqual(netdiff.norm_value('4k7'), netdiff.norm_value('4.7k'))
+        self.assertEqual(netdiff.norm_value('10kΩ'), netdiff.norm_value('10kOHM'))
+        self.assertEqual(netdiff.norm_value('100nF'), netdiff.norm_value('0.1u'))
+        self.assertEqual(netdiff.norm_value('10R'), netdiff.norm_value('10'))
+        self.assertNotEqual(netdiff.norm_value('10RR'), netdiff.norm_value('10'))
+
+    def test_netlist_parses_dnp_and_netdiff_detects_mismatch(self):
+        def make_net(dnp):
+            dnp_attr = '(property (name "dnp") (value ""))' if dnp else ''
+            return (
+                '(export (version "E")'
+                f' (components (comp (ref "R1") (value "10k") (footprint "R_0402") (libsource (lib "Device") (part "R")) {dnp_attr}))'
+                ' (nets (net (code "1") (name "A") (node (ref "R1") (pin "1")))'
+                '       (net (code "2") (name "B") (node (ref "R1") (pin "2")))))'
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = os.path.join(tmp, 'a.net')
+            p2 = os.path.join(tmp, 'b.net')
+            with open(p1, 'w', encoding='utf-8') as f:
+                f.write(make_net(False))
+            with open(p2, 'w', encoding='utf-8') as f:
+                f.write(make_net(True))
+            comps1, _ = netlist.load(p1)
+            comps2, _ = netlist.load(p2)
+            self.assertFalse(comps1['R1'].dnp)
+            self.assertTrue(comps2['R1'].dnp)
+            r_diff = subprocess.run([sys.executable, os.path.join(PY_DIR, 'netdiff.py'), p1, p2], capture_output=True, text=True)
+            self.assertNotEqual(r_diff.returncode, 0)
+            self.assertIn('[DNP]', r_diff.stdout)
+            r_same = subprocess.run([sys.executable, os.path.join(PY_DIR, 'netdiff.py'), p1, p1], capture_output=True, text=True)
+            self.assertEqual(r_same.returncode, 0, r_same.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()
