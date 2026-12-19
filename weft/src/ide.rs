@@ -351,22 +351,45 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
             }
             return done(v);
         }
+        // Inside `module Foo(a: |)` or `module Foo(a: Ns::|)`: port type completion
+        if t.starts_with("module ")
+            && let Some(inside) = t.split_once('(').map(|(_, r)| r)
+            && !inside.contains(')')
+            && let Some((_, after_colon)) = inside.rsplit_once(':')
+            && !inside.ends_with("::")
+            && !after_colon.contains(',')
+        {
+            let v = with_defs(ctx, |defs, _| callables(defs, after_colon.trim_start(), &[Kind::Interface, Kind::Part])).unwrap_or_default();
+            return done(v);
+        }
         return done(["use", "part", "interface", "module", "bom"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect());
     }
     let Some((kw, name)) = item else { return done(Vec::new()) };
 
-    // ---- after a single `:`: a type (`port: T`, `net x: T`, `iface x: T`,
-    // `name: Part(...)`) or, in a pin declaration, a direction
+    // ---- after a single `:`: a type (`port: T`, `net x: T`, `net x: Ns::T`,
+    // `iface x: T`, `name: Part(...)`) or, in a pin declaration, a direction
     let before_word = pre.trim_end_matches(is_word).trim_end();
-    let type_pos = before_word.ends_with(':') && !before_word.ends_with("::");
+    let type_prefix = if before_word.ends_with(':') && !before_word.ends_with("::") {
+        Some("")
+    } else if before_word.ends_with("::") {
+        // Check whether this qualified path follows a single `:` type annotation
+        let head = before_word.trim_end_matches(|c: char| is_word(c) || c == ':').trim_end();
+        let raw_path = before_word.strip_prefix(head).unwrap_or("").trim_start();
+        let colon_pos = before_word.rfind("::").unwrap_or(0);
+        let before_ns = before_word[..colon_pos].trim_end_matches(is_word).trim_end();
+        (before_ns.ends_with(':') && !before_ns.ends_with("::")).then_some(raw_path.trim_start_matches(':').trim_start())
+    } else {
+        None
+    };
+    let type_pos = type_prefix.is_some();
     if type_pos && kw == "part" && (t.starts_with("pin ") || t.starts_with("pins ")) {
         return done(elab::DIRS.iter().map(|d| CItem::new(*d, CKind::Keyword).detail("pin direction")).collect());
     }
 
     let r = with_defs(ctx, |defs, files| {
-        if type_pos {
+        if let Some(tp) = type_prefix {
             let kinds: &[Kind] = if kw == "part" { &[Kind::Interface] } else { &[Kind::Interface, Kind::Part] };
-            return callables(defs, "", kinds);
+            return callables(defs, tp, kinds);
         }
         match kw.as_str() {
             "part" => part_body(defs, files, &name),
@@ -788,6 +811,10 @@ pub(crate) fn names(items: &[Item]) -> Vec<Occ<'_>> {
                         }
                     }
                 }
+                if let Some(e) = &d.ends {
+                    out.push(Occ { name: &e.left, role: member });
+                    out.push(Occ { name: &e.right, role: member });
+                }
             }
             Item::Interface(d) => {
                 out.push(Occ { name: &d.name, role: Role::Item(Kind::Interface) });
@@ -914,7 +941,13 @@ pub(crate) fn resolve<'d>(o: &Occ<'d>, defs: &Defs, files: &[SourceFile], fi: us
     let def = |path: &[String]| defs.lookup(fi, path).map(|(id, k)| Target::Def(id, k));
     match o.role {
         Role::Item(k) => Some(Target::Def((fi, word), k)),
-        Role::Path(p, i, _) => def(&p[..=i]),
+        Role::Path(p, i, _) => {
+            if i == 0 && p.len() > 1 {
+                defs.namespaces(fi).into_iter().find(|(a, _)| a == &p[0]).map(|(_, f)| Target::File(f))
+            } else {
+                def(&p[..=i])
+            }
+        }
         Role::Use(p, i) => {
             // a file, else an item of the file before it
             let base = p[..i].join("::");

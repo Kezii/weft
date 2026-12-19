@@ -41,8 +41,8 @@ use lsp_types::{
     GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind,
     InlayHintLabel, InlayHintParams, InlayHintTooltip, Location, MarkupContent, MarkupKind, MessageType, OneOf,
     OptionalVersionedTextDocumentIdentifier, ParameterInformation, ParameterLabel, Position, PrepareRenameResponse,
-    PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions, RenameParams, ResourceOp, ServerCapabilities, ShowMessageParams,
-    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind, TextDocumentEdit,
+    PublishDiagnosticsParams, Range, ReferenceParams, RenameOptions, RenameParams, ResourceOp, ServerCapabilities, SignatureHelp,
+    SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind, TextDocumentEdit,
     TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url, WorkspaceEdit, WorkspaceSymbolParams,
     WorkspaceSymbolResponse,
 };
@@ -53,8 +53,10 @@ struct Server {
     conn: Connection,
     /// Open documents: canonical path -> text.
     docs: HashMap<PathBuf, String>,
-    /// Files that currently have diagnostics, to clear them when fixed.
-    flagged: BTreeSet<PathBuf>,
+    /// Files that currently have diagnostics, per diagnostic scope (project
+    /// main or standalone file), so removing a `use` or closing a file clears
+    /// stale diagnostics.
+    flagged: HashMap<PathBuf, BTreeSet<PathBuf>>,
     /// The last text of each file that loaded: completion falls back on it
     /// when the buffer does not parse.
     last_good: HashMap<PathBuf, String>,
@@ -110,7 +112,7 @@ pub fn run() -> Result<(), Error> {
     let mut s = Server {
         conn,
         docs: HashMap::new(),
-        flagged: BTreeSet::new(),
+        flagged: HashMap::new(),
         last_good: HashMap::new(),
         footprints: None,
         root,
@@ -229,13 +231,21 @@ impl Server {
     fn completion(&mut self, p: CompletionParams) -> Option<CompletionResponse> {
         let pos = p.text_document_position.position;
         let uri = p.text_document_position.text_document.uri;
-        if self.footprints.is_none() {
-            self.footprints = Some(footprint_index(&uri));
-        }
-        let fps = self.footprints.clone().unwrap_or_default();
         let text = path_of(&uri).map(|p| self.text(&p)).unwrap_or_default();
         let line_text = text.lines().nth(pos.line as usize).unwrap_or("").to_string();
-        let c = self.ide_ctx(&uri, pos, |ctx| ide::complete(ctx, &|| fps.clone()))?;
+        let cached_fps = self.footprints.clone();
+        let built = std::cell::RefCell::new(None);
+        let c = self.ide_ctx(&uri, pos, |ctx| {
+            ide::complete(ctx, &|| {
+                if let Some(fps) = &cached_fps {
+                    return fps.clone();
+                }
+                built.borrow_mut().get_or_insert_with(|| footprint_index(&uri)).clone()
+            })
+        })?;
+        if let Some(fps) = built.into_inner() {
+            self.footprints = Some(fps);
+        }
         let items = c
             .items
             .into_iter()
@@ -428,10 +438,11 @@ impl Server {
         }
         // the projects' own items first, then the libraries
         found.sort_by_key(|s| nav::generated(&s.place.path));
+        let mut texts: HashMap<PathBuf, String> = HashMap::new();
         let v = found
             .into_iter()
             .filter_map(|s| {
-                let text = self.text(&s.place.path);
+                let text = texts.entry(s.place.path.clone()).or_insert_with(|| self.text(&s.place.path));
                 let at = Position::new(s.place.line as u32, utf16_col(text.lines().nth(s.place.line).unwrap_or(""), s.place.col));
                 let end = Position::new(at.line, at.character + s.name.encode_utf16().count() as u32);
                 #[allow(deprecated)]
@@ -590,9 +601,11 @@ impl Server {
     }
 
     fn notification(&mut self, n: Notification) -> Result<(), Box<dyn std::error::Error + Sync + Send>> {
+        let mut mutated = false;
         let changed = match n.method.as_str() {
             DidOpenTextDocument::METHOD => {
                 let Some(p) = self.params::<lsp_types::DidOpenTextDocumentParams>(&n) else { return Ok(()) };
+                mutated = true;
                 path_of(&p.text_document.uri).inspect(|path| {
                     self.docs.insert(path.clone(), p.text_document.text);
                 })
@@ -601,6 +614,7 @@ impl Server {
                 let Some(p) = self.params::<lsp_types::DidChangeTextDocumentParams>(&n) else { return Ok(()) };
                 match (path_of(&p.text_document.uri), p.content_changes.into_iter().last()) {
                     (Some(path), Some(c)) => {
+                        mutated = true;
                         self.docs.insert(path.clone(), c.text);
                         Some(path)
                     }
@@ -609,18 +623,34 @@ impl Server {
             }
             DidSaveTextDocument::METHOD => {
                 let Some(p) = self.params::<lsp_types::DidSaveTextDocumentParams>(&n) else { return Ok(()) };
-                path_of(&p.text_document.uri)
+                mutated = true;
+                path_of(&p.text_document.uri).inspect(|path| {
+                    if let Some(t) = p.text {
+                        self.docs.insert(path.clone(), t);
+                    }
+                })
             }
             DidCloseTextDocument::METHOD => {
                 let Some(p) = self.params::<lsp_types::DidCloseTextDocumentParams>(&n) else { return Ok(()) };
                 if let Some(path) = path_of(&p.text_document.uri) {
+                    mutated = true;
                     self.docs.remove(&path);
+                    self.last_good.remove(&path);
+                    if let Some(prev) = self.flagged.remove(&path) {
+                        for f in prev {
+                            let Ok(uri) = Url::from_file_path(&f) else { continue };
+                            let params = PublishDiagnosticsParams { uri, diagnostics: Vec::new(), version: None };
+                            self.conn.sender.send(Notification::new(PublishDiagnostics::METHOD.into(), params).into())?;
+                        }
+                    }
                 }
                 None
             }
             _ => None,
         };
-        self.generation += 1;
+        if mutated {
+            self.generation += 1;
+        }
         if let Some(path) = changed {
             self.diagnose(&path)?;
         }
@@ -637,7 +667,7 @@ impl Server {
             Err(e) => {
                 let msg = format!("lsp: bad `{}` notification: {e}", n.method);
                 eprintln!("{msg}");
-                let report = ShowMessageParams { typ: MessageType::LOG, message: msg };
+                let report = lsp_types::LogMessageParams { typ: MessageType::LOG, message: msg };
                 let _ = self.conn.sender.send(Notification::new(LogMessage::METHOD.into(), report).into());
                 None
             }
@@ -652,10 +682,13 @@ impl Server {
         if let Some(main) = &main {
             let (seen, r) = compile::check_all(main, &opts);
             if seen.iter().any(|s| s == path) {
-                result = Some((seen, r));
+                result = Some((main.clone(), seen, r));
             }
         }
-        let (seen, r) = result.unwrap_or_else(|| compile::check(path, None, &opts));
+        let (scope_key, seen, r) = result.unwrap_or_else(|| {
+            let (seen, r) = compile::check(path, None, &opts);
+            (path.to_path_buf(), seen, r)
+        });
         // remember the text if it parses, for completion while it does not
         if let Some(t) = self.docs.get(path)
             && parse_file(t, &path.display().to_string()).is_ok()
@@ -663,9 +696,11 @@ impl Server {
             self.last_good.insert(path.to_path_buf(), t.clone());
         }
 
-        // diagnostics per file
+        // diagnostics per file (include any previously flagged files in this
+        // scope so removing a `use` or deleting a file clears stale errors)
+        let prev_flagged = self.flagged.remove(&scope_key).unwrap_or_default();
         let mut by_file: BTreeMap<PathBuf, Vec<Diagnostic>> = BTreeMap::new();
-        for f in &seen {
+        for f in seen.iter().chain(&prev_flagged) {
             by_file.entry(f.clone()).or_default();
         }
         let (list, severity) = match r {
@@ -679,13 +714,14 @@ impl Server {
             bom.map(|b| b.canonicalize().unwrap_or(b)).unwrap_or_default(),
             list.iter().filter_map(|e| e.fix.as_deref().cloned()).filter(|f| matches!(f, Fix::BomEntry { .. })).collect(),
         );
+        let mut texts: HashMap<PathBuf, String> = HashMap::new();
         for e in &list {
             let (file, range) = match &e.loc {
                 Some(l) => {
                     let f = PathBuf::from(&*l.file);
                     let f = f.canonicalize().unwrap_or(f);
-                    let text = self.text(&f);
-                    (f, range_at(&text, l.line, l.col))
+                    let text = texts.entry(f.clone()).or_insert_with(|| self.text(&f));
+                    (f, range_at(text, l.line, l.col))
                 }
                 // no location: show it at the top of the file being edited
                 None => (path.to_path_buf(), Range::default()),
@@ -699,19 +735,23 @@ impl Server {
                 ..Default::default()
             });
         }
+        let mut next_flagged = BTreeSet::new();
         for (file, diags) in by_file {
             // the edited file always gets a (possibly empty) list; others only
             // when they have errors or had some before
-            let had = self.flagged.remove(&file);
+            let had = prev_flagged.contains(&file);
             if diags.is_empty() && !had && file != path {
                 continue;
             }
             if !diags.is_empty() {
-                self.flagged.insert(file.clone());
+                next_flagged.insert(file.clone());
             }
             let Ok(uri) = Url::from_file_path(&file) else { continue };
             let params = PublishDiagnosticsParams { uri, diagnostics: diags, version: None };
             self.conn.sender.send(Notification::new(PublishDiagnostics::METHOD.into(), params).into())?;
+        }
+        if !next_flagged.is_empty() {
+            self.flagged.insert(scope_key, next_flagged);
         }
         Ok(())
     }
@@ -810,7 +850,7 @@ mod tests {
         let s = Server {
             conn,
             docs: HashMap::new(),
-            flagged: BTreeSet::new(),
+            flagged: HashMap::new(),
             last_good: HashMap::new(),
             footprints: None,
             root: None,
