@@ -8,7 +8,7 @@ authors = ["weft contributors"]
 # Set by update-grammar.sh: this repository on GitHub, at the grammar's last commit.
 [grammars.weft]
 repository = "https://github.com/Kezii/weft"
-rev = "5d2e75fecb29ef6f035cfffd214bcc20f11158a8"
+rev = "166bbd856642d25720ef1087b3129e6dd07d31ad"
 path = "editors/tree-sitter-weft"
 
 [language_servers.weft]
