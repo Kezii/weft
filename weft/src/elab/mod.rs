@@ -816,29 +816,32 @@ impl<'a> Elab<'a> {
         }
         // implicit nets with a single connection: almost always a typo
         let roots: Vec<usize> = (0..self.nets.parent.len()).filter(|&i| self.nets.find(i) == i).collect();
-        let mut single_errs = Vec::new();
+        let mut errs = Vec::new();
+        let mut single_roots = BTreeSet::new();
         for &r in &roots {
             if let Some((name, loc)) = &self.nets.implicit_loc[r] {
                 let count = members.get(&r).map_or(0, |m| m.len());
                 if !self.nets.explicit[r] && count < 2 {
-                    single_errs.push(Error::at(
+                    single_roots.insert(r);
+                    errs.push(Error::at(
                         loc,
                         format!("net `{name}` has a single connection: typo? If intended, declare it with `net {name};`"),
                     ));
                 }
             }
         }
-        if !single_errs.is_empty() {
-            return Err(Error::many(single_errs));
-        }
         let external: BTreeSet<usize> = self.top_ports.clone().into_iter().map(|n| self.nets.find(n)).collect();
-        self.check_unconnected(&members, &external)?;
+        if let Err(mut e) = self.check_unconnected(&members, &external, &single_roots) {
+            let also = std::mem::take(&mut e.also);
+            errs.push(e);
+            errs.extend(also);
+        }
         let mut explicit_refs: BTreeSet<&str> = BTreeSet::new();
         for c in &self.comps {
             if let Some(r) = &c.ref_
                 && !explicit_refs.insert(r.as_str())
             {
-                return Err(Error::at(&c.loc, format!("duplicate designator `{r}`")));
+                errs.push(Error::at(&c.loc, format!("duplicate designator `{r}`")));
             }
         }
         // names
@@ -866,7 +869,14 @@ impl<'a> Elab<'a> {
         // designators
         let keys = self.identities();
         let (refs, lock, lock_notes) = self.designators(&keys);
-        self.check_directions(&members, &names, &refs)?;
+        if let Err(mut e) = self.check_directions(&members, &names, &refs, &single_roots) {
+            let also = std::mem::take(&mut e.also);
+            errs.push(e);
+            errs.extend(also);
+        }
+        if !errs.is_empty() {
+            return Err(Error::many(errs));
+        }
         // output
         let mut ports = Vec::new();
         for n in self.top_ports.clone() {
@@ -1007,5 +1017,24 @@ part Reg = kicad "Lib:Reg" {
              }")
             .contains("several outputs driving it")
         );
+    }
+
+    #[test]
+    fn finish_accumulates_multiple_errors_at_once() {
+        let err = run(r#"
+module Root(VIN, GND) {
+  a = Reg(ref = "U1");
+  b = Reg(ref = "U1");
+  a.VIN ~ VIN;
+  b.VIN ~ VIN;
+  a.VOUT ~ b.VOUT;
+}
+"#)
+        .err()
+        .unwrap();
+        let all: Vec<String> = std::iter::once(&err).chain(&err.also).map(|e| e.msg.clone()).collect();
+        assert!(all.iter().any(|m| m.contains("unconnected")), "expected unconnected error: {all:?}");
+        assert!(all.iter().any(|m| m.contains("duplicate designator")), "expected duplicate ref error: {all:?}");
+        assert!(all.iter().any(|m| m.contains("several outputs")), "expected fighting outputs error: {all:?}");
     }
 }

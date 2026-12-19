@@ -17,10 +17,14 @@ impl Elab<'_> {
         members: &BTreeMap<usize, Vec<(usize, String)>>,
         names: &HashMap<usize, String>,
         refs: &[String],
+        skip_roots: &BTreeSet<usize>,
     ) -> Result<()> {
         let external: BTreeSet<usize> = self.top_ports.clone().into_iter().map(|n| self.nets.find(n)).collect();
         let mut errs = Vec::new();
         for (r, list) in members {
+            if skip_roots.contains(r) {
+                continue;
+            }
             let net = names.get(r).map_or("_", String::as_str);
             let pins: Vec<(usize, String, String, &str)> = list
                 .iter()
@@ -85,7 +89,12 @@ impl Elab<'_> {
     /// something, marked `nc`, or `Nc`/`Free` in its symbol (a net with a
     /// single connection is checked apart). Pins sharing a name count once; a module
     /// instantiated several times reports its components once.
-    pub(crate) fn check_unconnected(&mut self, members: &BTreeMap<usize, Vec<(usize, String)>>, external: &BTreeSet<usize>) -> Result<()> {
+    pub(crate) fn check_unconnected(
+        &mut self,
+        members: &BTreeMap<usize, Vec<(usize, String)>>,
+        external: &BTreeSet<usize>,
+        single_roots: &BTreeSet<usize>,
+    ) -> Result<()> {
         let mut errs = Vec::new();
         let mut seen = BTreeSet::new();
         for c in &self.comps {
@@ -98,7 +107,10 @@ impl Elab<'_> {
             for p in &c.part.pins {
                 let connected = c.pin_net.get(&p.number).is_some_and(|&n| {
                     let r = self.nets.find(n);
-                    members.get(&r).is_some_and(|m| m.len() >= 2) || self.nets.explicit[r] || external.contains(&r)
+                    members.get(&r).is_some_and(|m| m.len() >= 2)
+                        || self.nets.explicit[r]
+                        || external.contains(&r)
+                        || single_roots.contains(&r)
                 });
                 let label = p.name.clone().filter(|n| !n.is_empty() && n != "~").unwrap_or(p.number.clone());
                 if c.nc.contains(&p.number) && c.pin_net.contains_key(&p.number) {

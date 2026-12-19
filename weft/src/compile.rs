@@ -192,12 +192,13 @@ impl Loader<'_> {
             match (kind, rest.as_slice()) {
                 (UseKind::Name(alias), []) => imports.push(Import::Namespace { alias: alias.to_string(), file: f }),
                 (UseKind::Name(alias), [name]) => {
-                    imports.push(Import::Item { alias: alias.to_string(), file: f, name: name.clone(), loc: loc.clone() })
+                    let item_loc = p.names.last().map_or(loc, |n| &n.loc);
+                    imports.push(Import::Item { alias: alias.to_string(), file: f, name: name.clone(), loc: item_loc.clone() })
                 }
                 (UseKind::Glob, []) => imports.push(Import::Glob { file: f }),
                 (UseKind::Names(names), []) => {
                     for (n, a) in names {
-                        imports.push(Import::Item { alias: a.to_string(), file: f, name: n.to_string(), loc: loc.clone() });
+                        imports.push(Import::Item { alias: a.to_string(), file: f, name: n.to_string(), loc: n.loc.clone() });
                     }
                 }
                 _ => return Err(Error::at(loc, format!("`use {}`: no such file or item", show(p)))),

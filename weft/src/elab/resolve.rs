@@ -375,9 +375,9 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
         let mut part_map: HashMap<&str, &PartDef> = HashMap::new();
         for it in f.items.iter() {
             let (name, kind, loc) = match it {
-                Item::Part(p) => (p.name.text.as_str(), Kind::Part, &p.loc),
-                Item::Interface(i) => (i.name.text.as_str(), Kind::Interface, &i.loc),
-                Item::Module(m) => (m.name.text.as_str(), Kind::Module, &m.loc),
+                Item::Part(p) => (p.name.text.as_str(), Kind::Part, &p.name.loc),
+                Item::Interface(i) => (i.name.text.as_str(), Kind::Interface, &i.name.loc),
+                Item::Module(m) => (m.name.text.as_str(), Kind::Module, &m.name.loc),
                 Item::Use { .. } | Item::Bom(_) => continue,
             };
             if loc_map.insert(name, kind).is_some() {
@@ -406,6 +406,24 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
         raw_parts.push(part_map);
     }
     let mut defs = Defs { files, locals, raw_parts, parts: RefCell::new(HashMap::new()), ifaces: HashMap::new(), modules };
+    // Validate explicit item imports (`use x::Foo;` / `use x::{Foo};`) even
+    // before `Foo` is referenced in a body.
+    let mut imp_errs = Vec::new();
+    for f in files {
+        if crate::home::generated(&f.canon) {
+            continue;
+        }
+        for imp in &f.imports {
+            if let Import::Item { file: target, name, loc, .. } = imp
+                && !defs.locals[*target].contains_key(name.as_str())
+            {
+                imp_errs.push(Error::at(loc, format!("`{}` has no `{name}`", files[*target].label)));
+            }
+        }
+    }
+    if !imp_errs.is_empty() {
+        return Err(Error::many(imp_errs));
+    }
     for (id, i) in raw_ifaces {
         if i.signals.is_empty() {
             return Err(Error::at(&i.loc, format!("interface `{}` has no signals", i.name)));
@@ -601,5 +619,34 @@ part X = kicad "Lib:Sym" {
             imports: Vec::new(),
         }];
         assert!(collect(&files).err().unwrap().msg.contains("mapped twice"));
+    }
+
+    #[test]
+    fn rejects_missing_explicit_use_item_even_when_unused() {
+        let lib = parse_file("part R = kicad \"Device:R\" { pins 1, 2 : Passive; }", "lib.weft").unwrap();
+        let main = parse_file("module Root() {}", "main.weft").unwrap();
+        let files = vec![
+            SourceFile {
+                path: "main.weft".into(),
+                canon: PathBuf::from("main.weft"),
+                label: "main".into(),
+                items: Arc::new(main),
+                imports: vec![Import::Item {
+                    alias: "Missing".into(),
+                    file: 1,
+                    name: "Missing".into(),
+                    loc: Loc::point("main.weft", 1, 10),
+                }],
+            },
+            SourceFile {
+                path: "lib.weft".into(),
+                canon: PathBuf::from("lib.weft"),
+                label: "lib".into(),
+                items: Arc::new(lib),
+                imports: Vec::new(),
+            },
+        ];
+        let err = collect(&files).err().unwrap();
+        assert!(err.msg.contains("has no `Missing`"), "got: {}", err.msg);
     }
 }

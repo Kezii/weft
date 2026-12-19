@@ -12,9 +12,10 @@ weft — electrical schematics as code, compiled to KiCad
 
 USAGE
   weft new NAME                    create a project (NAME/Weft.toml, NAME/main.weft)
-  weft build                       build the project: .kicad_sch and .net
+  weft build [--locked]            build the project: .kicad_sch and .net
   weft build FILE.weft -o OUT.kicad_sch [-s SYMBOLS]... [--top MODULE]
-  weft check [FILE.weft]           run all checks
+  weft check [FILE.weft] [--locked]
+                                   run all checks
   weft bom [-o OUT.csv] [--format generic|jlcpcb]
                                    export the BOM table; a component without a
                                    field [bom] required asks for is an error.
@@ -105,27 +106,31 @@ struct Build<'a> {
     out: PathBuf,
     /// A sheet for a KiCad project ([sheets]): provisional designators.
     sheet: bool,
+    /// Verify `weft.lock` is up to date without modifying it.
+    locked: bool,
     /// Where the IR goes (target/), so that `out` can live next to a KiCad project.
     work: &'a Path,
 }
 
-/// Compiles `file` for the CLI, writing `weft.lock` when configured and
-/// printing warnings / lock updates to stderr.
-fn compile_and_report(file: &Path, top: Option<&str>, opts: &Options) -> Result<weft::elab::Design, Error> {
+/// Compiles `file` for the CLI, writing `weft.lock` when configured (or
+/// checking it under `--locked`) and printing warnings / lock updates to stderr.
+fn compile_and_report(file: &Path, top: Option<&str>, opts: &Options, locked: bool) -> Result<weft::elab::Design, Error> {
     let mut ro = opts.clone();
     if let Some(cfg) = &mut ro.lock {
         cfg.write = false;
     }
     let d = compile::compile(file, top, &ro)?;
-    if let Some(cfg) = &opts.lock
-        && lock::write(&d, cfg)?
-    {
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let rel = cfg.path.strip_prefix(&cwd).unwrap_or(&cfg.path).display();
-        for n in &d.lock_notes {
-            eprintln!("warning: {rel}: {n}");
+    if let Some(cfg) = &opts.lock {
+        if locked {
+            lock::check_locked(&d, cfg)?;
+        } else if lock::write(&d, cfg)? {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let rel = cfg.path.strip_prefix(&cwd).unwrap_or(&cfg.path).display();
+            for n in &d.lock_notes {
+                eprintln!("warning: {rel}: {n}");
+            }
+            eprintln!("   updated {rel}");
         }
-        eprintln!("   updated {rel}");
     }
     for w in d.warnings.iter().chain(&d.bom_missing) {
         match &w.loc {
@@ -138,7 +143,7 @@ fn compile_and_report(file: &Path, top: Option<&str>, opts: &Options) -> Result<
 
 /// .weft -> IR -> .kicad_sch -> .net
 fn build(b: &Build) -> Result<(), Error> {
-    let ir = compile_and_report(&b.src, b.top.as_deref(), &b.opts)?.to_json();
+    let ir = compile_and_report(&b.src, b.top.as_deref(), &b.opts, b.locked)?.to_json();
     mkdir(b.work)?;
     if let Some(d) = b.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         mkdir(d)?;
@@ -258,6 +263,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
             let out = args.opt("-o")?;
             let top = args.opt("--top")?;
             let syms = args.opts("-s")?;
+            let locked = args.flag("--locked");
             match args.pos() {
                 Some(src) => {
                     args.done()?;
@@ -270,6 +276,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                         symbols: syms,
                         out: out.clone(),
                         sheet: false,
+                        locked: false,
                         work: &work,
                     })?;
                     println!("   wrote {}", out.display());
@@ -288,10 +295,11 @@ fn run(mut args: Args) -> Result<bool, Error> {
                             top: top.clone(),
                             // `--top` builds a single submodule: never overwrite
                             // the full project's weft.lock with a partial design.
-                            opts: project_opts(&p, top.is_none())?,
+                            opts: project_opts(&p, top.is_none() && !locked)?,
                             symbols: symbols.clone(),
                             out: out.clone(),
                             sheet: false,
+                            locked: locked && top.is_none(),
                             work: &target,
                         })?;
                         println!("   wrote {}", out.display());
@@ -311,6 +319,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                             symbols: symbols.clone(),
                             out: file.clone(),
                             sheet: true,
+                            locked: false,
                             work: &target.join("sheets"),
                         })?;
                         println!("   wrote {} (sheet: annotate it in KiCad)", file.display());
@@ -321,18 +330,19 @@ fn run(mut args: Args) -> Result<bool, Error> {
 
         "check" | "ir" => {
             let top = args.opt("--top")?;
+            let locked = cmd == "check" && args.flag("--locked");
             let (src, project, opts) = match args.pos() {
                 Some(s) => (PathBuf::from(s), None, Options::default()),
                 None => {
                     let p = Project::find()?;
-                    let opts = project_opts(&p, cmd == "check" && top.is_none())?;
+                    let opts = project_opts(&p, cmd == "check" && top.is_none() && !locked)?;
                     (p.path(&p.m.package.source), Some(p), opts)
                 }
             };
             args.done()?;
             let built = project.as_ref().is_none_or(|p| p.builds_top() || top.is_some() || cmd == "ir");
             if built {
-                let d = compile_and_report(&src, top.as_deref(), &opts)?;
+                let d = compile_and_report(&src, top.as_deref(), &opts, locked && top.is_none())?;
                 if cmd == "ir" {
                     print!("{}", d.to_json());
                     return Ok(true);
@@ -350,7 +360,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                     if std::mem::take(&mut report) {
                         opts.entries = Some(sheets.clone());
                     }
-                    compile_and_report(&src, Some(module), &opts)?;
+                    compile_and_report(&src, Some(module), &opts, false)?;
                 }
             }
             println!("   ok {}", src.display());
@@ -372,7 +382,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 ));
             }
             let opts = project_opts(&p, false)?;
-            let d = compile_and_report(&p.path(&p.m.package.source), None, &opts)?;
+            let d = compile_and_report(&p.path(&p.m.package.source), None, &opts, false)?;
             if !d.bom_missing.is_empty() {
                 let n = d.bom_missing.len();
                 return Err(Error::bare(format!("BOM not exported: {n} group(s) without a required field (see the warnings above)")));
@@ -408,6 +418,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                             symbols: p.symbol_sources()?,
                             out: out.clone(),
                             sheet: false,
+                            locked: false,
                             work: &dir,
                         })
                     })

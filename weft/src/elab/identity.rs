@@ -53,7 +53,7 @@ impl Elab<'_> {
             let prefix = self.comps[ci].part.field("prefix").unwrap_or("U");
             keys.push(format!("{path}{prefix}({})", l.join(",")));
         }
-        let values: Vec<String> = self.comps.iter().map(|c| c.part.field("value").unwrap_or("").to_string()).collect();
+        let values: Vec<String> = self.comps.iter().map(|c| c.part.field("value").unwrap_or("").replace(['\r', '\n'], " ")).collect();
         untwin(&mut keys, |i| format!("[{}]", values[i]));
         keys
     }

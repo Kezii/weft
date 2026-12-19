@@ -8,6 +8,7 @@
 
 use crate::diag::Error;
 use crate::elab::Design;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 #[derive(Clone)]
@@ -26,17 +27,56 @@ pub fn read(cfg: &Config) -> Result<Vec<(String, String)>, Error> {
     let file = cfg.path.display();
     let text = std::fs::read_to_string(&cfg.path).map_err(|e| Error::bare(format!("{file}: {e}")))?;
     let mut out = Vec::new();
+    let mut seen_refs = HashSet::new();
+    let mut seen_keys = HashSet::new();
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         match line.split_once(char::is_whitespace) {
-            Some((r, k)) => out.push((r.to_string(), k.trim().to_string())),
+            Some((r, k)) => {
+                let k = k.trim();
+                if r.is_empty() || k.is_empty() {
+                    return Err(Error::bare(format!("{file}:{}: expected `<designator> <identity>`", i + 1)));
+                }
+                if seen_refs.insert(r.to_string()) && seen_keys.insert(k.to_string()) {
+                    out.push((r.to_string(), k.to_string()));
+                }
+            }
             None => return Err(Error::bare(format!("{file}:{}: expected `<designator> <identity>`", i + 1))),
         }
     }
     Ok(out)
+}
+
+fn format_lock(d: &Design) -> Result<String, Error> {
+    let mut out = HEADER.to_string();
+    for (r, k) in &d.lock {
+        if r.is_empty() || r.chars().any(char::is_whitespace) {
+            return Err(Error::bare(format!("weft.lock: invalid designator `{r}`")));
+        }
+        if k.contains('\n') || k.contains('\r') {
+            return Err(Error::bare(format!("weft.lock: identity for `{r}` contains a newline")));
+        }
+        out.push_str(&format!("{r} {k}\n"));
+    }
+    Ok(out)
+}
+
+/// Checks that `cfg.path` exists and matches the elaborated lock (for `--locked`).
+pub fn check_locked(d: &Design, cfg: &Config) -> Result<(), Error> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let file = cfg.path.strip_prefix(&cwd).unwrap_or(&cfg.path).display().to_string();
+    let want = format_lock(d)?;
+    if !cfg.path.exists() {
+        return Err(Error::bare(format!("{file} is missing (run `weft check` without `--locked` to create it)")));
+    }
+    let got = std::fs::read_to_string(&cfg.path).map_err(|e| Error::bare(format!("{file}: {e}")))?;
+    if got != want {
+        return Err(Error::bare(format!("{file} is out of date (run `weft check` without `--locked` to update it)")));
+    }
+    Ok(())
 }
 
 /// Writes `weft.lock` when `cfg.write` is true and the contents changed.
@@ -47,13 +87,32 @@ pub fn write(d: &Design, cfg: &Config) -> Result<bool, Error> {
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let file = cfg.path.strip_prefix(&cwd).unwrap_or(&cfg.path).display().to_string();
-    let mut out = HEADER.to_string();
-    for (r, k) in &d.lock {
-        out.push_str(&format!("{r} {k}\n"));
-    }
+    let out = format_lock(d)?;
     if std::fs::read_to_string(&cfg.path).unwrap_or_default() == out {
         return Ok(false);
     }
     crate::home::atomic_write(&cfg.path, out.as_bytes(), false).map_err(|e| Error::bare(format!("{file}: {}", e.msg)))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_lock(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("weft_lock_test_{}_{name}.lock", std::process::id()))
+    }
+
+    #[test]
+    fn read_deduplicates_and_rejects_empty_identity() {
+        let p = tmp_lock("dedup");
+        std::fs::write(&p, "# comment\nR1 R(A,B)\nR1 R(A,B)\nR2 R(A,B)\nR3 R(C,D)\n").unwrap();
+        let cfg = Config { path: p.clone(), write: false };
+        let entries = read(&cfg).unwrap();
+        assert_eq!(entries, vec![("R1".into(), "R(A,B)".into()), ("R3".into(), "R(C,D)".into())]);
+
+        std::fs::write(&p, "R1   \n").unwrap();
+        assert!(read(&cfg).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
 }
