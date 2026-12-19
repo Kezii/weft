@@ -1,5 +1,5 @@
 //! The global weft directory (like ~/.cargo): embedded Python scripts and the
-//! converted KiCad library. `WEFT_HOME` overrides the OS cache directory default.
+//! converted KiCad library. Defaults to `/tmp/weft`; `WEFT_HOME` overrides it.
 
 use crate::parse::Error;
 use std::path::{Path, PathBuf};
@@ -8,32 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn non_empty_env(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
-}
-
 pub fn home() -> PathBuf {
-    if let Some(p) = non_empty_env("WEFT_HOME") {
-        return p;
-    }
-    #[cfg(target_os = "windows")]
-    if let Some(p) = non_empty_env("LOCALAPPDATA") {
-        return p.join("weft");
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(p) = non_empty_env("HOME") {
-        return p.join("Library").join("Caches").join("weft");
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(p) = non_empty_env("XDG_CACHE_HOME") {
-            return p.join("weft");
-        }
-        if let Some(p) = non_empty_env("HOME") {
-            return p.join(".cache").join("weft");
-        }
-    }
-    std::env::temp_dir().join("weft")
+    std::env::var_os("WEFT_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp/weft"))
 }
 
 /// Rejects path separators and traversal components in library nicknames.

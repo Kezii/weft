@@ -137,7 +137,7 @@ required = ["footprint", "LCSC"]
 - `kicad-cli` (KiCad 9 or newer; emitted schematics use S-expression format `20250114`)
 
 `$WEFT_HOME` stores converted libraries, extracted scripts, and build outputs.
-It defaults to the OS cache directory (`~/.cache/weft` on Linux, `~/Library/Caches/weft` on macOS, `%LOCALAPPDATA%\weft` on Windows).
+It defaults to `/tmp/weft`.
 
 ## Installation
 
