@@ -480,9 +480,8 @@ pub fn table_jlcpcb(d: &Design) -> String {
 
 /// R2 before R10.
 pub(crate) fn ref_order(r: &str) -> (String, usize) {
-    let digits = r.len() - r.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-    let (p, n) = r.split_at(r.len() - digits);
-    (p.to_string(), n.parse().unwrap_or(0))
+    let (p, n) = crate::elab::split_ref(r);
+    (p.to_string(), n)
 }
 
 /// One CSV record (RFC 4180).
