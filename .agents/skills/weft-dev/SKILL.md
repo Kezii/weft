@@ -107,8 +107,8 @@ rebuilding `weft`.
 ```
 
 - `pins`: connected pins only; `nc`: pins marked `nc`.
-- `fitted`: `false` for `fitted = false` in the BOM file (DNP): the symbol
-  is written with KiCad's `dnp` and `in_bom no` flags.
+- `fitted` / `in_bom`: `fitted = false` (DNP) sets KiCad's `dnp yes` and `in_bom no`;
+  `bom = false` (bare PCB copper features) sets `dnp no` and `in_bom no`.
 - `ports`: nets that are ports of the top module → hierarchical labels.
 - `path` is the component's identity (spec §10), the key of `weft.lock`;
   KiCad UUIDs are a hash of `ref` (same source and lock → byte-identical
@@ -169,18 +169,23 @@ A subset of `design/spec.md`:
   `use kicad::Device::*;`, `use std::iface::DiffPair;`, `use a::b;` for
   `a/b.weft`; segments that are not identifiers are strings (`kicad::"74xx"`).
   Glob clashes are errors only when the clashing name is used.
-- `part X = kicad "Lib:Sym" { pin NAME = NUM, ... : Dir; pins NUM, ... : Dir; ends = (A, K);
-  polarized = true; field = value; }`
-- `part Y = X { field = value; iface tx : DiffPair = ("TX+", "TX-"); iface a[4] = (1, 2, 3, 4); }`
-  (composition with a single base; it may add flat/array/nested interfaces, not pins)
+- `part X = kicad "Lib:Sym" { pin NAME = NUM, ... : Dir; pins NUM, ... : Dir; alias A, B = "A/B";
+  ends = (A, K); polarized = true; field = value; }` (`kicad2weft.py` unpacks unambiguous `/`
+  multifunction pin segments into `alias` declarations and documents collisions in comments)
+- `part Y = X { field = value; alias vsense = PA5 : In; dir PG : Od; fitted = false; bom = false;
+  iface tx : DiffPair = ("TX+", "TX-"); iface a[4] = (1, 2, 3, 4); }`
+  (composition with a single base; it may add aliases, direction overrides, and flat/array/nested interfaces, not physical pins)
 - `interface I { sig; sig : Dir; dq[8] : Io; dqs[2] : DiffPair; }`: signal bundles, arrays, and nested sub-interfaces (spec §6.0); directions are not checked yet
 - `module M(port, bus[n], ck[2]: Iface, u: Part, const n, const r = 10k) { ... }`: typed ports take a
   component or a bundle/array; `const` parameters pass compile-time scalar/integer values (with optional
   `= default`, usable in part/module values and integer expressions `+ - * / %`); interface/array ports
   of the top module become `<port>_<signal>` hierarchical labels
-- statements: `net a, b[4];`, `net x[2] : Iface;`, `nc x.P, ...;`, `name = Call(...);`,
-  `name[N] = Call(...);` (component/module arrays), `N * Module(...);`, vectorized module calls
-  (passing `T[N]` or `[v0, v1, ...]` to a `T` / `const` port broadcasts the module across `N` instances), chains
+- statements: `net a, v3v3 "+3.3V", b[4];`, `net x[2] : Iface;`, `nc x.P, j.tx1, u.cb[0..4];`,
+  `name = Call(...);`, `name[N] = Call(...);` (component/module arrays), `N * Module(...);`,
+  vectorized module calls (passing `T[N]` or `[v0, v1, ...]` to a `T` / `const` port broadcasts
+  the module across `N` instances), chains
+- `bom { ... }` blocks: in `bom.weft` (project scope) and optionally in `.weft` source files
+  (call-tree scoped: `bom.weft` > caller `.weft` > callee `.weft`, field-by-field)
 - chains: `a -- R(1k) -- b ~ c;`, branches `[ ... ]`, repeat multipliers `23 * [C(100nF) -- gnd]`
   and `2 * L(10nH)`, `name: Part(...)`, tuples `(a, b[0..3])`, ends by name `a -- LED("Y")[A, K] -- b`
   (a polarised two-terminal must name them); a chain with bundles runs once per signal

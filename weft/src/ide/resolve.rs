@@ -352,6 +352,17 @@ pub(crate) fn names(items: &[Item]) -> Vec<Occ<'_>> {
                 for p in &d.pins {
                     out.extend(p.name.iter().chain(&p.numbers).map(|name| Occ { name, role: member }));
                 }
+                for ad in &d.aliases {
+                    for n in &ad.names {
+                        out.push(Occ { name: n, role: member });
+                    }
+                    out.push(Occ { name: &ad.target, role: member });
+                }
+                for dd in &d.dirs {
+                    for n in &dd.pins {
+                        out.push(Occ { name: n, role: member });
+                    }
+                }
                 for i in &d.ifaces {
                     out.push(Occ { name: &i.name, role: member });
                     if let Some(ty) = &i.ty {
@@ -612,8 +623,7 @@ pub(crate) fn resolve<'d>(o: &Occ<'d>, defs: &Defs, files: &[SourceFile], fi: us
         Role::PartMember(d) => {
             let id = (fi, d.name.text.clone());
             let p = defs.part(&id)?;
-            let pin = p.pins.iter().any(|x| x.name.as_deref() == Some(&word) || x.number == word);
-            if pin || p.ifaces.iter().any(|i| i.name == word) { member(Local::Comp(id)) } else { def(&[word]) }
+            if !p.lookup(&word).is_empty() || p.ifaces.iter().any(|i| i.name == word) { member(Local::Comp(id)) } else { def(&[word]) }
         }
         Role::MapSignal(ty, target, step_no) => {
             let root_id = defs.lookup(fi, ty)?.0;
@@ -697,10 +707,13 @@ pub(crate) fn declaration(t: &Target, defs: &Defs, files: &[SourceFile], fi: usi
                     if is_comp {
                         let p = defs.part(id)?;
                         for d in p.lineage.iter().rev() {
-                            if let Some(Def::Part(x)) = def(d)
-                                && let Some(i) = x.ifaces.iter().find(|i| i.name == *name)
-                            {
-                                return at(d, &i.name);
+                            if let Some(Def::Part(x)) = def(d) {
+                                if let Some(i) = x.ifaces.iter().find(|i| i.name == *name) {
+                                    return at(d, &i.name);
+                                }
+                                if let Some(a) = x.aliases.iter().flat_map(|ad| &ad.names).find(|a| *a == name) {
+                                    return at(d, a);
+                                }
                             }
                         }
                         let root = p.lineage.first()?;
@@ -722,6 +735,13 @@ pub(crate) fn declaration(t: &Target, defs: &Defs, files: &[SourceFile], fi: usi
                     && !defs.part(id)?.lookup(pin_name).is_empty()
                 {
                     let p = defs.part(id)?;
+                    for d in p.lineage.iter().rev() {
+                        if let Some(Def::Part(x)) = def(d)
+                            && let Some(a) = x.aliases.iter().flat_map(|ad| &ad.names).find(|a| *a == pin_name)
+                        {
+                            return at(d, a);
+                        }
+                    }
                     let root = p.lineage.first()?;
                     let Some(Def::Part(x)) = def(root) else { return None };
                     return match x.pins.iter().find_map(|pin| pin.name.as_ref().filter(|n| *n == pin_name)) {

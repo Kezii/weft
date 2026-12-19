@@ -13,7 +13,7 @@
 //!          | "part" IDENT "=" ("kicad" STRING | path) "{" pbody* "}"
 //!          | "interface" IDENT "{" (IDENT ("[" expr "]")? (":" path)? ";")* "}"
 //!          | "module" IDENT "(" (port ("," port)*)? ")" "{" stmt* "}"
-//!          | "bom" "{" entry* "}"                 // only in the project's BOM file
+//!          | "bom" "{" entry* "}"
 //! entry   := path ("(" value ")")? "{" (seg "=" value ";")* "}"
 //! upath   := seg ("::" seg)* ("::" "*" | "::" "{" uname ("," uname)* "}")? ("as" IDENT)?
 //! uname   := seg ("as" IDENT)?
@@ -21,16 +21,18 @@
 //! path    := seg ("::" seg)*                // Device::R
 //! pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ":" IDENT ";"
 //!          | "pins" PTOK ("," PTOK)* ":" IDENT ";"
+//!          | "alias" PTOK ("," PTOK)* "=" PTOK (":" IDENT)? ";"
+//!          | "dir" PTOK ("," PTOK)* ":" IDENT ";"
 //!          | "iface" IDENT ("[" expr "]")? (":" path)? "=" igroup ";"
 //!          | "ends" "=" "(" PTOK "," PTOK ")" ";"
-//!          | "polarized" "=" ("true" | "false") ";"
+//!          | ("polarized" | "fitted" | "bom") "=" ("true" | "false") ";"
 //!          | IDENT "=" value ";"
 //! igroup  := "(" (ival ("," ival)* | starget "=" ival ("," ...)*) ")"
 //! ival    := PTOK | igroup
 //! starget := IDENT ("." IDENT | "[" expr "]")*
 //! port    := "const" IDENT ("=" scalar)?
 //!          | IDENT ("[" expr "]")? (":" path ("[" expr "]")?)?
-//! stmt    := "net" IDENT ("[" expr "]")? ("," ...)* (":" path ("[" expr "]")?)? ";"
+//! stmt    := "net" IDENT ("[" expr "]")? STRING? ("," ...)* (":" path ("[" expr "]")?)? ";"
 //!          | "nc" node ("," node)* ";"
 //!          | IDENT ("[" expr "]")? "=" call ";"
 //!          | chain ";"
@@ -385,18 +387,28 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
         };
         let (body, end) = c.expect_group(Delim::Brace)?;
         let mut b = c.sub(body, end);
-        let mut fields = Vec::new();
-        let mut pins = Vec::new();
-        let mut ifaces = Vec::new();
-        let mut ends = None;
-        let mut polarized = None;
+        let mut part_def = PartDef {
+            name,
+            base,
+            fields: Vec::new(),
+            pins: Vec::new(),
+            aliases: Vec::new(),
+            dirs: Vec::new(),
+            ifaces: Vec::new(),
+            ends: None,
+            polarized: None,
+            fitted: None,
+            in_bom: None,
+            loc,
+            end: b.end.clone(),
+        };
         while !b.done() {
-            if let Err(e) = parse_part_entry(&mut b, &mut fields, &mut pins, &mut ifaces, &mut ends, &mut polarized) {
+            if let Err(e) = parse_part_entry(&mut b, &mut part_def) {
                 errs.push(e);
                 b.skip_stmt();
             }
         }
-        return Ok(Item::Part(PartDef { name, base, fields, pins, ifaces, ends, polarized, loc, end: b.end }));
+        return Ok(Item::Part(part_def));
     }
     if c.is_kw("interface") {
         c.next();
@@ -535,22 +547,24 @@ fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
     let mut f = b.sub(body, end);
     let mut fields: Vec<(Name, String)> = Vec::new();
     let mut fitted: Option<bool> = None;
+    let mut in_bom: Option<bool> = None;
     while !f.done() {
-        // None: `fitted`, which is a boolean, not a text field
+        // None: `fitted` / `bom`, which are booleans, not text fields
         let r = (|| {
             let key = f.expect_seg()?;
             f.expect_punct('=')?;
-            if key.text == "fitted" {
+            if matches!(key.text.as_str(), "fitted" | "bom") {
                 let vloc = f.loc();
                 let v = match parse_value(&mut f)? {
                     Value::Node(n) if n.subs.is_empty() && matches!(n.base.text.as_str(), "true" | "false") => n.base.text == "true",
-                    _ => return Err(Error::at(&vloc, "field `fitted` takes `true` or `false`")),
+                    _ => return Err(Error::at(&vloc, format!("field `{}` takes `true` or `false`", key.text))),
                 };
                 f.expect_punct(';')?;
-                if fitted.is_some() {
-                    return Err(Error::at(&key.loc, "field `fitted` set twice"));
+                let slot = if key.text == "fitted" { &mut fitted } else { &mut in_bom };
+                if slot.is_some() {
+                    return Err(Error::at(&key.loc, format!("field `{}` set twice", key.text)));
                 }
-                fitted = Some(v);
+                *slot = Some(v);
                 return Ok(None);
             }
             let v = match parse_value(&mut f)? {
@@ -575,21 +589,14 @@ fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
             }
         }
     }
-    Ok(BomEntry { part, value, fields, fitted, head_end: head_end.unwrap_or_else(|| loc.clone()), loc, end: f.end })
+    Ok(BomEntry { part, value, fields, fitted, in_bom, head_end: head_end.unwrap_or_else(|| loc.clone()), loc, end: f.end })
 }
 
-/// One entry of a part body: `pin`, `pins`, `iface` or a field.
-fn parse_part_entry(
-    b: &mut Cursor,
-    fields: &mut Vec<(String, String)>,
-    pins: &mut Vec<PinDecl>,
-    ifaces: &mut Vec<IfaceDecl>,
-    ends: &mut Option<Box<Ends>>,
-    polarized: &mut Option<bool>,
-) -> Result<()> {
+/// One entry of a part body: `pin`, `pins`, `alias`, `dir`, `iface`, boolean flags, or a field.
+fn parse_part_entry(b: &mut Cursor, pd: &mut PartDef) -> Result<()> {
     if b.is_kw("ends") && b.is_assign_at(1) {
         let eloc = b.loc();
-        if ends.is_some() {
+        if pd.ends.is_some() {
             return Err(Error::at(&eloc, "`ends` set twice"));
         }
         b.next();
@@ -604,24 +611,30 @@ fn parse_part_entry(
             return m.err(format!("expected `)`, found {}", m.describe()));
         }
         b.expect_punct(';')?;
-        *ends = Some(Box::new(Ends { left, right, loc }));
-    } else if b.is_kw("polarized") && b.is_assign_at(1) {
-        let ploc = b.loc();
-        if polarized.is_some() {
-            return Err(Error::at(&ploc, "`polarized` set twice"));
+        pd.ends = Some(Box::new(Ends { left, right, loc }));
+    } else if (b.is_kw("polarized") || b.is_kw("fitted") || b.is_kw("bom")) && b.is_assign_at(1) {
+        let floc = b.loc();
+        let kw = b.expect_ident()?;
+        let slot = match kw.as_str() {
+            "polarized" => &mut pd.polarized,
+            "fitted" => &mut pd.fitted,
+            "bom" => &mut pd.in_bom,
+            _ => unreachable!(),
+        };
+        if slot.is_some() {
+            return Err(Error::at(&floc, format!("`{kw}` set twice")));
         }
         b.next();
-        b.next();
         let vloc = b.loc();
-        let v = b.expect_ident()?;
+        let v = b.expect_ident().unwrap_or_default();
         let flag = match v.as_str() {
             "true" => true,
             "false" => false,
-            _ => return Err(Error::at(&vloc, format!("`polarized` takes `true` or `false`, found `{v}`"))),
+            _ => return Err(Error::at(&vloc, format!("`{kw}` takes `true` or `false`"))),
         };
         b.expect_punct(';')?;
-        *polarized = Some(flag);
-    } else if b.is_kw("pin") {
+        *slot = Some(flag);
+    } else if b.is_kw("pin") && !b.is_assign_at(1) {
         b.next();
         let name = parse_pin_tok(b)?;
         b.expect_punct('=')?;
@@ -629,14 +642,37 @@ fn parse_part_entry(
         b.expect_punct(':')?;
         let dir = b.expect_ident()?;
         b.expect_punct(';')?;
-        pins.push(PinDecl { name: Some(name), numbers, dir });
-    } else if b.is_kw("pins") {
+        pd.pins.push(PinDecl { name: Some(name), numbers, dir });
+    } else if b.is_kw("pins") && !b.is_assign_at(1) {
         b.next();
         let numbers = parse_pin_list(b)?;
         b.expect_punct(':')?;
         let dir = b.expect_ident()?;
         b.expect_punct(';')?;
-        pins.push(PinDecl { name: None, numbers, dir });
+        pd.pins.push(PinDecl { name: None, numbers, dir });
+    } else if b.is_kw("alias") && !b.is_assign_at(1) {
+        let aloc = b.loc();
+        b.next();
+        let names = parse_pin_list(b)?;
+        b.expect_punct('=')?;
+        let target = parse_pin_tok(b)?;
+        let dir = if b.is_punct(':') {
+            b.next();
+            let dl = b.loc();
+            Some((b.expect_ident()?, dl))
+        } else {
+            None
+        };
+        b.expect_punct(';')?;
+        pd.aliases.push(AliasDecl { names, target, dir, loc: aloc });
+    } else if b.is_kw("dir") && !b.is_assign_at(1) {
+        let dloc = b.loc();
+        b.next();
+        let pins = parse_pin_list(b)?;
+        b.expect_punct(':')?;
+        let dir = b.expect_ident()?;
+        b.expect_punct(';')?;
+        pd.dirs.push(DirDecl { pins, dir, loc: dloc });
     } else if b.is_kw("iface") && b.is_ident_at(1) {
         let iloc = b.loc();
         b.next();
@@ -656,10 +692,10 @@ fn parse_part_entry(
         let mut m = b.sub(ts, end);
         let map = parse_iface_map(&mut m)?;
         b.expect_punct(';')?;
-        ifaces.push(IfaceDecl { name, len, ty, map, loc: iloc });
+        pd.ifaces.push(IfaceDecl { name, len, ty, map, loc: iloc });
     } else {
         let key = b.expect_name()?;
-        if fields.iter().any(|(k, _)| k == &key.text) {
+        if pd.fields.iter().any(|(k, _)| k == &key.text) {
             return Err(Error::at(&key.loc, format!("field `{key}` set twice")));
         }
         b.expect_punct('=')?;
@@ -671,7 +707,7 @@ fn parse_part_entry(
             Value::Expr(e) => return Err(Error::at(e.loc(), "a field takes a single value, not an expression")),
         };
         b.expect_punct(';')?;
-        fields.push((key.text, v));
+        pd.fields.push((key.text, v));
     }
     Ok(())
 }
@@ -810,7 +846,17 @@ fn parse_stmt(c: &mut Cursor) -> Result<Stmt> {
         loop {
             let name = c.expect_name()?;
             let len = parse_opt_bracket_len(c)?;
-            decls.push(NetDecl { name, len });
+            let export = if c.is_string_at(0) {
+                let sloc = c.loc();
+                let s = c.expect_string()?;
+                if s.is_empty() {
+                    return Err(Error::at(&sloc, "net export name cannot be empty"));
+                }
+                Some((s, sloc))
+            } else {
+                None
+            };
+            decls.push(NetDecl { name, len, export });
             if c.is_punct(',') {
                 c.next();
             } else {

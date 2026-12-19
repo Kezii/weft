@@ -704,7 +704,7 @@ pub fn member_types(ctx: &Ctx) -> Vec<Hint> {
                 let member = &o.name.text;
                 let label = match p.ifaces.iter().find(|f| f.name == *member) {
                     Some(f) => Some(defs.shape_name(&f.shape)),
-                    None => p.pins.iter().find(|x| x.name.as_ref() == Some(member) || x.number == *member).map(|x| x.dir.clone()),
+                    None => p.lookup(member).first().and_then(|num| p.pins.iter().find(|x| &x.number == num)).map(|x| x.dir.clone()),
                 };
                 if let Some(l) = label {
                     // after `.name`, or after `["name"]` on the same line (using real byte spans)

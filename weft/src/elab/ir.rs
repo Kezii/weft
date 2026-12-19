@@ -39,9 +39,19 @@ pub struct OutComp {
     pub lineage: Vec<DefId>,
     /// Fields filled in from the BOM file.
     pub bom_fields: Vec<String>,
-    /// `fitted = false` in the BOM file: not assembled (DNP), exempt from
+    /// `fitted = false` in source or BOM: not assembled (DNP), exempt from
     /// `[bom] required` except `footprint`, kept out of the JLCPCB BOM.
     pub fitted: bool,
+    /// `bom = false` in source or BOM: excluded from BOM tables and exempt
+    /// from `[bom] required` except `footprint` (bare PCB copper features).
+    pub in_bom: bool,
+    /// Explicit `fitted` set on the part definition or part call in `.weft`.
+    pub source_fitted: Option<bool>,
+    /// Explicit `bom` set on the part definition or part call in `.weft`.
+    pub source_in_bom: Option<bool>,
+    /// Outer-to-inner `.weft` source file indices along the module call stack
+    /// that instantiated this component (for hierarchical `bom { ... }` blocks).
+    pub file_chain: Vec<usize>,
     pub lib_id: String,
     /// Non-empty fields set in the source, `value` and `footprint` included;
     /// then the BOM file's.
@@ -116,6 +126,7 @@ struct IrComp<'a> {
     value: &'a str,
     footprint: &'a str,
     fitted: bool,
+    in_bom: bool,
     fields: ExtraFields<'a>,
     symbol_pins: &'a [(String, String, String)],
     pins: Pairs<'a>,
@@ -147,6 +158,7 @@ impl Design {
                     value: c.field("value").unwrap_or(""),
                     footprint: c.field("footprint").unwrap_or(""),
                     fitted: c.fitted,
+                    in_bom: c.fitted && c.in_bom,
                     fields: ExtraFields(&c.fields),
                     symbol_pins: &c.symbol_pins,
                     pins: Pairs(&c.pins),
@@ -186,6 +198,10 @@ mod tests {
                 lineage: vec![(0, "R".into())],
                 bom_fields: vec![],
                 fitted: false,
+                in_bom: true,
+                source_fitted: None,
+                source_in_bom: None,
+                file_chain: vec![0],
                 lib_id: "Device:R".into(),
                 fields: vec![("value".into(), "10k".into()), ("footprint".into(), "R_0402".into()), ("LCSC".into(), "C25744".into())],
                 symbol_pins: vec![("1".into(), "".into(), "Passive".into()), ("2".into(), "".into(), "Passive".into())],
@@ -208,6 +224,7 @@ mod tests {
         assert_eq!(v["components"][0]["value"], "10k");
         assert_eq!(v["components"][0]["footprint"], "R_0402");
         assert_eq!(v["components"][0]["fitted"], false);
+        assert_eq!(v["components"][0]["in_bom"], false);
         assert_eq!(v["components"][0]["fields"]["LCSC"], "C25744");
         assert!(v["components"][0]["fields"].get("value").is_none());
         assert_eq!(v["components"][0]["pins"]["2"], "GND");

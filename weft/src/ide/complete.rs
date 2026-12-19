@@ -64,7 +64,7 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
         None
     };
     let type_pos = type_prefix.is_some();
-    if type_pos && kw == "part" && (t.starts_with("pin ") || t.starts_with("pins ")) {
+    if type_pos && kw == "part" && (t.starts_with("pin ") || t.starts_with("pins ") || t.starts_with("alias ") || t.starts_with("dir ")) {
         return done(elab::DIRS.iter().map(|d| CItem::new(*d, CKind::Keyword).detail("pin direction")).collect());
     }
 
@@ -86,7 +86,7 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
             "bom" if depth == 1 => callables(defs, &pre, &[Kind::Part]),
             "bom" => {
                 let required = ctx.opts.bom.as_ref().map(|b| b.required.clone()).unwrap_or_default();
-                let mut fields: Vec<String> = vec!["footprint".into(), "datasheet".into(), "fitted".into()];
+                let mut fields: Vec<String> = vec!["footprint".into(), "datasheet".into(), "fitted".into(), "bom".into()];
                 for r in required {
                     if !fields.contains(&r) {
                         fields.push(r);
@@ -269,7 +269,8 @@ fn def_item(defs: &Defs, id: &DefId, name: &str, k: Kind) -> CItem {
 }
 
 fn part_body(defs: &Defs, _files: &[SourceFile], name: &str) -> Vec<CItem> {
-    let mut v: Vec<CItem> = ["pin", "pins", "iface", "ends", "polarized"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect();
+    let mut v: Vec<CItem> =
+        ["pin", "pins", "alias", "dir", "iface", "ends", "polarized"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect();
     let mut fields: Vec<String> = elab::INSTANCE_FIELDS.iter().filter(|&&f| f != "ref").map(|s| s.to_string()).collect();
     if let Some(p) = defs.part(&(0, name.to_string())) {
         for (f, _) in &p.fields {
@@ -396,6 +397,18 @@ fn members(defs: &Defs, files: &[SourceFile], locals: &BTreeMap<String, Local>, 
                     )
                 })
                 .collect();
+            for (aname, nums) in &p.aliases {
+                let orig = p
+                    .pins
+                    .iter()
+                    .find(|pin| nums.first() == Some(&pin.number))
+                    .map(|pin| (pin.name.as_deref().unwrap_or(&pin.number), pin.dir.as_str()));
+                let detail = match orig {
+                    Some((oname, dir)) => format!("alias of {oname} ({dir})"),
+                    None => format!("alias ({})", nums.join(", ")),
+                };
+                v.push(pin_item(aname, detail));
+            }
             for i in &p.ifaces {
                 let ty = defs.shape_name(&i.shape);
                 v.push(CItem::new(i.name.clone(), CKind::Interface).detail(format!("{ty} ({})", i.pins.join(", "))));

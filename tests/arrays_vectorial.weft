@@ -15,11 +15,13 @@ interface UsbHsGroup {
 }
 
 part UsbC = USB_C_Receptacle {
+  alias sbu1 = SBU1 : Io;
+  dir VBUS, GND : PowerIn;
   iface usb2 : DiffPair = ("D+", "D-");
   iface hs : UsbHsGroup = (
     tx = (("TX1+", "TX1-"), (p = "TX2+", n = "TX2-")),
     rx = ((p = "RX1+", n = "RX1-"), ("RX2+", "RX2-")),
-    sbu = (SBU1, SBU2),
+    sbu = (sbu1, SBU2),
   );
   iface cc[2] = (CC1, CC2);
 }
@@ -30,7 +32,7 @@ part Pack4 = R_Pack04 {
 }
 
 module Divider(top, mid, gnd, const r_top, const r_bot = 10k) {
-  top -- R(r_top) -- mid -- R(r_bot) -- gnd;
+  top -- R(r_top, tol = "0.1%") -- mid -- R(r_bot, fitted = false) -- gnd;
 }
 
 module StatusLed(vcc, gnd, const r = 1k, const color = "GREEN") {
@@ -51,7 +53,7 @@ module Root(VBUS, GND, OUT[8], RX_OUT[2]: DiffPair) {
   j = UsbC();
   j.GND ~ GND;
   j.SHIELD ~ GND;
-  nc j["D+"], j["D-"];
+  nc j.usb2;
 
   // `.pins` physical-pad expansion: VBUS has 4 physical pads (A4, A9, B4, B9) -> 4 caps
   j.VBUS ~ VBUS;
@@ -62,7 +64,7 @@ module Root(VBUS, GND, OUT[8], RX_OUT[2]: DiffPair) {
   holes.1.join ~ GND;
 
   // Shunt repeat multiplier + series repeat multiplier + vectorized `const` module call
-  net vfilt;
+  net vfilt "+VFILT";
   VBUS -- 3 * [C(10uF) -- GND] -- 2 * L(100nH) -- vfilt;
   StatusLed(vfilt, GND, r = [1k, 2.2k], color = ["GREEN", "YELLOW"]);
 
@@ -80,4 +82,8 @@ module Root(VBUS, GND, OUT[8], RX_OUT[2]: DiffPair) {
   net raw[8];
   vfilt -- R(10k) -- raw;
   NibblePack(raw.chunks(4)[.., 0, 2, 1, 3], OUT.chunks(4)[.., 0..4]);
+}
+
+bom {
+  MountingHole_Pad { footprint = "MountingHole:MountingHole_2.2mm_M2_Pad"; bom = false; }
 }

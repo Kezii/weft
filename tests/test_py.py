@@ -107,6 +107,32 @@ class TestKicad2Weft(unittest.TestCase):
         self.assertEqual(kicad2weft.part_name('Lib:part'), 'part_')
         self.assertIn('\\n', kicad2weft.quote('a\nb'))
 
+    def test_slash_multifunction_aliases_and_collision_comments(self):
+        import io
+        sym = sx.loads(
+            '(symbol "MCU" (property "Reference" "U") (property "Value" "MCU")'
+            ' (symbol "MCU_1_1"'
+            '  (pin power_in line (at 0 0 0) (length 2.54) (name "GND" (effects)) (number "1" (effects)))'
+            '  (pin bidirectional line (at 0 2.54 0) (length 2.54) (name "PA5/ADC5/DAC2" (effects)) (number "2" (effects)))'
+            '  (pin bidirectional line (at 0 5.08 0) (length 2.54) (name "PA8/TIM1_CH1" (effects)) (number "3" (effects)))'
+            '  (pin bidirectional line (at 0 7.62 0) (length 2.54) (name "PE9/TIM1_CH1" (effects)) (number "4" (effects)))'
+            '  (pin input line (at 0 10.16 0) (length 2.54) (name "ADJ/GND" (effects)) (number "5" (effects)))'
+            '  (pin bidirectional line (at 0 12.7 0) (length 2.54) (name "PB9/IO" (effects)) (number "D7" (effects)))'
+            '  (pin bidirectional line (at 0 15.24 0) (length 2.54) (name "PB4A/D7/IO7" (effects)) (number "M14" (effects)))))'
+        )
+        buf = io.StringIO()
+        kicad2weft.emit(_StubLib({'Mcu:MCU': sym}), 'Mcu:MCU', buf)
+        out = buf.getvalue()
+        self.assertIn('alias PA5, ADC5, DAC2 = "PA5/ADC5/DAC2";', out)
+        self.assertIn('alias PA8 = "PA8/TIM1_CH1";', out)
+        self.assertIn('alias PE9 = "PE9/TIM1_CH1";', out)
+        self.assertIn('alias ADJ = "ADJ/GND";', out)
+        self.assertIn('alias PB4A, IO7 = "PB4A/D7/IO7";', out)
+        self.assertNotIn('alias TIM1_CH1', out.split('//')[0])
+        self.assertIn('// ambiguous `/` alias: TIM1_CH1 ("PA8/TIM1_CH1", "PE9/TIM1_CH1")', out)
+        self.assertIn('// skipped `/` alias GND on "ADJ/GND": already a pin name', out)
+        self.assertIn('// skipped `/` alias D7 on "PB4A/D7/IO7": already a pin name', out)
+
 
 class TestIr2Sch(unittest.TestCase):
     def _write_sym_and_ir(self, tmp, pins_sexpr, comp):
@@ -218,6 +244,39 @@ class TestIr2Sch(unittest.TestCase):
         self.assertEqual(ir2sch.uid('stem', 'root'), ir2sch.uid('stem', 'root'))
         self.assertNotEqual(ir2sch.uid('a', 'pin', '1'), ir2sch.uid('a', 'nc', '1'))
 
+    def test_in_bom_false_keeps_dnp_no(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sym, ir = self._write_sym_and_ir(
+                tmp,
+                '(pin passive line (at 0 0 0) (length 2.54) (name "1" (effects)) (number "1" (effects)))',
+                {
+                    'ref': 'H1',
+                    'prefix': 'H',
+                    'path': 'H1',
+                    'part': 'Part',
+                    'lib_id': 'Test:Part',
+                    'value': 'Hole',
+                    'footprint': 'Hole_M2',
+                    'fitted': True,
+                    'in_bom': False,
+                    'fields': {},
+                    'symbol_pins': [['1', '1', 'Passive']],
+                    'pins': {'1': 'VCC'},
+                    'nc': [],
+                },
+            )
+            out_path = os.path.join(tmp, 'hole.kicad_sch')
+            r = subprocess.run(
+                [sys.executable, os.path.join(PY_DIR, 'ir2sch.py'), ir, '-o', out_path, '-s', f'Test={sym}'],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out_path, encoding='utf-8') as f:
+                text = f.read()
+            self.assertIn('(in_bom no)', text)
+            self.assertIn('(dnp no)', text)
+
 
 class TestNetlistAndNetdiff(unittest.TestCase):
     def test_value_normalization(self):
@@ -226,6 +285,9 @@ class TestNetlistAndNetdiff(unittest.TestCase):
         self.assertEqual(netdiff.norm_value('100nF'), netdiff.norm_value('0.1u'))
         self.assertEqual(netdiff.norm_value('10R'), netdiff.norm_value('10'))
         self.assertNotEqual(netdiff.norm_value('10RR'), netdiff.norm_value('10'))
+        self.assertEqual(netdiff.norm_lib('Device:C_Small'), 'Device:C')
+        self.assertEqual(netdiff.norm_lib('Device:C_Small', strict_lib=True), 'Device:C_Small')
+        self.assertEqual(netdiff.norm_lib('Other:C_Small'), 'Other:C_Small')
 
     def test_netlist_parses_dnp_and_netdiff_detects_mismatch(self):
         def make_net(dnp):

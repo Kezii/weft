@@ -9,11 +9,11 @@ It is isomorphic to a KiCad schematic (without 2D placement) and adds modules, s
 - Single-binary CLI (`weft`) and built-in LSP server (`weft lsp`)
 - Direct KiCad symbol import: stock libraries (`use kicad::Device`), project libraries (`[libs]`, `sym-lib-table`, `easyeda2kicad`)
 - Series/shunt chain notation (`~`, `--`, `[...]`), repeat multipliers (`23 * [...]`, `2 * L(...)`), polarized end checks (`[A, K]`)
-- Part composition, signal arrays & nested interfaces (`interface`, `iface`, `dq[0..8]`, `dq[0, 1, 4, 5]`), typed component ports
-- Loop-free vectorial primitives: parameterized modules (`const`), module-call broadcasting, array field projection (`ck.p`), `.chunks(K)[.., ...]`, component arrays (`led[3] = Part()`), `.pins`, and `.join`
-- Compile-time checks: unconnected pins, single-connection typos, fighting outputs, undriven inputs, connected `Nc` pins
-- Separate manufacturing data (`bom.weft`): footprints, distributor codes, DNP (`fitted = false`), generic and JLCPCB BOM export
-- Stable designators across source edits (`weft.lock`)
+- Part composition, pin aliases & direction overrides (`alias`, `dir`, automatic `/` multifunction pin unpacking), signal arrays & nested interfaces (`interface`, `iface`, `dq[0..8]`), typed component ports
+- Loop-free vectorial primitives: parameterized modules (`const`), module-call broadcasting, array field projection (`ck.p`), `.chunks(K)[.., ...]`, component arrays (`led[3] = Part()`), `.pins`, `.join`, and tuple splatting (`(u1.tx, u1.rx) ~ (u2.rx, u2.tx)`)
+- Compile-time checks: unconnected pins (`nc` on pins, interfaces, or slices), single-connection typos, fighting outputs, undriven inputs, connected `Nc` pins
+- Hierarchical manufacturing data (`bom.weft` and module-scoped `bom` blocks): footprints, distributor codes, DNP (`fitted = false`), PCB copper features (`bom = false`), generic and JLCPCB BOM export
+- Stable designators across source edits (`weft.lock`) and explicit KiCad export net labels (`net v3v3 "+3.3V";`)
 - Standalone `.kicad_sch` builds or KiCad project sub-sheets (`[sheets]` in `Weft.toml`)
 - Netlist equivalence tests against reference `.kicad_sch` files (`weft test`, `weft diff`)
 
@@ -76,6 +76,7 @@ use std::iface::{DiffPair, I2c};
 part UsbC = USB_C_Receptacle {
   iface usb2 : DiffPair = ("D+", "D-");
   iface tx1  : DiffPair = ("TX1+", "TX1-");
+  iface rx1  : DiffPair = ("RX1+", "RX1-");
 }
 
 // One capacitor per signal in the bundle (2 capacitors total).
@@ -92,7 +93,7 @@ module PullUps(i2c: I2c, v1v8) {
 module UsbPower(j: UsbC, vbus, gnd) {
   j.VBUS ~ vbus;
   gnd ~ j.GND ~ j.SHIELD;
-  nc j.SBU1, j.SBU2;
+  nc j.tx1, j.rx1, j.SBU1, j.SBU2;
 }
 ```
 
@@ -143,18 +144,20 @@ module MemoryBank(u: Fpga, dimm_dq[16], v1v1, gnd) {
 
 Full projects are in [examples/](examples/) (`usb_c`, `stm32sdr`, `kicad_project_integration`).
 
-### Manufacturing data (`bom.weft`)
+### Manufacturing data (`bom.weft` and module `bom` blocks)
 
-Keep footprints, part numbers, and DNP flags out of circuit files. Entries match by part lineage and normalized value (`4k7`, `4.7k`, `4700` match the same entry):
+Keep footprints, part numbers, DNP flags (`fitted = false`), and non-BOM copper flags (`bom = false`) in `bom` blocks. Reusable `.weft` modules can embed a module-scoped `bom` block with default footprints and part numbers; root `bom.weft` overrides or extends them per field:
 
 ```c
 use kicad::Device::{R, C};
+use kicad::Mechanical::MountingHole_Pad;
 
 bom {
-  R         { footprint = "Resistor_SMD:R_0402_1005Metric"; }
-  R(10k)    { LCSC = "C25744"; }
-  C         { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
-  R(0R)     { fitted = false; }  // DNP in KiCad and omitted from JLCPCB BOM
+  R                { footprint = "Resistor_SMD:R_0402_1005Metric"; }
+  R(10k)           { LCSC = "C25744"; }
+  C                { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+  R(0R)            { fitted = false; }  // DNP in KiCad and omitted from JLCPCB BOM
+  MountingHole_Pad { footprint = "MountingHole:MountingHole_2.2mm_M2_Pad"; bom = false; }
 }
 ```
 

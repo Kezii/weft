@@ -14,9 +14,11 @@ use     := "use" seg ("::" seg)* ("::" "*" | "::" "{" name ("," name)* "}")? ("a
 part    := "part" IDENT "=" ("kicad" STRING | path) "{" pbody* "}"
 pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ":" Dir ";"     // PTOK: ident, number or string
          | "pins" PTOK ("," PTOK)* ":" Dir ";"
+         | "alias" PTOK ("," PTOK)* "=" PTOK (":" Dir)? ";"
+         | "dir" PTOK ("," PTOK)* ":" Dir ";"
          | "iface" IDENT ("[" expr "]")? (":" path)? "=" igroup ";"
          | "ends" "=" "(" PTOK "," PTOK ")" ";"              // forward direction
-         | "polarized" "=" ("true" | "false") ";"
+         | ("polarized" | "fitted" | "bom") "=" ("true" | "false") ";"
          | IDENT "=" value ";"                              // a field
 igroup  := "(" ((PTOK | igroup) ,* | starget "=" (PTOK | igroup) ,*) ")"
 starget := IDENT ("." IDENT | "[" expr "]")*
@@ -24,7 +26,7 @@ interface := "interface" IDENT "{" (IDENT ("[" expr "]")? (":" (Dir | path))? ";
 module  := "module" IDENT "(" (port ",")* ")" "{" stmt* "}"
 port    := "const" IDENT ("=" scalar)?
          | IDENT ("[" expr "]")? (":" path ("[" expr "]")?)?
-stmt    := "net" (IDENT ("[" expr "]")?) ,+ (":" path ("[" expr "]")?)? ";"
+stmt    := "net" (IDENT ("[" expr "]")? STRING?) ,+ (":" path ("[" expr "]")?)? ";"
          | "nc" node ("," node)* ";"
          | IDENT ("[" expr "]")? "=" call ";"               // instance or component/module array
          | chain ";"
@@ -40,10 +42,13 @@ expr    := expr ("+" | "-" | "*" | "/" | "%") expr | "-" expr | atom
 atom    := INT | IDENT | "(" expr ")"
 ```
 
-`bom { Part(value)? { field = value; ...; fitted = true|false; } ... }` is accepted **only in the BOM file**.
-Fields are text; `fitted` is the one boolean field (`fitted = false`: DNP, inherits along the
-entries, exempts from `[bom] required` except `footprint`, kept out of the JLCPCB BOM,
-marked DNP / exclude-from-BOM in the schematic).
+`bom { Part(value)? { field = value; ...; fitted = true|false; bom = true|false; } ... }` is accepted
+both in the dedicated BOM file (`bom.weft`, which holds only `use` and `bom`) and inside `.weft`
+source files (scoped to components instantiated by modules in that file and its callees; outer
+`bom.weft` > caller `.weft` > callee `.weft` overrides field by field).
+Fields are text; `fitted` (`fitted = false`: DNP, `dnp yes` + `in_bom no`) and `bom` (`bom = false`:
+bare PCB copper features, `dnp no` + `in_bom no`, omitted from BOM exports) are booleans; both
+exempt from `[bom] required` except `footprint`.
 A standalone call used as a statement (`Sub(a, b);`) is a chain of one element.
 
 ## Items
@@ -59,9 +64,12 @@ the same name are an error only when that name is used (qualify or import explic
 - `part X = kicad "Lib:Sym" { ... }` — normally generated into the library files
   (prefix, value, pins with types). Hand-written only for tests/small fakes
   (see `tests/unconnected.weft`).
-- `part Y = X { field = v; iface ...; }` — refinement of **one** base. May set/add
-  fields and add `iface` groupings. **Cannot add pins** ("a composition cannot add pins")
-  and **`A + B` is not implemented**.
+- `part Y = X { field = v; alias ...; dir ...; iface ...; }` — refinement of **one** base. May
+  set/add fields, declare `alias` names (with optional `: Dir`), override existing pin directions
+  with `dir P1, P2 : Dir;`, set `fitted`/`bom` defaults, and add `iface` groupings.
+  (`kicad2weft` automatically unpacks unambiguous `/`-separated multifunction pin names into
+  `alias` lines in converted libraries, documenting collisions in comments.) **Cannot add physical
+  pins** ("a composition cannot add pins") and **`A + B` is not implemented**.
 - Fields are free-form text (`prefix`, `value`, `footprint`, `datasheet`, any name).
   A refinement may introduce a new field; instances can then set it by name.
 - `ends = (A, K)`: the two ends of a two-terminal, in its **forward direction**
@@ -110,9 +118,9 @@ are reported once in diagnostics. Modules cannot appear inside a chain.
 
 | form | meaning |
 |---|---|
-| `net a, b;` | declare nets (exempt from the single-connection check) |
+| `net a, b "+B";` | declare nets (optional string sets the emitted KiCad net label) |
 | `net x : Iface;` | local bundle (one net per signal; reach one as `x.sig`) |
-| `nc u.P, v["X"];` | mark pins not connected (drawn as no-connect flags); pins only |
+| `nc u.P, j.tx1, u.cb[0..4];` | mark pins, part interfaces, sub-signals, or slices not connected |
 | `u = Part(args);` | named instance |
 | `a ~ b ~ c;` | nodes on the same net |
 | `a -- R(1k) -- b;` | parts in series; consecutive parts get an anonymous net (`_N1`) |
@@ -124,7 +132,7 @@ are reported once in diagnostics. Modules cannot appear inside a chain.
 | `led[3] = Ws2816a();` | component/module array (`led.DI`, `led.VDD.join`, `led[0..2].DO`, `nc led[2].DO`) |
 | `a -- x: R(1k) -- b;` | named part inside a chain (`x.1` etc. usable afterwards) |
 | `a -- LED("Y")[A, K] -- b;` | a two-terminal with its ends named: `A` on the left, `K` on the right |
-| `(a, b[0..3]) ~ iface;` | tuple of nets / sub-bundles splatted in leaf order |
+| `(u1.tx, u1.rx) ~ (u2.rx, u2.tx);` | tuple of nets / sub-bundles splatted in leaf order (e.g. UART TX/RX crossover) |
 
 - Elements of `~`/`--` are nodes: net, port, `u.PIN`, `u.3`, `u["D+"]`, single signal
   `u.i2c.scl`, bundle `u.i2c`.
@@ -144,7 +152,8 @@ are reported once in diagnostics. Modules cannot appear inside a chain.
 ## Part arguments
 
 `Part(positional?, name = value, ...)`: the positional is the **value** (second positional is an
-error). `name` must be a field of the part, or one of `value, footprint, datasheet, ref`.
+error). `name` must be a field of the part, or one of `value, footprint, datasheet, ref, fitted,
+bom, tol, voltage, current, power` (`fitted` and `bom` take booleans `true`/`false`).
 `ref = "R5"` forces a designator. Values are not typed or unit-checked: `R(4.7k)`, `C(100nF)`,
 `Crystal(25MHz)`, `LED("GREEN")`, `C0805(1uF)` all just store text (compared by
 magnitude only when matching BOM entries).
@@ -204,7 +213,7 @@ reference = "ref.kicad_sch"
 ```
 weft new NAME | build [FILE -o OUT [-s SYM]... [--top M]] | check [FILE] | ir [FILE]
 weft bom [-o OUT.csv] [--format generic|jlcpcb]      # error if a required field is missing
-weft test | diff A B [--names] [--strict-pins] [--no-footprint]
+weft test | diff A B [--names] [--strict-pins] [--strict-lib] [--no-footprint]
 weft import SCH.kicad_sch | LIB:SYM... [-s LIB.kicad_sym] [-o FILE.weft]
 weft lib sync [LIB...] | lib path | lsp
 ```

@@ -2,7 +2,7 @@
 ; their prefix when a theme lacks them). Patterns do not overlap, so the
 ; result does not depend on the editor's precedence rules.
 
-["use" "as" "part" "kicad" "pin" "pins" "iface" "interface" "module" "const" "net" "nc" "bom"] @keyword
+["use" "as" "part" "kicad" "pin" "pins" "alias" "dir" "iface" "interface" "module" "const" "net" "nc" "bom"] @keyword
 
 ["--" "~" ".." "..=" "+" "-" "*" "/" "%"] @operator
 (glob) @operator

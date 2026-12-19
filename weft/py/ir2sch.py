@@ -170,6 +170,7 @@ def main():
             # designators are provisional: there, the component's identity.
             key = f"{c['path'] if args.sheet else c['ref']}#{unit}"
             fitted = c.get('fitted', True)
+            in_bom = fitted and c.get('in_bom', True)
             prefix = c.get('prefix') or c['ref'].rstrip('0123456789')
             fields_ci = {k.lower(): v for k, v in c['fields'].items()}
             sym_ds = symlib.prop(sym, 'Datasheet') or ''
@@ -188,7 +189,7 @@ def main():
             std_keys = {'reference', 'value', 'footprint', 'datasheet'}
             props += [(k, v, True) for k, v in c['fields'].items() if k.lower() not in std_keys]
             node = [A('symbol'), [A('lib_id'), c['lib_id']], [A('at'), ox, oy, 0], [A('unit'), unit],
-                    [A('exclude_from_sim'), A('no')], [A('in_bom'), A('yes' if fitted else 'no')], [A('on_board'), A('yes')],
+                    [A('exclude_from_sim'), A('no')], [A('in_bom'), A('yes' if in_bom else 'no')], [A('on_board'), A('yes')],
                     [A('dnp'), A('no' if fitted else 'yes')], [A('uuid'), uid(key)]]
             for i, (k, v, hide) in enumerate(props):
                 node.append([A('property'), k, v, [A('at'), ox, oy + 2.54 * (i - 2), 0], hidden() if hide else font()])

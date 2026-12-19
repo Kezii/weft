@@ -18,7 +18,7 @@ use crate::diag::{Error, Loc, Result};
 use crate::elab::nets::Nets;
 use crate::elab::resolve::one_pin;
 use crate::parse::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) struct Comp {
     /// The scope it was created in (index into Elab::scopes).
@@ -87,6 +87,7 @@ impl<'c> R<'c> {
 /// components' nets in their lock identity.
 pub(crate) struct ScopeInfo {
     pub(crate) parent: Option<usize>,
+    pub(crate) file: usize,
     pub(crate) inst: Inst,
     /// (rank, order, net, label): ports rank 0, local nets 1.
     pub(crate) labels: Vec<(usize, usize, usize, String)>,
@@ -116,11 +117,12 @@ struct Scope {
     depth: usize,
     binds: HashMap<String, Bind>,
     anon: HashMap<String, usize>,
+    seen_exports: HashSet<String>,
 }
 
 impl Scope {
     fn new(id: usize, file: usize, prefix: String, depth: usize) -> Self {
-        Scope { id, file, prefix, depth, binds: HashMap::new(), anon: HashMap::new() }
+        Scope { id, file, prefix, depth, binds: HashMap::new(), anon: HashMap::new(), seen_exports: HashSet::new() }
     }
 }
 
@@ -153,8 +155,8 @@ impl<'a> Elab<'a> {
         }
     }
 
-    fn new_scope(&mut self, parent: Option<usize>, inst: Inst) -> usize {
-        self.scopes.push(ScopeInfo { parent, inst, labels: Vec::new(), comps: Vec::new() });
+    fn new_scope(&mut self, parent: Option<usize>, file: usize, inst: Inst) -> usize {
+        self.scopes.push(ScopeInfo { parent, file, inst, labels: Vec::new(), comps: Vec::new() });
         self.scopes.len() - 1
     }
 
@@ -293,7 +295,7 @@ impl<'a> Elab<'a> {
                 }
             }
         }
-        let sid = self.new_scope(None, Inst::Top);
+        let sid = self.new_scope(None, id.0, Inst::Top);
         let mut scope = Scope::new(sid, id.0, String::new(), 0);
         self.instantiate(def, &mut scope, ports)
     }
@@ -361,17 +363,25 @@ impl<'a> Elab<'a> {
                     if self.defs.shape_stride(&shape) > MAX_ARRAY_LEN * 4 {
                         return Err(Error::at(&n.loc, format!("net `{n}` exceeds maximum flattened signal count")));
                     }
+                    let stem = if let Some((exp, eloc)) = &d.export {
+                        if !scope.seen_exports.insert(exp.clone()) {
+                            return Err(Error::at(eloc, format!("net export name `{exp:?}` declared twice in this module")));
+                        }
+                        format!("{}{exp}", scope.prefix)
+                    } else {
+                        format!("{}{n}", scope.prefix)
+                    };
                     let b = match shape {
                         Shape::Net => {
                             let id = self.nets.new_net();
                             self.nets.mark_explicit(id);
                             let o = self.tick();
-                            self.nets.name(id, scope.depth, o, format!("{}{n}", scope.prefix));
+                            self.nets.name(id, scope.depth, o, stem);
                             self.label(scope.id, 1, id, n.to_string());
                             Bind::Net(id)
                         }
                         shape => {
-                            let nets = self.new_bundle(&shape, scope.depth, &format!("{}{n}", scope.prefix));
+                            let nets = self.new_bundle(&shape, scope.depth, &stem);
                             let leaves = self.defs.shape_leaves(&shape);
                             for ((_, ds), &id) in leaves.iter().zip(&nets) {
                                 self.label(scope.id, 1, id, format!("{n}{ds}"));
@@ -589,15 +599,28 @@ impl<'a> Elab<'a> {
                 }
                 Arg::Named(k, v, l) => (k.to_string(), v, l),
             };
-            let text = match (v, elem_idx) {
+            let (v_elem, v_loc) = match (v, elem_idx) {
                 (Value::Array(vs, aloc), Some((idx, total))) => {
                     if vs.len() != total {
                         return Err(Error::at(aloc, format!("array argument has {} values, expected {total}", vs.len())));
                     }
-                    self.eval_scalar_arg(&vs[idx], aloc, scope)?
+                    (&vs[idx], aloc)
                 }
-                _ => self.eval_scalar_arg(v, loc, scope)?,
+                _ => (v, loc),
             };
+            if matches!(k.as_str(), "fitted" | "bom") {
+                let flag = match v_elem {
+                    Value::Node(n) if n.subs.is_empty() && matches!(n.base.text.as_str(), "true" | "false") => n.base.text == "true",
+                    _ => return Err(Error::at(v_loc, format!("field `{k}` takes `true` or `false`"))),
+                };
+                if k == "fitted" {
+                    part.fitted = Some(flag);
+                } else {
+                    part.in_bom = Some(flag);
+                }
+                continue;
+            }
+            let text = self.eval_scalar_arg(v_elem, v_loc, scope)?;
             if !INSTANCE_FIELDS.contains(&k.as_str()) && part.field(&k).is_none() {
                 return Err(Error::at(loc, format!("part `{}` has no field `{k}`", part.name)));
             }
@@ -834,7 +857,7 @@ impl<'a> Elab<'a> {
                     )
                 }
             };
-            let sid = self.new_scope(Some(scope.id), si);
+            let sid = self.new_scope(Some(scope.id), id.0, si);
             let mut sub = Scope::new(sid, id.0, format!("{}{inst}.", scope.prefix), scope.depth + 1);
             self.instantiate(def, &mut sub, ports)?;
             let port_map = def
@@ -1030,31 +1053,97 @@ impl<'a> Elab<'a> {
         Ok(indices)
     }
 
+    fn select_pure_subs(&self, mut shape: Shape, mut indices: Vec<usize>, subs: &[Sub], owner: &str, scope: &Scope) -> Result<Vec<usize>> {
+        for sub in subs {
+            match sub {
+                Sub::Field(fname) if fname.text == "join" => {
+                    return Err(Error::at(&fname.loc, "cannot use `.join` in `nc`"));
+                }
+                Sub::Field(fname) => {
+                    let (sh, ns) = self.project_field(&shape, &indices, fname, owner)?;
+                    shape = sh;
+                    indices = ns;
+                }
+                Sub::Chunks(k_expr, cloc) => {
+                    let k = self.eval_len(k_expr, Some(scope))?;
+                    let (arr_len, elem_shape) = match &shape {
+                        Shape::Array(n, elem) => (*n, (**elem).clone()),
+                        Shape::Tuple(n) => (*n, Shape::Net),
+                        _ => {
+                            return Err(Error::at(
+                                cloc,
+                                format!("`.chunks({k})` requires an array, found `{}`", self.defs.shape_name(&shape)),
+                            ));
+                        }
+                    };
+                    if arr_len % k != 0 {
+                        return Err(Error::at(
+                            cloc,
+                            format!("cannot split length {arr_len} into chunks of {k} ({arr_len} is not divisible by {k})"),
+                        ));
+                    }
+                    shape = Shape::Array(arr_len / k, Box::new(Shape::Array(k, Box::new(elem_shape))));
+                }
+                Sub::Index { keep_outer, items, loc } => {
+                    let (sh, ns) = self.index_shape(&shape, &indices, (*keep_outer, items, loc), owner, scope)?;
+                    shape = sh;
+                    indices = ns;
+                }
+            }
+        }
+        Ok(indices)
+    }
+
     fn comp_pins(&mut self, node: &Node, scope: &Scope) -> Result<Vec<(usize, Vec<String>)>> {
-        let (cis, pin_sub) = match scope.binds.get(node.base.as_str()).cloned() {
-            Some(Bind::Comp(ci)) => match node.subs.as_slice() {
-                [Sub::Field(sub)] => (vec![ci], sub),
-                _ => return Err(Error::at(&node.loc, format!("a single pin is needed: `{}.NAME`", node.base))),
-            },
-            Some(Bind::CompArray(cis)) => match node.subs.as_slice() {
-                [Sub::Field(sub)] => (cis, sub),
-                [Sub::Index { keep_outer: false, items, loc }, Sub::Field(sub)] => {
+        let (cis, rest) = match scope.binds.get(node.base.as_str()).cloned() {
+            Some(Bind::Comp(ci)) => (vec![ci], node.subs.as_slice()),
+            Some(Bind::CompArray(cis)) => match node.subs.first() {
+                Some(Sub::Index { keep_outer: false, items, loc }) => {
                     let picked = if let [SliceItem::Single(idx_expr)] = items.as_slice() {
                         vec![cis[self.eval_index(idx_expr, cis.len(), scope)?]]
                     } else {
                         self.eval_slice_indices(items, cis.len(), loc, scope)?.into_iter().map(|i| cis[i]).collect()
                     };
-                    (picked, sub)
+                    (picked, &node.subs[1..])
                 }
-                _ => return Err(Error::at(&node.loc, format!("a pin is needed: `{}[i].NAME` or `{}.NAME`", node.base, node.base))),
+                _ => (cis, node.subs.as_slice()),
             },
             _ => return Err(Error::at(&node.loc, format!("`{}` is not a component", node.base))),
         };
-        let nums = self.comps[cis[0]].part.lookup(pin_sub);
-        if nums.is_empty() {
-            let p = &self.comps[cis[0]].part;
-            return Err(Error::at(&node.loc, format!("`{}` ({}) has no pin `{pin_sub}`; pins: {}", node.base, p.name, p.pin_names())));
-        }
+        let Some(Sub::Field(first)) = rest.first() else {
+            return Err(Error::at(&node.loc, format!("a pin or interface is needed: `{}.NAME`", node.base)));
+        };
+        let owner = format!("{}.{first}", node.base);
+        let part_iface = self.comps[cis[0]].part.ifaces.iter().find(|i| i.name == first.text).cloned();
+        let nums = if let Some(pi) = part_iface {
+            let init: Vec<usize> = (0..pi.pins.len()).collect();
+            let selected = self.select_pure_subs(pi.shape, init, &rest[1..], &owner, scope)?;
+            let mut nums = Vec::new();
+            for idx in selected {
+                for num in self.comps[cis[0]].part.lookup(&pi.pins[idx]) {
+                    if !nums.contains(&num) {
+                        nums.push(num);
+                    }
+                }
+            }
+            nums
+        } else {
+            let all_nums = self.comps[cis[0]].part.lookup(first);
+            if all_nums.is_empty() {
+                let p = &self.comps[cis[0]].part;
+                return Err(Error::at(&node.loc, format!("`{}` ({}) has no pin `{first}`; pins: {}", node.base, p.name, p.pin_names())));
+            }
+            match &rest[1..] {
+                [] => all_nums,
+                [Sub::Field(p), tail @ ..] if p.text == "pins" => {
+                    let init: Vec<usize> = (0..all_nums.len()).collect();
+                    let sh = Shape::Array(all_nums.len(), Box::new(Shape::Net));
+                    let selected = self.select_pure_subs(sh, init, tail, &format!("{owner}.pins"), scope)?;
+                    selected.into_iter().map(|i| all_nums[i].clone()).collect()
+                }
+                _ => return Err(Error::at(&node.loc, format!("`{owner}` is a single pin, it has no sub-signals"))),
+            }
+        };
         Ok(cis.into_iter().map(|ci| (ci, nums.clone())).collect())
     }
 
@@ -1728,6 +1817,16 @@ impl<'a> Elab<'a> {
                     pins.push((num.clone(), name.clone()));
                 }
             }
+            let mut file_chain = Vec::new();
+            let mut cur = Some(c.scope);
+            while let Some(sid) = cur {
+                let fi = self.scopes[sid].file;
+                if file_chain.last() != Some(&fi) {
+                    file_chain.push(fi);
+                }
+                cur = self.scopes[sid].parent;
+            }
+            file_chain.reverse();
             let prefix = c.part.field("prefix").filter(|p| !p.is_empty()).unwrap_or_else(|| split_ref(&refs[i]).0).to_string();
             comps.push(OutComp {
                 ref_: refs[i].clone(),
@@ -1737,7 +1836,11 @@ impl<'a> Elab<'a> {
                 part_id: c.part.lineage.last().cloned().unwrap_or_default(),
                 lineage: c.part.lineage.clone(),
                 bom_fields: Vec::new(),
-                fitted: true,
+                fitted: c.part.fitted.unwrap_or(true),
+                in_bom: c.part.in_bom.unwrap_or(true),
+                source_fitted: c.part.fitted,
+                source_in_bom: c.part.in_bom,
+                file_chain,
                 lib_id: c.part.lib_id.clone(),
                 fields: c.part.fields.iter().filter(|(k, v)| k != "prefix" && !v.is_empty()).cloned().collect(),
                 symbol_pins: c.part.pins.iter().map(|p| (p.number.clone(), p.name.clone().unwrap_or_default(), p.dir.clone())).collect(),
@@ -2103,5 +2206,57 @@ module Root(VIN, VOUT, V1, V2, V3V3, GND, DIN, FP_DQ[16], DM_DQ[16]) {
         );
         assert!(err("interface Dp { p; n; } module Root(ck[2]: Dp, G) { ck.join -- R(1k) -- G; }").contains("cannot `.join`"));
         assert!(err("module Root(A, B) { A -- 0 * R(1k) -- B; }").contains("repeat count must be at least 1"));
+    }
+
+    #[test]
+    fn aliases_dirs_nc_on_interfaces_and_export_net_names() {
+        let d = run(r#"
+interface DiffPair { p; n; }
+part RawChip = kicad "Lib:RawChip" {
+  prefix = "U";
+  pin "PA5/ADC5/DAC2" = 1 : Unspecified;
+  pin PG = 2 : Unspecified;
+  pin "TX1+" = 3 : Unspecified;
+  pin "TX1-" = 4 : Unspecified;
+  pins 5, 6, 7, 8 : Unspecified;
+  alias PA5, ADC5, DAC2 = "PA5/ADC5/DAC2";
+}
+part MyChip = RawChip {
+  alias vsense = PA5 : In;
+  dir PG : Od;
+  iface tx1 : DiffPair = ("TX1+", "TX1-");
+  iface cb[4] = (5, 6, 7, 8);
+}
+module Root() {
+  net v3v3 "+3.3V", gnd "GND_PWR";
+  u = MyChip();
+  v3v3 -- R(10k, tol = "0.1%") -- u.vsense -- R(10k, fitted = false) -- gnd;
+  v3v3 -- R(100k) -- u.PG;
+  nc u.tx1, u.cb[0..2], u.cb[2..4];
+}
+"#)
+        .unwrap();
+
+        let net_names: BTreeSet<&str> = d.nets.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(net_names.contains("+3.3V"), "missing +3.3V in {net_names:?}");
+        assert!(net_names.contains("GND_PWR"), "missing GND_PWR in {net_names:?}");
+
+        let chip = d.comps.iter().find(|c| c.part == "MyChip").unwrap();
+        let nc_set: BTreeSet<&str> = chip.nc.iter().map(String::as_str).collect();
+        assert_eq!(nc_set, BTreeSet::from(["3", "4", "5", "6", "7", "8"]));
+
+        // `dir PG : Od` enforces ERC: driving `u.PG` with a push-pull `PowerOut` (`Reg.VOUT`) must fail!
+        let fighting = err(r#"
+part Raw = kicad "Lib:Raw" { prefix = "U"; pin PG = 1 : Unspecified; }
+part Refined = Raw { dir PG : Od; }
+module Root(VIN, GND) {
+  r = Reg(); r.VIN ~ VIN; r.GND ~ GND;
+  u = Refined(); u.PG ~ r.VOUT;
+}
+"#);
+        assert!(fighting.contains("several outputs driving it"), "got: {fighting}");
+
+        // Duplicate export net names in the same module are rejected
+        assert!(err("module Root() { net a \"+3V3\", b \"+3V3\"; }").contains("declared twice"));
     }
 }

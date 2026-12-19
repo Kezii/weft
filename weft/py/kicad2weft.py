@@ -25,9 +25,9 @@ DIRS = {
 
 IDENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*$')
 KEYWORDS = {
-    'part', 'pin', 'pins', 'module', 'interface', 'iface', 'net', 'nc',
-    'use', 'as', 'bom', 'ends', 'polarized', 'true', 'false',
-    'kicad', 'self', 'super', 'crate', 'Self',
+    'part', 'pin', 'pins', 'alias', 'dir', 'module', 'interface', 'iface',
+    'net', 'nc', 'use', 'as', 'bom', 'const', 'ends', 'polarized', 'fitted',
+    'true', 'false', 'kicad', 'self', 'super', 'crate', 'Self',
 }
 
 
@@ -115,6 +115,36 @@ def emit(lib, lib_id, out, name=None):
     width = max((len(tok(n)) for (n, _, _) in named), default=0)
     for pin_name, d, nums in named:
         out.write(f'  pin {tok(pin_name):<{width}} = {", ".join(tok(n) for n in nums)} : {d};\n')
+
+    # Unpack unambiguous `/`-separated multifunction pin names into explicit
+    # `alias` declarations; document colliding segments as comments so users
+    # can copy-paste the alias they want into a `part` refinement.
+    distinct_pin_names = list(OrderedDict.fromkeys(pn for (pn, _, _) in named))
+    exact_names = set(distinct_pin_names) | {str(p['number']) for p in uniq}
+    pin_segs = OrderedDict()
+    seg_pins = OrderedDict()
+    for pn in distinct_pin_names:
+        if '/' not in pn:
+            continue
+        segs = []
+        for raw in pn.split('/'):
+            if IDENT.match(raw) and raw not in KEYWORDS and raw not in segs:
+                segs.append(raw)
+        if segs:
+            pin_segs[pn] = segs
+            for s in segs:
+                seg_pins.setdefault(s, []).append(pn)
+    for pn, segs in pin_segs.items():
+        unamb = [s for s in segs if s not in exact_names and len(seg_pins[s]) == 1]
+        if unamb:
+            out.write(f'  alias {", ".join(unamb)} = {tok(pn)};\n')
+    for s, pns in seg_pins.items():
+        if s in exact_names:
+            out.write(f'  // skipped `/` alias {s} on {", ".join(quote(p) for p in pns)}: already a pin name\n')
+        elif len(pns) > 1:
+            out.write(f'  // ambiguous `/` alias: {s} ({", ".join(quote(p) for p in pns)})\n')
+            out.write(f'  //   alias {s} = {quote(pns[0])};\n')
+
     # A diode: two pins, named A and K. Its forward direction is A -> K, so a
     # chain places it without guessing, and it has to name its ends there.
     if len(uniq) == 2 and {p['name'] for p in uniq} == {'A', 'K'}:

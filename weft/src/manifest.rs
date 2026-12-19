@@ -114,6 +114,8 @@ pub struct Test {
     pub names: bool,
     #[serde(default)]
     pub strict_pins: bool,
+    #[serde(default)]
+    pub strict_lib: bool,
     #[serde(default = "yes")]
     pub footprints: bool,
 }

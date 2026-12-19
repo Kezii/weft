@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub const DIRS: &[&str] = &["In", "Out", "Io", "Od", "Oe", "Tri", "Passive", "PowerIn", "PowerOut", "Nc", "Free", "Unspecified"];
 
 /// Fields an instance can always set, besides the part's own.
-pub const INSTANCE_FIELDS: &[&str] = &["value", "footprint", "datasheet", "ref"];
+pub const INSTANCE_FIELDS: &[&str] = &["value", "footprint", "datasheet", "ref", "fitted", "bom", "tol", "voltage", "current", "power"];
 
 /// What a `use` brought into a file's scope.
 #[derive(Debug, Clone)]
@@ -107,6 +107,8 @@ pub struct Part {
     pub lib_id: String,
     pub fields: Vec<(String, String)>,
     pub pins: Vec<Pin>,
+    /// `(alias_name, target_pin_numbers)`
+    pub aliases: Vec<(String, Vec<String>)>,
     pub ifaces: Vec<PartIface>,
     /// Composition chain, root first: [Device::R, usb_c::R0402].
     pub lineage: Vec<DefId>,
@@ -115,6 +117,10 @@ pub struct Part {
     pub ends: Option<(String, String)>,
     /// A polarised two-terminal must name its ends in a chain.
     pub polarized: bool,
+    /// Optional default `fitted` flag from `part` definition.
+    pub fitted: Option<bool>,
+    /// Optional default `bom` (`in_bom`) flag from `part` definition.
+    pub in_bom: Option<bool>,
 }
 
 impl Part {
@@ -150,11 +156,14 @@ impl Part {
         }
     }
 
-    /// Pin numbers matching a pin name or a pin number.
+    /// Pin numbers matching a pin name, an alias, or a pin number.
     pub(crate) fn lookup(&self, s: &str) -> Vec<String> {
         let by_name: Vec<String> = self.pins.iter().filter(|p| p.name.as_deref() == Some(s)).map(|p| p.number.clone()).collect();
         if !by_name.is_empty() {
             return by_name;
+        }
+        if let Some((_, nums)) = self.aliases.iter().find(|(a, _)| a == s) {
+            return nums.clone();
         }
         self.pins.iter().filter(|p| p.number == s).map(|p| p.number.clone()).collect()
     }
@@ -636,10 +645,13 @@ impl<'a> Defs<'a> {
                     lib_id: lib_id.clone(),
                     fields: Vec::new(),
                     pins: Vec::new(),
+                    aliases: Vec::new(),
                     ifaces: Vec::new(),
                     lineage: Vec::new(),
                     ends: None,
                     polarized: false,
+                    fitted: None,
+                    in_bom: None,
                 }
             }
             PartBase::Part(path) => {
@@ -675,6 +687,50 @@ impl<'a> Defs<'a> {
         }
         for (k, v) in &def.fields {
             part.set_field(k, v);
+        }
+        for ad in &def.aliases {
+            let nums = part.lookup(&ad.target);
+            if nums.is_empty() {
+                return Err(Error::at(&ad.target.loc, format!("`{}` has no pin `{}`; pins: {}", part.name, ad.target, part.pin_names())));
+            }
+            if let Some((d, dloc)) = &ad.dir {
+                if !DIRS.contains(&d.as_str()) {
+                    return Err(Error::at(dloc, format!("unknown direction `{d}`; valid: {}", DIRS.join(", "))));
+                }
+                for p in &mut part.pins {
+                    if nums.contains(&p.number) {
+                        p.dir = d.clone();
+                    }
+                }
+            }
+            for aname in &ad.names {
+                if part.ifaces.iter().any(|i| i.name == aname.text) || !part.lookup(aname).is_empty() {
+                    return Err(Error::at(&aname.loc, format!("`{}` already has a pin, alias or interface named `{aname}`", part.name)));
+                }
+                part.aliases.push((aname.to_string(), nums.clone()));
+            }
+        }
+        for dd in &def.dirs {
+            if !DIRS.contains(&dd.dir.as_str()) {
+                return Err(Error::at(&dd.loc, format!("unknown direction `{}`; valid: {}", dd.dir, DIRS.join(", "))));
+            }
+            for pname in &dd.pins {
+                let nums = part.lookup(pname);
+                if nums.is_empty() {
+                    return Err(Error::at(&pname.loc, format!("`{}` has no pin `{pname}`; pins: {}", part.name, part.pin_names())));
+                }
+                for p in &mut part.pins {
+                    if nums.contains(&p.number) {
+                        p.dir = dd.dir.clone();
+                    }
+                }
+            }
+        }
+        if let Some(f) = def.fitted {
+            part.fitted = Some(f);
+        }
+        if let Some(b) = def.in_bom {
+            part.in_bom = Some(b);
         }
         for decl in &def.ifaces {
             let base_shape = match &decl.ty {

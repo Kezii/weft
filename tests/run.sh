@@ -124,7 +124,9 @@ mutate "$usb" bom.weft   usb_c.bom_value_field compile_error 's/^  R {/  R { val
 mutate "$usb" bom.weft   usb_c.bom_unknown_part compile_error 's/^  R {/  Rx {/'
 mutate "$usb" bom.weft   usb_c.bom_not_a_part compile_error 's/^use kicad::Device::{R, C};/&\nuse usb_c::AcCouple;/; s/^}$/  AcCouple { MPN = "x"; }\n}/'
 mutate "$usb" bom.weft   usb_c.bom_def_inside compile_error '$a part X = R { }'
-mutate "$usb" usb_c.weft usb_c.bom_in_source  compile_error '$a bom { R { MPN = "x"; } }'
+mutate "$usb" usb_c.weft usb_c.bom_in_source_overridden equal '$a bom { R { footprint = "Resistor_SMD:R_0603_1608Metric"; } }'
+mutate "$usb" usb_c.weft usb_c.bom_in_source_fallback   differ '$a bom { R { footprint = "Resistor_SMD:R_0603_1608Metric"; } }' \
+       bom.weft '/^  R {/d'
 mutate "$usb" usb_c.weft usb_c.bom_one_override differ      's/a -- C(100nF) -- b;/a -- C(100nF, footprint = "Capacitor_SMD:C_0603_1608Metric") -- b;/'
 mutate "$usb" usb_c.weft usb_c.bom_new_group  differ        's/R(910k)/R(1M)/'
 
@@ -702,6 +704,10 @@ checkfail vec_len_mismatch 'use kicad::Device::R; module M(a, b) { a -- R(1k) --
   'vectorized arguments to `M` have different lengths: 2 (`a`) and 3 (`b`)'
 checkfail series_zero_repeat 'use kicad::Device::R; module Root(A, B) { A -- 0 * R(1k) -- B; }' \
   'repeat count must be at least 1, got 0'
+checkfail dup_export_net 'module Root() { net a "+3.3V", b "+3.3V"; }' \
+  'net export name `"+3.3V"` declared twice in this module'
+checkfail bad_dir_override 'use kicad::Device::R; part R2 = R { dir 1 : Bogus; } module Root() {}' \
+  'unknown direction `Bogus`'
 
 # ---- 3d. every pin is used ----
 f="$root/tests/unconnected.weft"

@@ -322,4 +322,55 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn alias_completion_hover_definition_and_rename() {
+        let src = concat!(
+            "part Base = kicad \"Lib:Base\" {\n",
+            "  prefix = \"U\";\n",
+            "  pin \"PA5/ADC5\" = 1 : Unspecified;\n",
+            "  alias PA5, ADC5 = \"PA5/ADC5\";\n",
+            "}\n",
+            "part Mcu = Base {\n",
+            "  alias vsense = PA5 : In;\n",
+            "}\n",
+            "module Root(SIG) {\n",
+            "  u = Mcu();\n",
+            "  u.vsense ~ SIG;\n",
+            "}\n",
+        );
+        let dir = tmp_project(&[("main.weft", src)]);
+        let main = dir.join("main.weft");
+        let text = std::fs::read_to_string(&main).unwrap();
+        let mut overlay = HashMap::new();
+        overlay.insert(main.clone(), text.clone());
+        let opts = Options { overlay, ..Default::default() };
+        let loaded = compile::load(&main, &opts).unwrap();
+        let mk = |line, col| Ctx {
+            path: &main,
+            text: &text,
+            line,
+            col,
+            opts: &opts,
+            last_good: None,
+            main: Some(main.clone()),
+            loaded: Some(&loaded),
+            designs: None,
+        };
+
+        // Hover on `u.vsense` (line 10, col 5) shows alias target & overridden direction `In`
+        let h = hover(&mk(10, 5)).expect("hover on u.vsense");
+        assert!(h.contains("alias of `PA5/ADC5`") && h.contains("*In*"), "got: {h}");
+
+        // Go-to-definition on `u.vsense` jumps to `alias vsense = PA5 : In;` (line 6)
+        let def_loc = definition(&mk(10, 5)).expect("definition on u.vsense");
+        assert_eq!(def_loc.line, 6);
+
+        // Checked rename of user alias `vsense` -> `vbus_adc` updates both declaration and `u.vsense`
+        let edits = nav::rename(&mk(10, 5), "vbus_adc").expect("rename vsense");
+        let [(p, nav::FileEdit::Spans(spans, _))] = edits.as_slice() else { panic!("unexpected rename edits") };
+        assert_eq!((p, spans.len()), (&main, 2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

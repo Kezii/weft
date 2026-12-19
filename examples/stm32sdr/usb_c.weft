@@ -34,7 +34,7 @@ part Hd3ss3220 = HD3SS3220RNHR {
   iface rx2     : DiffPair = (RX2p, RX2n);
   iface host_tx : DiffPair = (TXp, TXn);
   iface host_rx : DiffPair = (RXp, RXn);
-  iface i2c     : I2c      = (scl = "SCL/OUT2", sda = "SDA/OUT1");
+  iface i2c     : I2c      = (scl = SCL, sda = SDA);
 }
 
 module Esd2Pairs(x: DiffPair, y: DiffPair, gnd) {
@@ -63,7 +63,7 @@ module Hd3ss3220Config(u: Hd3ss3220, vbus, v3v3, gnd) {
   gnd ~ u.GND ~ u.EP ~ u.ENn_MUX ~ u.ENn_CC ~ u.PORT;
   gnd -- SolderJumper_2_Bridged() -- u.ADDR;   // bridged: I2C mode; cut: GPIO mode
   v3v3 -- R(200k) -- u.DIR;
-  v3v3 -- R(200k) -- u["INT_N/OUT3"];
+  v3v3 -- R(200k) -- u.INT_N;
   v3v3 -- R(4.7k) -- u.i2c;                     // one pull-up per line
 
   nc u.CURRENT_MODE, u.ID, u.VCONN_FAULT_N;
@@ -77,7 +77,7 @@ module UsbCPort(VBUS, V3V3, GND, usb2: DiffPair, host_tx: DiffPair, host_rx: Dif
   mux = Hd3ss3220();
   Hd3ss3220Config(mux, VBUS, V3V3, GND);
   mux.i2c ~ i2c;
-  mux["INT_N/OUT3"] ~ int_n;
+  mux.INT_N ~ int_n;
 
   j.VBUS ~ VBUS;
   GND ~ j.GND ~ j.SHIELD;

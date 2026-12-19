@@ -1,5 +1,41 @@
 [
   {
+    "type": "alias_declaration",
+    "named": true,
+    "fields": {
+      "direction": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "direction",
+            "named": true
+          }
+        ]
+      },
+      "target": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "pin_name",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "pin_name",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
     "type": "arguments",
     "named": true,
     "fields": {},
@@ -400,6 +436,32 @@
       "types": [
         {
           "type": "chain",
+          "named": true
+        }
+      ]
+    }
+  },
+  {
+    "type": "dir_declaration",
+    "named": true,
+    "fields": {
+      "direction": {
+        "multiple": false,
+        "required": true,
+        "types": [
+          {
+            "type": "direction",
+            "named": true
+          }
+        ]
+      }
+    },
+    "children": {
+      "multiple": true,
+      "required": true,
+      "types": [
+        {
+          "type": "pin_name",
           "named": true
         }
       ]
@@ -871,6 +933,16 @@
     "type": "net_item",
     "named": true,
     "fields": {
+      "export": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "string",
+            "named": true
+          }
+        ]
+      },
       "name": {
         "multiple": false,
         "required": true,
@@ -980,6 +1052,14 @@
       "multiple": true,
       "required": false,
       "types": [
+        {
+          "type": "alias_declaration",
+          "named": true
+        },
+        {
+          "type": "dir_declaration",
+          "named": true
+        },
         {
           "type": "ends_declaration",
           "named": true
@@ -1772,6 +1852,10 @@
     "named": false
   },
   {
+    "type": "alias",
+    "named": false
+  },
+  {
     "type": "as",
     "named": false
   },
@@ -1789,12 +1873,20 @@
     "named": false
   },
   {
+    "type": "dir",
+    "named": false
+  },
+  {
     "type": "ends",
     "named": false
   },
   {
     "type": "escape_sequence",
     "named": true
+  },
+  {
+    "type": "fitted",
+    "named": false
   },
   {
     "type": "glob",

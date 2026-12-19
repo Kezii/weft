@@ -350,21 +350,16 @@ fn elaborate(file: &Path, top: Option<&str>, opts: &Options, seen: &mut Vec<Path
 }
 
 fn check_bom_placement(files: &[SourceFile], bom_file: Option<usize>) -> Result<(), Error> {
-    // manufacturing data only in the BOM file, and nothing else there
+    // A dedicated BOM file (`[bom] file`, default `bom.weft`) holds only `use`
+    // and `bom`; source `.weft` files may also carry module-scoped `bom` blocks.
+    let Some(bf) = bom_file else { return Ok(()) };
+    if bf == 0 {
+        return Ok(());
+    }
     let mut errs = Vec::new();
-    for (fi, f) in files.iter().enumerate() {
-        for it in f.items.iter() {
-            match it {
-                Item::Bom(b) if Some(fi) != bom_file => {
-                    errs.push(Error::at(&b.loc, "`bom` belongs in the project's BOM file (`[bom] file` in Weft.toml, default bom.weft)"))
-                }
-                Item::Part(PartDef { loc, .. }) | Item::Interface(InterfaceDef { loc, .. }) | Item::Module(ModuleDef { loc, .. })
-                    if Some(fi) == bom_file =>
-                {
-                    errs.push(Error::at(loc, "the BOM file holds only `use` and `bom`: define this in a source file"))
-                }
-                _ => {}
-            }
+    for it in files[bf].items.iter() {
+        if let Item::Part(PartDef { loc, .. }) | Item::Interface(InterfaceDef { loc, .. }) | Item::Module(ModuleDef { loc, .. }) = it {
+            errs.push(Error::at(loc, "the BOM file holds only `use` and `bom`: define this in a source file"));
         }
     }
     if errs.is_empty() { Ok(()) } else { Err(Error::many(errs)) }
@@ -411,8 +406,12 @@ fn elaborate_with_defs(
             d.warnings.push(Error::at(&m.loc, format!("module `{}` is dead code: nothing calls it", m.name)));
         }
     }
+    let has_inline_bom = files.iter().any(|f| f.items.iter().any(|it| matches!(it, Item::Bom(_))));
     if let Some(cfg) = &opts.bom {
         crate::bom::apply(&mut d, defs, files, bom_file, cfg)?;
+    } else if has_inline_bom {
+        let default_cfg = crate::bom::Config { path: PathBuf::new(), required: Vec::new() };
+        crate::bom::apply(&mut d, defs, files, None, &default_cfg)?;
     }
     Ok(d)
 }

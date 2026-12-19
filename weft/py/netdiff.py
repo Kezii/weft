@@ -40,6 +40,13 @@ PREFIX = {'p': 1e-12, 'n': 1e-9, 'u': 1e-6, 'µ': 1e-6, 'μ': 1e-6, 'm': 1e-3,
           '': 1.0, 'k': 1e3, 'K': 1e3, 'M': 1e6, 'G': 1e9}
 
 
+def norm_lib(lib_id, strict_lib=False):
+    """Stock KiCad graphical `_Small` variants (`Device:C_Small` == `Device:C`)."""
+    if not strict_lib and lib_id.startswith('Device:') and lib_id.endswith('_Small'):
+        return lib_id[:-6]
+    return lib_id
+
+
 def norm_value(v):
     """'4.7k' == '4k7' == '4700' == '4.7kΩ'; '4R7' == '4.7'; '100nF' == '100n' == '0.1µF'."""
     t = v.strip()
@@ -61,10 +68,11 @@ def h(x):
 
 
 class Graph:
-    def __init__(self, path, use_fp, strict):
+    def __init__(self, path, use_fp, strict, strict_lib=False):
         self.comps, self.nets = netlist.load(path)
         self.use_fp = use_fp
         self.strict = strict
+        self.strict_lib = strict_lib
 
     def pin_key(self, ref, pin):
         if not self.strict and SYMMETRIC.match(self.comps[ref].lib):
@@ -73,7 +81,7 @@ class Graph:
 
     def initial(self, ref):
         c = self.comps[ref]
-        return h((c.lib, norm_value(c.value), c.footprint if self.use_fp else '', c.dnp))
+        return h((norm_lib(c.lib, self.strict_lib), norm_value(c.value), c.footprint if self.use_fp else '', c.dnp))
 
     def describe(self, ref):
         c = self.comps[ref]
@@ -119,11 +127,12 @@ def main():
     ap.add_argument('--names', action='store_true', help='also compare the names of declared nets')
     ap.add_argument('--no-footprint', action='store_true')
     ap.add_argument('--strict-pins', action='store_true')
+    ap.add_argument('--strict-lib', action='store_true', help='do not equate Device:*_Small symbols with Device:*')
     args = ap.parse_args()
 
     def open_graph(path):
         try:
-            return Graph(path, not args.no_footprint, args.strict_pins)
+            return Graph(path, not args.no_footprint, args.strict_pins, args.strict_lib)
         except OSError as e:
             sys.exit(f'netdiff: cannot read {path}: {e.strerror or e}')
         except ValueError as e:                       # malformed S-expressions
@@ -143,7 +152,8 @@ def main():
         for g in (ga, gb):
             for r, c in g.comps.items():
                 dnp = ' [DNP]' if c.dnp else ''
-                desc[g.initial(r)] = f'{c.lib} {c.value!r} {c.footprint if g.use_fp else ""}{dnp}'.rstrip()
+                lib = norm_lib(c.lib, g.strict_lib)
+                desc[g.initial(r)] = f'{lib} {c.value!r} {c.footprint if g.use_fp else ""}{dnp}'.rstrip()
         for k in sorted(set(ia) | set(ib), key=lambda k: desc[k]):
             if ia[k] != ib[k]:
                 print(f'  {ia[k]:3d} vs {ib[k]:3d}  {desc[k]}')

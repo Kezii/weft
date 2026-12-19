@@ -150,6 +150,10 @@ pub struct BomEntry {
     /// `fitted = false`: the part is not assembled (DNP). A boolean, not a
     /// text field: it says the component is absent, so it has no value.
     pub fitted: Option<bool>,
+    /// `bom = false`: excluded from BOM export and non-footprint required
+    /// fields (e.g. bare PCB copper features like mounting holes or test points),
+    /// while remaining `fitted` (not DNP) in KiCad unless `fitted = false`.
+    pub in_bom: Option<bool>,
     pub loc: Loc,
     /// The last character of the head (`)` or the part name): inlay hints go
     /// after it.
@@ -169,6 +173,23 @@ pub struct PinDecl {
     pub name: Option<Name>,
     pub numbers: Vec<Name>,
     pub dir: String,
+}
+
+/// `alias PA5, ADC5 = "PA5/ADC5" [: In];`
+#[derive(Debug)]
+pub struct AliasDecl {
+    pub names: Vec<Name>,
+    pub target: Name,
+    pub dir: Option<(String, Loc)>,
+    pub loc: Loc,
+}
+
+/// `dir PG, INT_N : Od;`
+#[derive(Debug)]
+pub struct DirDecl {
+    pub pins: Vec<Name>,
+    pub dir: String,
+    pub loc: Loc,
 }
 
 #[derive(Debug, Clone)]
@@ -223,12 +244,18 @@ pub struct PartDef {
     pub base: PartBase,
     pub fields: Vec<(String, String)>,
     pub pins: Vec<PinDecl>,
+    pub aliases: Vec<AliasDecl>,
+    pub dirs: Vec<DirDecl>,
     pub ifaces: Vec<IfaceDecl>,
     /// `ends = (A, K)`: the two ends of a two-terminal, in its forward
     /// direction. `None`: the order the pins are declared in.
     pub ends: Option<Box<Ends>>,
     /// `polarized = true`: it cannot go in a chain without naming its ends.
     pub polarized: Option<bool>,
+    /// Default `fitted = false` (DNP) on this part refinement.
+    pub fitted: Option<bool>,
+    /// Default `bom = false` (exclude from BOM) on this part refinement.
+    pub in_bom: Option<bool>,
     pub loc: Loc,
     /// The closing `}`.
     pub end: Loc,
@@ -385,6 +412,8 @@ pub struct ModuleDef {
 pub struct NetDecl {
     pub name: Name,
     pub len: Option<IntExpr>,
+    /// Optional explicit KiCad net label (`net v3v3 "+3.3V";`).
+    pub export: Option<(String, Loc)>,
 }
 
 #[derive(Debug)]

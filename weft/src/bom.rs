@@ -58,6 +58,7 @@ pub struct Config {
 
 /// A resolved entry.
 struct Entry<'a> {
+    file: usize,
     part: DefId,
     /// The composition chain of its part, root first.
     lineage: Vec<DefId>,
@@ -75,6 +76,9 @@ struct Entry<'a> {
     /// `fitted = false`, its own or that of a covering entry: the components
     /// it applies to are not assembled (DNP).
     fitted: Option<bool>,
+    /// `bom = false`, its own or that of a covering entry: excluded from BOM
+    /// exports and non-footprint required fields.
+    in_bom: Option<bool>,
 }
 
 impl Entry<'_> {
@@ -173,59 +177,80 @@ pub fn value_key(v: &str) -> String {
     format!("{m}e{exp}")
 }
 
-/// The entries of the BOM file `fi`, resolved.
-fn entries<'a>(defs: &Defs, files: &'a [SourceFile], fi: usize) -> Result<Vec<Entry<'a>>, Error> {
-    let mut out = Vec::new();
+/// Resolves all `bom { ... }` entries across `files`, computing intra-file
+/// inheritance independently per file and returning `(entries, per_file_indices)`.
+fn all_entries<'a>(defs: &Defs, files: &'a [SourceFile]) -> Result<(Vec<Entry<'a>>, Vec<Vec<usize>>), Error> {
+    let mut out: Vec<Entry<'a>> = Vec::new();
+    let mut by_file: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
     let mut errs = Vec::new();
-    for it in files[fi].items.iter() {
-        let Item::Bom(b) = it else { continue };
-        for e in &b.entries {
-            if let Some((k, _)) = e.fields.iter().find(|(k, _)| k.as_str() == "value") {
-                errs.push(Error::at(&k.loc, "the value goes in parentheses: `Part(value) { ... }`"));
-                continue;
-            }
-            match defs.resolve_kind(fi, &e.part, Kind::Part, &e.loc) {
-                Ok(part) => {
-                    let def = defs.part(&part);
-                    let lineage = def.as_ref().map(|p| p.lineage.clone()).unwrap_or_else(|| vec![part.clone()]);
-                    let fixed =
-                        def.map(|p| p.fields.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
-                    let fields = e.fields.iter().map(|(k, v)| (k.text.clone(), v.clone(), None)).collect();
-                    out.push(Entry { part, lineage, value: e.value.as_deref().map(value_key), e, fields, fixed, fitted: e.fitted });
+    for (fi, f) in files.iter().enumerate() {
+        let base = out.len();
+        for it in f.items.iter() {
+            let Item::Bom(b) = it else { continue };
+            for e in &b.entries {
+                if let Some((k, _)) = e.fields.iter().find(|(k, _)| k.as_str() == "value") {
+                    errs.push(Error::at(&k.loc, "the value goes in parentheses: `Part(value) { ... }`"));
+                    continue;
                 }
-                Err(err) => errs.push(err),
+                match defs.resolve_kind(fi, &e.part, Kind::Part, &e.loc) {
+                    Ok(part) => {
+                        let def = defs.part(&part);
+                        let lineage = def.as_ref().map(|p| p.lineage.clone()).unwrap_or_else(|| vec![part.clone()]);
+                        let fixed = def
+                            .map(|p| p.fields.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k.clone()).collect())
+                            .unwrap_or_default();
+                        let fields = e.fields.iter().map(|(k, v)| (k.text.clone(), v.clone(), None)).collect();
+                        out.push(Entry {
+                            file: fi,
+                            part,
+                            lineage,
+                            value: e.value.as_deref().map(value_key),
+                            e,
+                            fields,
+                            fixed,
+                            fitted: e.fitted,
+                            in_bom: e.in_bom,
+                        });
+                    }
+                    Err(err) => errs.push(err),
+                }
+            }
+        }
+        let end = out.len();
+        by_file[fi] = (base..end).collect();
+        // inherit from the entries in the SAME file that cover each one, most specific first
+        for i in base..end {
+            let own = out[i].rank(out[i].lineage.len() - 1);
+            let mut covers: Vec<((usize, bool), usize)> = (base..end)
+                .filter_map(|j| {
+                    let depth = out[i].lineage.iter().position(|l| *l == out[j].part)?;
+                    let fits = out[j].value.is_none() || out[j].value == out[i].value;
+                    let rank = out[j].rank(depth);
+                    (fits && rank < own).then_some((rank, j))
+                })
+                .collect();
+            covers.sort_by_key(|c| std::cmp::Reverse(c.0));
+            for (_, j) in covers {
+                let extra: Vec<(String, String, Option<usize>)> =
+                    out[j].e.fields.iter().map(|(k, v)| (k.text.clone(), v.clone(), Some(j))).collect();
+                for f in extra {
+                    if !out[i].fields.iter().any(|g| g.0 == f.0) && !out[i].fixed.contains(&f.0) {
+                        out[i].fields.push(f);
+                    }
+                }
+                if out[i].fitted.is_none() {
+                    out[i].fitted = out[j].e.fitted;
+                }
+                if out[i].in_bom.is_none() {
+                    out[i].in_bom = out[j].e.in_bom;
+                }
             }
         }
     }
     if !errs.is_empty() {
         return Err(Error::many(errs));
     }
-    // inherit from the entries that cover each one, most specific first
-    for i in 0..out.len() {
-        let own = out[i].rank(out[i].lineage.len() - 1);
-        let mut covers: Vec<((usize, bool), usize)> = (0..out.len())
-            .filter_map(|j| {
-                let depth = out[i].lineage.iter().position(|l| *l == out[j].part)?;
-                let fits = out[j].value.is_none() || out[j].value == out[i].value;
-                let rank = out[j].rank(depth);
-                (fits && rank < own).then_some((rank, j))
-            })
-            .collect();
-        covers.sort_by_key(|c| std::cmp::Reverse(c.0));
-        for (_, j) in covers {
-            let extra: Vec<(String, String, Option<usize>)> =
-                out[j].e.fields.iter().map(|(k, v)| (k.text.clone(), v.clone(), Some(j))).collect();
-            for f in extra {
-                if !out[i].fields.iter().any(|g| g.0 == f.0) && !out[i].fixed.contains(&f.0) {
-                    out[i].fields.push(f);
-                }
-            }
-            if out[i].fitted.is_none() {
-                out[i].fitted = out[j].e.fitted;
-            }
-        }
-    }
-    Ok(out)
+    Ok((out, by_file))
 }
 
 /// Why an entry did not apply to a component: (entry, field, entry's value,
@@ -239,14 +264,11 @@ struct Rejected {
     from: Option<usize>,
 }
 
-/// Fills the components' fields from the BOM file (`fi`: its index in
-/// `files`, if it exists) and collects the warnings and what each entry
-/// applies to.
+/// Fills the components' fields from hierarchical `bom` blocks (project
+/// `bom.weft` at `fi` first, then outer-to-inner `.weft` files along each
+/// component's module call stack) and collects warnings and hit lists.
 pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize>, cfg: &Config) -> Result<(), Error> {
-    let entries = match fi {
-        Some(fi) => entries(defs, files, fi)?,
-        None => Vec::new(),
-    };
+    let (entries, by_file) = all_entries(defs, files)?;
     let mut hits: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
     // components an entry fits but that took a more specific one
     let mut shadowed: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
@@ -257,52 +279,87 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
     for (ci, c) in d.comps.iter_mut().enumerate() {
         let value = value_key(c.field("value").unwrap_or(""));
         let source = c.fields.clone();
-        // candidates with their specificity
-        let mut cands: Vec<((usize, bool, usize), usize)> = Vec::new();
-        for (ei, e) in entries.iter().enumerate() {
-            let Some(depth) = c.lineage.iter().position(|l| *l == e.part) else { continue };
-            if e.value.as_ref().is_some_and(|v| *v != value) {
-                continue;
-            }
-            if let Some(r) = e.conflict(&source) {
-                rejected[ci].push(Rejected { entry: ei, ..r });
-                continue;
-            }
-            let agree = e.fields.iter().filter(|(k, ..)| source.iter().any(|(f, _)| f == k)).count();
-            let (depth, valued) = e.rank(depth);
-            cands.push(((depth, valued, agree), ei));
+        let mut fitted: Option<bool> = c.source_fitted;
+        let mut in_bom: Option<bool> = c.source_in_bom;
+
+        let mut tiers: Vec<usize> = Vec::new();
+        if let Some(bf) = fi
+            && !by_file[bf].is_empty()
+        {
+            tiers.push(bf);
         }
-        cands.sort_by_key(|a| std::cmp::Reverse(a.0));
-        // the most specific entry that says whether it is fitted decides
-        let mut fitted: Option<bool> = None;
-        let mut i = 0;
-        while i < cands.len() {
-            let level: Vec<usize> = cands[i..].iter().take_while(|x| x.0 == cands[i].0).map(|x| x.1).collect();
-            i += level.len();
-            // what still agrees with the fields filled so far
-            let (fit, shadow): (Vec<usize>, Vec<usize>) = level.into_iter().partition(|&ei| entries[ei].conflict(&c.fields).is_none());
-            shadow.into_iter().for_each(|ei| shadowed[ei].push(ci));
-            match fit.as_slice() {
-                [] => {}
-                [ei] => {
-                    hits[*ei].push(ci);
-                    if fitted.is_none() {
-                        fitted = entries[*ei].fitted;
-                    }
-                    for (k, v, _) in &entries[*ei].fields {
-                        if c.field(k).is_none() {
-                            c.set_field(k, v);
-                            c.bom_fields.push(k.clone());
+        for &f in &c.file_chain {
+            if Some(f) != fi && !by_file[f].is_empty() && !tiers.contains(&f) {
+                tiers.push(f);
+            }
+        }
+
+        for tier_fi in tiers {
+            let mut tier_constraints = source.clone();
+            if let Some(fp) = c.field("footprint")
+                && !tier_constraints.iter().any(|(k, _)| k == "footprint")
+            {
+                tier_constraints.push(("footprint".into(), fp.to_string()));
+            }
+            // candidates in this file with their specificity
+            let mut cands: Vec<((usize, bool, usize), usize)> = Vec::new();
+            for &ei in &by_file[tier_fi] {
+                let e = &entries[ei];
+                let Some(depth) = c.lineage.iter().position(|l| *l == e.part) else { continue };
+                if e.value.as_ref().is_some_and(|v| *v != value) {
+                    continue;
+                }
+                if let Some(r) = e.conflict(&source) {
+                    rejected[ci].push(Rejected { entry: ei, ..r });
+                    continue;
+                }
+                if e.conflict(&tier_constraints).is_some() {
+                    shadowed[ei].push(ci);
+                    continue;
+                }
+                let agree = e.fields.iter().filter(|(k, ..)| source.iter().any(|(f, _)| f == k)).count();
+                let (depth, valued) = e.rank(depth);
+                cands.push(((depth, valued, agree), ei));
+            }
+            cands.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let mut tier_fields = tier_constraints;
+            let mut i = 0;
+            while i < cands.len() {
+                let level: Vec<usize> = cands[i..].iter().take_while(|x| x.0 == cands[i].0).map(|x| x.1).collect();
+                i += level.len();
+                // what still agrees with the fields filled so far within this tier
+                let (fit, shadow): (Vec<usize>, Vec<usize>) =
+                    level.into_iter().partition(|&ei| entries[ei].conflict(&tier_fields).is_none());
+                shadow.into_iter().for_each(|ei| shadowed[ei].push(ci));
+                match fit.as_slice() {
+                    [] => {}
+                    [ei] => {
+                        hits[*ei].push(ci);
+                        if fitted.is_none() {
+                            fitted = entries[*ei].fitted;
+                        }
+                        if in_bom.is_none() {
+                            in_bom = entries[*ei].in_bom;
+                        }
+                        for (k, v, _) in &entries[*ei].fields {
+                            if !tier_fields.iter().any(|(fk, _)| fk == k) {
+                                tier_fields.push((k.clone(), v.clone()));
+                            }
+                            if c.field(k).is_none() {
+                                c.set_field(k, v);
+                                c.bom_fields.push(k.clone());
+                            }
                         }
                     }
-                }
-                [a, b, ..] => {
-                    ambiguous.entry((*a, *b)).or_default().push(c.ref_.clone());
-                    break;
+                    [a, b, ..] => {
+                        ambiguous.entry((*a, *b)).or_default().push(c.ref_.clone());
+                        break;
+                    }
                 }
             }
         }
         c.fitted = fitted.unwrap_or(true);
+        c.in_bom = in_bom.unwrap_or(true);
     }
 
     if !ambiguous.is_empty() {
@@ -344,6 +401,11 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
             d.bom_hits.push((e.e.head_end.clone(), refs));
             continue;
         }
+        // Only warn on unused BOM entries in the project's BOM file or main file:
+        // an imported library `.weft` may ship BOM entries for uninstantiated modules.
+        if Some(e.file) != fi && e.file != 0 {
+            continue;
+        }
         let first = rejected.iter().enumerate().find_map(|(ci, rs)| rs.iter().find(|r| r.entry == ei).map(|r| (ci, r)));
         let msg = match first {
             _ if !shadowed[ei].is_empty() => {
@@ -373,8 +435,11 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
         groups.entry((c.part_id.clone(), value_key(c.field("value").unwrap_or("")))).or_default().push(i);
     }
     for ((id, _), members) in groups {
-        // an unfitted part is exempt except `footprint`: its pads are on the board
-        let lacks = |i: usize, r: &str| (d.comps[i].fitted || r == "footprint") && d.comps[i].field(r).is_none_or(str::is_empty);
+        // Unfitted (DNP) and `bom = false` parts are exempt except `footprint`:
+        // their copper pads exist on the PCB, so `footprint` is still needed.
+        let lacks = |i: usize, r: &str| {
+            ((d.comps[i].fitted && d.comps[i].in_bom) || r == "footprint") && d.comps[i].field(r).is_none_or(str::is_empty)
+        };
         let missing: Vec<&str> = cfg.required.iter().filter(|r| members.iter().any(|&i| lacks(i, r))).map(String::as_str).collect();
         if missing.is_empty() {
             continue;
@@ -417,7 +482,7 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
 pub fn table(d: &Design, cfg: &Config) -> String {
     let mut columns: Vec<String> = vec!["footprint".into()];
     let mut extra: BTreeSet<&str> = BTreeSet::new();
-    for c in &d.comps {
+    for c in d.comps.iter().filter(|c| c.in_bom) {
         extra.extend(c.bom_fields.iter().map(String::as_str));
     }
     for c in cfg.required.iter().map(String::as_str).chain(extra) {
@@ -425,7 +490,7 @@ pub fn table(d: &Design, cfg: &Config) -> String {
             columns.push(c.to_string());
         }
     }
-    if d.comps.iter().any(|c| !c.fitted) && !columns.iter().any(|x| x == "fitted") {
+    if d.comps.iter().any(|c| c.in_bom && !c.fitted) && !columns.iter().any(|x| x == "fitted") {
         columns.push("fitted".into());
     }
     // Group by (part definition, normalized value, column values) so `4k7` and
@@ -434,7 +499,7 @@ pub fn table(d: &Design, cfg: &Config) -> String {
     type RowKey = (crate::elab::DefId, String, Vec<String>);
     type RowVal = (String, String, Vec<String>);
     let mut rows: BTreeMap<RowKey, RowVal> = BTreeMap::new();
-    for c in &d.comps {
+    for c in d.comps.iter().filter(|c| c.in_bom) {
         let raw_val = c.field("value").unwrap_or("");
         let cols: Vec<String> = columns
             .iter()
@@ -475,7 +540,7 @@ pub fn table(d: &Design, cfg: &Config) -> String {
 pub fn table_jlcpcb(d: &Design) -> String {
     let mut groups: BTreeMap<(String, &str, &str), (&str, Vec<&str>)> = BTreeMap::new();
     for c in &d.comps {
-        if !c.fitted {
+        if !c.fitted || !c.in_bom {
             continue;
         }
         let value = c.field("value").filter(|v| !v.is_empty()).unwrap_or(&c.part);
@@ -577,6 +642,7 @@ part C0805X = C0805 { }
             value: value.map(str::to_string),
             fields: Vec::new(),
             fitted: None,
+            in_bom: None,
             loc: loc.clone(),
             head_end: loc.clone(),
             end: loc,
@@ -585,7 +651,17 @@ part C0805X = C0805 { }
 
     fn entry_of(e: &BomEntry, fields: Vec<(String, String, Option<usize>)>) -> Entry<'_> {
         let id: DefId = (0, "R".into());
-        Entry { part: id.clone(), lineage: vec![id], value: e.value.as_deref().map(value_key), e, fields, fixed: Vec::new(), fitted: None }
+        Entry {
+            file: 0,
+            part: id.clone(),
+            lineage: vec![id],
+            value: e.value.as_deref().map(value_key),
+            e,
+            fields,
+            fixed: Vec::new(),
+            fitted: None,
+            in_bom: None,
+        }
     }
 
     #[test]
@@ -1130,5 +1206,115 @@ bom {
         for v in ["TPS563200", "SMF5.0A", "2N7002", "74HC00", "4.7k 1%", "4.7k7", "1.", "HD3SS3220RNHR"] {
             assert_eq!(value_key(v), v);
         }
+    }
+
+    #[test]
+    fn hierarchical_bom_scoping_overrides_and_bom_false() {
+        static HSEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("weft_hier_bom_{}_{}", std::process::id(), HSEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("parts.weft"),
+            concat!(
+                "part R = kicad \"Device:R\" { prefix = \"R\"; pins 1, 2 : Passive; }\n",
+                "part Hole = kicad \"Mechanical:MountingHole_Pad\" { prefix = \"H\"; pin 1 = 1 : Passive; }\n",
+            ),
+        )
+        .unwrap();
+        // Reusable dcdc subcircuit with its own default 0402 footprint and LCSC code
+        std::fs::write(
+            dir.join("dcdc.weft"),
+            concat!(
+                "use parts::R;\n",
+                "module Buck(a, b) { a -- R(33k) -- b; }\n",
+                "bom {\n",
+                "  R      { footprint = \"F0402\"; }\n",
+                "  R(33k) { LCSC = \"C25779\"; }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        // Sibling module with 0805 resistors: must NOT leak into Buck or Root
+        std::fs::write(
+            dir.join("pa.weft"),
+            concat!(
+                "use parts::R;\n",
+                "module PowerAmp(a, b) { a -- R(10R) -- b; }\n",
+                "bom {\n",
+                "  R { footprint = \"F0805\"; LCSC = \"C_PA\"; }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.weft"),
+            concat!(
+                "use dcdc::Buck;\n",
+                "use pa::PowerAmp;\n",
+                "use parts::{Hole, R};\n",
+                "module Root(A, B) {\n",
+                "  Buck(A, B);\n",
+                "  PowerAmp(A, B);\n",
+                "  A -- R(1k, fitted = false) -- B;\n",
+                "  h = Hole(); h.1 ~ B;\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+
+        // 1) Require PCBWAY at root: Buck's R(33k) has footprint+LCSC from dcdc.weft, but lacks PCBWAY -> missing
+        std::fs::write(
+            dir.join("bom.weft"),
+            concat!(
+                "use parts::{Hole, R};\n",
+                "bom {\n",
+                "  R(1k) { footprint = \"F0603\"; }\n",
+                "  Hole  { footprint = \"F_HOLE\"; bom = false; }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let cfg_pw = Config { path: dir.join("bom.weft"), required: vec!["footprint".into(), "PCBWAY".into()] };
+        let opts_pw = Options { bom: Some(cfg_pw.clone()), ..Default::default() };
+        let d_pw = compile::compile(&dir.join("main.weft"), None, &opts_pw).unwrap();
+        // R(1k, fitted = false) and Hole (bom = false) are exempt from PCBWAY; R(33k) and R(10R) lack PCBWAY
+        assert_eq!(d_pw.bom_missing.len(), 2, "missing: {:?}", warnings(&d_pw));
+
+        // 2) Override/extend in root bom.weft: add PCBWAY and override Buck's LCSC while keeping Buck's F0402
+        std::fs::write(
+            dir.join("bom.weft"),
+            concat!(
+                "use parts::{Hole, R};\n",
+                "bom {\n",
+                "  R(1k)  { footprint = \"F0603\"; }\n",
+                "  R(33k) { LCSC = \"C_HOUSE\"; PCBWAY = \"PW33K\"; }\n",
+                "  R(10R) { PCBWAY = \"PW10R\"; }\n",
+                "  Hole   { footprint = \"F_HOLE\"; bom = false; }\n",
+                "}\n",
+            ),
+        )
+        .unwrap();
+        let d_ok = compile::compile(&dir.join("main.weft"), None, &opts_pw).unwrap();
+        assert!(d_ok.bom_missing.is_empty(), "unexpected missing: {}", warnings(&d_ok));
+        assert_eq!(get(&d_ok, "33k", "footprint").as_deref(), Some("F0402"));
+        assert_eq!(get(&d_ok, "33k", "LCSC").as_deref(), Some("C_HOUSE"));
+        assert_eq!(get(&d_ok, "33k", "PCBWAY").as_deref(), Some("PW33K"));
+        assert_eq!(get(&d_ok, "10R", "footprint").as_deref(), Some("F0805"));
+        assert_eq!(get(&d_ok, "10R", "LCSC").as_deref(), Some("C_PA"));
+        let r1k = d_ok.comps.iter().find(|c| c.field("value") == Some("1k")).unwrap();
+        assert!(!r1k.fitted && r1k.in_bom);
+        let hole = d_ok.comps.iter().find(|c| c.part == "Hole").unwrap();
+        assert!(hole.fitted && !hole.in_bom);
+
+        // `bom = false` omits Hole from both generic and JLCPCB BOM tables; `fitted = false` marks R(1k) `no` in generic and omits from JLCPCB
+        let generic = table(&d_ok, &cfg_pw);
+        assert!(!generic.contains("Hole"), "Hole must be omitted: {generic}");
+        assert!(generic.contains("R,1k,1,"), "DNP R(1k) stays in generic table: {generic}");
+        let jlc = table_jlcpcb(&d_ok);
+        assert!(!jlc.contains("Hole") && !jlc.contains("F0603"), "Hole and DNP R(1k) omitted from JLCPCB: {jlc}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

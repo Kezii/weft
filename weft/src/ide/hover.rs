@@ -200,6 +200,12 @@ fn describe_member(defs: &Defs, files: &[SourceFile], locals: &BTreeMap<String, 
                     leaves.iter().zip(&i.pins).map(|((_, ds), pin)| format!("`{}` = `{pin}`", ds.trim_start_matches('.'))).collect();
                 return Some(format!("`{prefix_str}{name}`: {} of `{}`\n\n{}", defs.shape_name(&i.shape), p.name, map.join(" · ")));
             }
+            if let Some((_, nums)) = p.aliases.iter().find(|(a, _)| a == name) {
+                let pin = p.pins.iter().find(|pin| nums.first() == Some(&pin.number));
+                let orig = pin.and_then(|x| x.name.as_deref()).unwrap_or_else(|| nums.first().map_or("", String::as_str));
+                let dir = pin.map_or("Unspecified", |x| x.dir.as_str());
+                return Some(format!("`{prefix_str}{name}`: alias of `{orig}` (pin {} of `{}`), *{dir}*", nums.join(", "), p.name));
+            }
             let g = pin_groups(&p).into_iter().find(|(l, nums, _)| l == name || nums.iter().any(|n| n == name))?;
             return Some(format!("`{prefix_str}{name}`: pin {} of `{}`, *{}*", g.1.join(", "), p.name, g.2));
         } else {

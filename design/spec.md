@@ -208,14 +208,21 @@ every symbol pin exists in the die. Die pins missing from the package are
 - `u.VDD.pins` (implemented) exposes the physical pads of a multi-pad pin as a
   wire array (`net[N]`): `u.VCC ~ v1v1; u.VCC.pins -- C(100nF) -- gnd;` or
   `(u.VDD33.pins, u.VDDIO.pins) -- C(100nF) -- gnd;`.
+- `alias` and `dir` in `part` bodies (implemented): `kicad2weft` unpacks
+  unambiguous `/`-separated multifunction pin names into explicit `alias`
+  declarations (documenting collisions in comments), and `part` refinements can
+  declare semantic aliases (`alias vsense = PA5 : In;`) or override `Unspecified`
+  pin directions (`dir PG, INT_N : Od;`).
 
-## 5. Manufacturing data: `bom.weft` (implemented)
+## 5. Manufacturing data: `bom.weft` and module `bom` blocks (implemented)
 
 The source describes the circuit: parts, values, connections, and the design
 decisions that make it work. What is needed only to buy and place it
 (footprint when it is not a design choice, MPN, distributor codes) lives in
-the project's BOM file, `bom.weft` (`[bom] file` in Weft.toml): a weft file
-with `use` declarations and `bom` blocks, nothing else.
+the project's BOM file, `bom.weft` (`[bom] file` in Weft.toml, which holds only
+`use` declarations and `bom` blocks), or in module-scoped `bom` blocks inside
+reusable `.weft` files (where outer `bom.weft` > caller `.weft` > callee `.weft`
+overrides field by field).
 
 ```
 use kicad::Device::{R, C};
@@ -266,17 +273,24 @@ bom {
   **warning** in `weft check`, `weft build` and the editor, and an **error**
   in `weft bom`, which exports the table: the schematic can be worked on
   before the parts are chosen, an order cannot be placed without them.
-- An entry may say `fitted = false` (a boolean, so a text value is an
-  error): the components it applies to are **not fitted** (DNP: hand-soldered
-  or left off the board). It is inherited along the entries like the
-  fields, and `fitted = true` overrides a covering entry. An unfitted
-  component is exempt from `[bom] required` except `footprint` (its pads are
-  on the board); KiCad marks it `dnp` and excluded from its BOM.
-- Also warnings: an entry that applies to nothing (a stale value, a
-  contradiction with the source, a more specific entry always winning).
+- An entry (or a `part` definition / part call) may say `fitted = false` (a
+  boolean, so a text value is an error): the components it applies to are
+  **not fitted** (DNP: hand-soldered or left off the board). It is inherited
+  along the entries like the fields, and `fitted = true` (or explicit call
+  `fitted = ...`) overrides a covering entry. An unfitted component is exempt
+  from `[bom] required` except `footprint` (its pads are on the board); KiCad
+  marks it `dnp` and excluded from its BOM.
+- An entry (or a `part` definition / part call) may say `bom = false`: the
+  component is placed on the PCB (`dnp no` when `fitted = true`) but excluded
+  from BOM exports (`in_bom no`, omitted from `weft bom` and `--format jlcpcb`,
+  and exempt from `[bom] required` except `footprint`), for bare copper or
+  mechanical features such as mounting holes, test points, and solder jumpers.
+- Also warnings: an entry in the project's BOM file or main file that applies
+  to nothing (a stale value, a contradiction with the source, a more specific
+  entry always winning).
   Errors: an unknown name, a name that is not a part, two entries equally
-  specific for one component, `value` as a field, a `bom` block outside the
-  BOM file, a definition inside it.
+  specific for one component in the same file, `value` as a field, a definition
+  inside the dedicated BOM file.
 - `weft bom [-o OUT.csv]` writes the table (default
   `<target>/<name>.bom.csv`, or `[bom] out`): one row per part, value and
   fields, with quantity and designators; columns `footprint`, the required

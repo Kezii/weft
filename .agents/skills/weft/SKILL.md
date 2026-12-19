@@ -40,8 +40,10 @@ use mcu::Ch32h417;                       // another file: mcu.weft next to the m
 
 part Led = LED { value = "GREEN"; }      // refine a part: set fields (one base only)
 part UsbC = USB_C_Receptacle {
+  alias sbu1 = SBU1 : Io;                                  // alias (+ optional direction)
+  dir VBUS, GND : PowerIn;                                 // refine pin direction for ERC
   iface tx1 : DiffPair = ("TX1+", "TX1-");                 // group pins, by order
-  iface i2c : I2c = (scl = "SCL/OUT2", sda = "SDA/OUT1");  // or by signal name
+  iface i2c : I2c = (scl = SCL, sda = SDA);                // `/` pin segments unpacked as aliases
 }
 
 module Divider(top, mid, gnd, const r_top = 33k, const r_bot = 10k) {
@@ -49,17 +51,17 @@ module Divider(top, mid, gnd, const r_top = 33k, const r_bot = 10k) {
 }
 
 module Root(VBUS, GND, bus: I2c, dq[8]) { // top module: ports become sheet pins
-  net V3V3, mid[8];                      // declare nets and net arrays
-  u = Ch32h417();                        // named instance: u.PIN, u.3, u["D+"]
-  V3V3 ~ u.VDD33 ~ u.VDDIO;
+  net v3v3 "+3.3V", mid[8];               // declare nets (optional KiCad export label) and arrays
+  u = Ch32h417();                         // named instance: u.PA5, u.3, u["D+"]
+  v3v3 ~ u.VDD33 ~ u.VDDIO;
   (u.VDD33.pins, u.VDDIO.pins) -- C(100nF) -- GND; // `.pins`: one wire per physical pad
-  V3V3 -- 4 * [C(10uF) -- GND];          // repeat multiplier on a shunt branch
-  V3V3 -- R(4.7k) -- bus;                // chain with a bundle: one R per signal
-  dq -- R(22) -- mid;                    // vectorized chain across 8-wire array
-  Divider(VBUS, u.ADC0, GND, r_top = 68k); // module call; ports/params by position or name
-  d[2] = LED(["GREEN", "YELLOW"]);       // component array + `.join`
-  [VBUS, V3V3] -- R(1k) -- d.A;  d.K.join ~ GND;
-  nc u.PA1, u["PA2/ADC"];                // explicitly unconnected pins
+  v3v3 -- 4 * [C(10uF) -- GND];           // repeat multiplier on a shunt branch
+  v3v3 -- R(4.7k) -- bus;                 // chain with a bundle: one R per signal
+  dq -- R(22) -- mid;                     // vectorized chain across 8-wire array
+  Divider(VBUS, u.PA0, GND, r_top = 68k); // module call; ports/params by position or name
+  d[2] = LED(["GREEN", "YELLOW"]);        // component array + `.join`
+  [VBUS, v3v3] -- R(1k) -- d.A;  d.K.join ~ GND;
+  nc u.tx1, u.PA1;                        // `nc` accepts pins, interfaces, sub-signals, and slices
 }
 ```
 
@@ -76,11 +78,10 @@ Rules that matter (each is enforced by the compiler):
 - A new lowercase name in a chain creates a net; a net with a single connection is an
   error (typo guard) unless declared with `net x;`. Ports and declared nets are exempt.
 - Part arguments: **one positional (the value) + fields by name**:
-  `R(10k)`, `LED("GREEN")`, `R(1k, ref = "R50")`,
-  `R(1k, footprint = "...")`. A named field must exist on the part (or be
-  `value`/`footprint`/`datasheet`/`ref`): `C(1uF, voltage = "25V")` is an error on a stock
-  KiCad `C` unless a refinement declares `voltage`. Values are text: `4.7k`, `100nF`, `3.3V`,
-  `1k5`, `"GREEN"`. There is no `R(10k 1%)`, no unit checking.
+  `R(10k)`, `LED("GREEN")`, `R(1k, ref = "R50")`, `R(100R, tol = "0.1%")`,
+  `R(10k, fitted = false)`. A named field must exist on the part or be one of
+  `value`/`footprint`/`datasheet`/`ref`/`fitted`/`bom`/`tol`/`voltage`/`current`/`power`.
+  Values are text: `4.7k`, `100nF`, `3.3V`, `1k5`, `"GREEN"`. There is no `R(10k 1%)`, no unit checking.
 - A polarised two-terminal (LED, diode) names its ends in a chain:
   `VCC -- R(1k) -- LED("YELLOW")[A, K] -- GND;` — the pin on the left first. Bare
   `LED(...)` in a chain is an error (*is polarised: name its ends*); without
@@ -143,11 +144,13 @@ contradicts the source; most specific entry wins, two equally specific = error.
 `[bom] required` (default `["footprint"]`) → warning in `check`/`build`, **error** in `weft bom`.
 A footprint that is a design decision (0805 for DC bias) stays in the source:
 `part C0805 = C { footprint = "..."; }`.
-`fitted = false` marks a part **not fitted** (DNP: SMA, Tag-Connect, test points,
-solder jumpers): it inherits along the entries like the fields, exempts the
-component from `required` except `footprint`, and `weft bom --format jlcpcb`
-leaves it out (the plain table marks it in a `fitted` column; `weft build` sets
-KiCad's DNP / exclude-from-BOM flags).
+`fitted = false` marks a part **not fitted** (DNP: Tag-Connect, optional straps):
+KiCad sets `dnp yes` + `in_bom no`, `weft bom` marks `fitted = no`, and `--format jlcpcb`
+omits it. `bom = false` marks a **non-BOM PCB feature** (mounting holes, bare test points,
+solder jumpers): KiCad sets `dnp no` + `in_bom no`, and BOM exports omit it. Both exempt the
+component from `[bom] required` except `footprint`, and both can also be set on a `part` or call.
+Reusable `.weft` modules may embed a `bom { ... }` block scoped to components instantiated inside
+that module; root `bom.weft` overrides or extends inner module `bom` blocks field by field.
 
 ## Examples to copy from (they compile and are tested)
 

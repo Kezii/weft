@@ -73,6 +73,8 @@ module.exports = grammar({
           choice(
             $.pin_declaration,
             $.pins_declaration,
+            $.alias_declaration,
+            $.dir_declaration,
             $.iface_declaration,
             $.ends_declaration,
             $.polarized_declaration,
@@ -84,6 +86,9 @@ module.exports = grammar({
     pin_declaration: ($) =>
       seq('pin', field('name', $._pin), '=', commaSep1($._pin), ':', field('direction', $.direction), ';'),
     pins_declaration: ($) => seq('pins', commaSep1($._pin), ':', field('direction', $.direction), ';'),
+    alias_declaration: ($) =>
+      seq('alias', commaSep1($._pin), '=', field('target', $._pin), optional(seq(':', field('direction', $.direction))), ';'),
+    dir_declaration: ($) => seq('dir', commaSep1($._pin), ':', field('direction', $.direction), ';'),
     iface_declaration: ($) =>
       seq(
         'iface',
@@ -103,7 +108,7 @@ module.exports = grammar({
       ),
     signal_mapping: ($) => seq($.signal_target, '=', $._iface_val),
     ends_declaration: ($) => seq('ends', '=', '(', field('left', $._pin), ',', field('right', $._pin), ')', ';'),
-    polarized_declaration: ($) => seq('polarized', '=', field('value', $.identifier), ';'),
+    polarized_declaration: ($) => seq(choice('polarized', 'fitted', 'bom'), '=', field('value', $.identifier), ';'),
     field_assignment: ($) => seq(field('name', choice($.identifier, $.string)), '=', field('value', $._value), ';'),
     _pin: ($) => choice(alias($.identifier, $.pin_name), alias($.string, $.pin_name), alias($.number, $.pin_name)),
     direction: ($) => $.identifier,
@@ -138,7 +143,7 @@ module.exports = grammar({
     block: ($) => seq('{', repeat($._statement), '}'),
 
     _statement: ($) => choice($.net_declaration, $.nc_statement, $.binding, $.chain_statement),
-    net_item: ($) => seq(field('name', $.identifier), optional($.array_size)),
+    net_item: ($) => seq(field('name', $.identifier), optional($.array_size), optional(field('export', $.string))),
     net_declaration: ($) =>
       seq('net', commaSep1($.net_item), optional(seq(':', field('type', $.path), optional($.array_size))), ';'),
     nc_statement: ($) => seq('nc', commaSep1($.node), ';'),

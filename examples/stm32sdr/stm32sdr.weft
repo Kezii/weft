@@ -26,19 +26,18 @@ module Root() {
 
   mcu = Ch32h417();
   McuCore(mcu, V3V3, GND);
-  UflPort(mcu["PC2/ADC12/HSADC2/OP3_P0"], GND);
+  UflPort(mcu.PC2, GND);
 
-  UsbCPort(VBUS, V3V3, GND, mcu.usb2, mcu.ss_tx, mcu.ss_rx, mcu.i2c2, mcu["PA0/ADC0/OP3_O0"]);
+  UsbCPort(VBUS, V3V3, GND, mcu.usb2, mcu.ss_tx, mcu.ss_rx, mcu.i2c2, mcu.PA0);
 
   // MCU <-> radio
   radio = Stm32wl33();
-  RadioCore(radio, V3V3, GND, mcu["PB0/ADC8/OP1_P0/CMP_P0"]);   // 48 MHz clock out
+  RadioCore(radio, V3V3, GND, mcu.PB0);   // 48 MHz clock out
 
-  mcu.usart1.tx ~ radio.uart.rx;
-  mcu.usart1.rx ~ radio.uart.tx;
+  (mcu.usart1.tx, mcu.usart1.rx) ~ (radio.uart.rx, radio.uart.tx);
 
   mcu.PB13 ~ radio.PA2;                   // SPI3 SCK
   mcu.PB14 ~ radio.PA11;                  // SPI3 MOSI
-  mcu["PA5/ADC5/OP1_O1/DAC2"] ~ radio.PA13;  // SPI1 SCK
-  mcu.PF3 ~ radio.PA15;                   // SPI1 MOSI
+  mcu.PA5  ~ radio.PA13;                  // SPI1 SCK
+  mcu.PF3  ~ radio.PA15;                  // SPI1 MOSI
 }

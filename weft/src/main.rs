@@ -451,6 +451,9 @@ fn run(mut args: Args) -> Result<bool, Error> {
                         if t.strict_pins {
                             extra.push("--strict-pins");
                         }
+                        if t.strict_lib {
+                            extra.push("--strict-lib");
+                        }
                         if !t.footprints {
                             extra.push("--no-footprint");
                         }
@@ -477,7 +480,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
 
         "diff" => {
             let mut extra = Vec::new();
-            for f in ["--names", "--strict-pins", "--no-footprint"] {
+            for f in ["--names", "--strict-pins", "--strict-lib", "--no-footprint"] {
                 if args.flag(f) {
                     extra.push(f);
                 }

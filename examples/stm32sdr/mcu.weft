@@ -13,11 +13,11 @@ use kicad::easyeda2kicad::CH32H417MEU6_C54973456;
 use std::iface::{DiffPair, I2c, Uart};
 
 part Ch32h417 = CH32H417MEU6_C54973456 {
-  iface usb2   : DiffPair = ("PB8/USB2DP/SWCLK", "PB9/USB2DM/SWDIO");   // also the SDI debug port
+  iface usb2   : DiffPair = (USB2DP, USB2DM);   // PB8/PB9, also the SDI debug port
   iface ss_tx  : DiffPair = (SSTXA, SSTXB);
   iface ss_rx  : DiffPair = (SSRXA, SSRXB);
-  iface i2c2   : I2c      = (scl = "PC1/ADC11/HSADC1", sda = "PC0/ADC10/HSADC0");
-  iface usart1 : Uart     = (tx = "PA9/OTG_VBUS", rx = "PA10/OTG_ID");
+  iface i2c2   : I2c      = (scl = PC1, sda = PC0);
+  iface usart1 : Uart     = (tx = PA9, rx = PA10);
 }
 
 // 100 nF per physical supply pad, each next to its pin; bulk 10 uF on VDD33
@@ -46,14 +46,13 @@ module McuCore(u: Ch32h417, v3v3, gnd) {
   tp = TestPoint();
   tp.1 ~ u.NRST;            // internal ~40k pull-up; no BOOT pin on QFN-88
 
-  // Unused. The pins the radio uses are wired in Board.
-  nc u["PA4/ADC4/DAC1"], u["PB1/ADC9/CMP_N0/OP1_N0"], u["PC3/ADC13/HSADC3/OP3_N0"];
+  // Unused. The pins the radio uses are wired in Root.
+  nc u.PA4, u.PB1, u.PC3;
   nc u.PB10, u.PB11, u.PB12, u.PD10, u.PD11, u.PD12, u.PD13, u.PD14, u.PD15;
   nc u.PE10, u.PE11, u.PE12, u.PE13, u.PE14, u.PE15;
   nc u.PF0, u.PF1, u.PF2, u.PF4, u.PF5, u.PF14;
   nc u.PA13, u.PA14, u.PA15, u.PC6, u.PC7, u.PC8, u.PC9, u.PC10, u.PC11, u.PC12;
   nc u.PD0, u.PD1, u.PD2, u.PD3, u.PD4, u.PD5, u.PD6, u.PD7, u.PE0, u.PE1;
   nc u.MDIRN, u.MDIRP, u.MDITN, u.MDITP;
-  nc u["PE3/SERDES_TXP"], u["PE4/SERDES_TXN"], u["PE5/SERDES_RXP"], u["PE6/SERDES_RXN"];
-  nc u["PA11/OTG_DM"], u["PA12/OTG_DP"], u["PB3/CC1"], u["PB4/CC2"];
+  nc u.PE3, u.PE4, u.PE5, u.PE6, u.PA11, u.PA12, u.PB3, u.PB4;
 }
