@@ -186,7 +186,7 @@ impl Loader<'_> {
 
         let mut imports = Vec::new();
         for it in items.iter() {
-            let Item::Use { path: p, kind, loc } = it else { continue };
+            let Item::Use { path: p, kind, loc, .. } = it else { continue };
             let (file, label, rest) = self.locate(p, loc)?;
             let f = self.load(&file, label)?;
             match (kind, rest.as_slice()) {

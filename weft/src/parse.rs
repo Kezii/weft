@@ -39,7 +39,7 @@
 //! value   := STRING | NUMBER | node | "(" node ("," node)+ ")"
 //! ```
 
-pub use crate::diag::{Error, Fix, Loc, Result};
+pub use crate::diag::{Error, Fix, LineIndex, Loc, Result, Span};
 use crate::lex::{self, Delim, Spacing, TT};
 use std::fmt;
 
@@ -56,10 +56,31 @@ pub struct Name {
 }
 
 impl Name {
+    /// Exact byte span of the name text (inside `"..."` when quoted, so escapes
+    /// like `\"` never drift out of sync with the source).
+    pub fn inner_span(&self) -> Span {
+        let s = self.loc.span;
+        if s.is_empty() {
+            return s;
+        }
+        if self.quoted && s.end >= s.start + 2 { Span { start: s.start + 1, end: s.end - 1 } } else { s }
+    }
+
     /// Columns (0-based, in characters) of the text, without the quotes.
     pub fn span(&self) -> (usize, usize) {
         let s = self.loc.col.saturating_sub(1) + usize::from(self.quoted);
         (s, s + self.text.chars().count())
+    }
+
+    /// Exact 0-based `(start_col, end_col)` in characters using the real byte span.
+    pub fn span_in(&self, src: &str, idx: &LineIndex) -> (usize, usize) {
+        let inner = self.inner_span();
+        if !inner.is_empty() {
+            let (_, sc) = idx.line_col(src, inner.start);
+            let (_, ec) = idx.line_col(src, inner.end);
+            return (sc, ec);
+        }
+        self.span()
     }
 }
 
@@ -131,7 +152,15 @@ pub enum UseKind {
 
 #[derive(Debug)]
 pub enum Item {
-    Use { path: Path, kind: UseKind, loc: Loc },
+    Use {
+        path: Path,
+        kind: UseKind,
+        loc: Loc,
+        /// Exact byte span from `use` through `;`.
+        span: Span,
+        /// Exact byte span of `{ ... }` for `UseKind::Names`.
+        braces: Option<Span>,
+    },
     Part(PartDef),
     Interface(InterfaceDef),
     Module(ModuleDef),
@@ -143,6 +172,8 @@ pub enum Item {
 pub struct BomDef {
     pub entries: Vec<BomEntry>,
     pub loc: Loc,
+    /// The closing `}`.
+    pub end: Loc,
 }
 
 /// `C(100nF) { LCSC = "C1525"; }`, or `R { ... }` for every value of `R`.
@@ -159,6 +190,8 @@ pub struct BomEntry {
     /// The last character of the head (`)` or the part name): inlay hints go
     /// after it.
     pub head_end: Loc,
+    /// The closing `}`.
+    pub end: Loc,
 }
 
 #[derive(Debug)]
@@ -520,8 +553,7 @@ const ITEM_KWS: [&str; 5] = ["use", "part", "interface", "module", "bom"];
 /// part entry is left out of its item.
 pub fn parse_partial(src: &str, file: &str) -> (Vec<Item>, Vec<Error>) {
     let lexed = lex::lex(src, file);
-    let lines = src.lines().count().max(1);
-    let mut c = Cursor::new(lexed.toks, Loc { file: file.into(), line: lines, col: 1 });
+    let mut c = Cursor::new(lexed.toks, lexed.end);
     let mut items = Vec::new();
     let mut errs = Vec::new();
     while !c.done() {
@@ -554,6 +586,7 @@ fn parse_use(c: &mut Cursor, loc: Loc) -> Result<Item> {
     let mut path = Path::default();
     path.push(c.expect_seg()?);
     let mut kind = None;
+    let mut braces = None;
     while c.is_path_sep() {
         c.pos += 2;
         if c.is_punct('*') {
@@ -562,7 +595,9 @@ fn parse_use(c: &mut Cursor, loc: Loc) -> Result<Item> {
             break;
         }
         if c.is_group_at(0, Delim::Brace) {
+            let open = c.loc();
             let (ts, end) = c.expect_group(Delim::Brace)?;
+            braces = Some(open.span.join(end.span));
             let mut b = c.sub(ts, end);
             let mut names = Vec::new();
             while !b.done() {
@@ -591,8 +626,10 @@ fn parse_use(c: &mut Cursor, loc: Loc) -> Result<Item> {
         }
         None => UseKind::Name(path.names.last().unwrap().clone()),
     };
+    let semi = c.loc();
     c.expect_punct(';')?;
-    Ok(Item::Use { path, kind, loc })
+    let span = loc.span.join(semi.span);
+    Ok(Item::Use { path, kind, loc, span, braces })
 }
 
 fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
@@ -716,7 +753,7 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
                 }
             }
         }
-        return Ok(Item::Bom(BomDef { entries, loc }));
+        return Ok(Item::Bom(BomDef { entries, loc, end: b.end }));
     }
     c.err(format!("expected a definition (`use`, `part`, `interface`, `module`, `bom`), found {}", c.describe()))
 }
@@ -790,7 +827,7 @@ fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
             }
         }
     }
-    Ok(BomEntry { part, value, fields, fitted, head_end: head_end.unwrap_or_else(|| loc.clone()), loc })
+    Ok(BomEntry { part, value, fields, fitted, head_end: head_end.unwrap_or_else(|| loc.clone()), loc, end: f.end })
 }
 
 /// One entry of a part body: `pin`, `pins`, `iface` or a field.
@@ -1083,6 +1120,7 @@ fn parse_ends(c: &mut Cursor, call: &mut Call) -> Result<()> {
     if !b.done() {
         return b.err(format!("expected `]` after two pins, found {}", b.describe()));
     }
+    call.end = b.end;
     call.ends = Some(Box::new(Ends { left, right, loc }));
     Ok(())
 }

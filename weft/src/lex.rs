@@ -7,10 +7,11 @@
 //! language server). A file without lexical errors is exactly what `rustc`
 //! accepts as the input of a macro.
 
-use crate::diag::{Error, Loc};
+use crate::diag::{Error, Loc, Span};
 use ra_ap_rustc_lexer::{self as rl, Base, LiteralKind, TokenKind};
 use rustc_literal_escaper::{EscapeError, Mode};
 use std::fmt;
+use std::sync::Arc;
 
 /// Whether `s` is a plain weft identifier (does not need quoting).
 pub fn is_ident(s: &str) -> bool {
@@ -184,6 +185,8 @@ const INVALID: &str = "invalid token (see the lexical rules in design/spec.md §
 pub struct Lexed {
     pub toks: Vec<TT>,
     pub errs: Vec<Error>,
+    /// Exact EOF location (with byte offset at `src.len()`).
+    pub end: Loc,
     /// Where delimiters left open were closed implicitly: a parse error found
     /// exactly there is a consequence of the lexical error, not a new one.
     pub implicit: Vec<(usize, usize)>,
@@ -191,6 +194,7 @@ pub struct Lexed {
 
 /// Token trees of a whole file, plus every lexical error found.
 pub fn lex(src: &str, file: &str) -> Lexed {
+    let file: Arc<str> = file.into();
     let mut errs = Vec::new();
     let (mut line, mut col) = (1, 1);
     let mut off = 0;
@@ -214,9 +218,10 @@ pub fn lex(src: &str, file: &str) -> Lexed {
                 restart = true;
                 kind = TokenKind::Literal { kind: LiteralKind::Str { terminated: false }, suffix_start: nl as u32 };
             }
-            let text = &src[off..off + len];
-            let loc = Loc { file: file.into(), line, col };
+            let start = off;
+            let text = &src[start..start + len];
             off += len;
+            let loc = Loc::new(Arc::clone(&file), line, col, Span::new(start, off));
             for ch in text.chars() {
                 if ch == '\n' {
                     line += 1;
@@ -290,7 +295,7 @@ pub fn lex(src: &str, file: &str) -> Lexed {
             }
         }
     }
-    let end = Loc { file: file.into(), line, col };
+    let end = Loc::new(Arc::clone(&file), line, col, Span::new(off, off));
 
     // ---- trees
     struct Frame {
@@ -366,5 +371,5 @@ pub fn lex(src: &str, file: &str) -> Lexed {
         implicit.push((end.line, end.col));
         close(&mut stack, &mut top, end.clone());
     }
-    Lexed { toks: top, errs, implicit }
+    Lexed { toks: top, errs, end, implicit }
 }

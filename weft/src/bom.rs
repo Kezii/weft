@@ -571,14 +571,15 @@ part C0805X = C0805 { }
     }
 
     fn lone_entry(value: Option<&str>) -> BomEntry {
-        let loc = Loc { file: "bom.weft".into(), line: 1, col: 1 };
+        let loc = Loc::point("bom.weft", 1, 1);
         BomEntry {
             part: Path { segs: vec!["R".into()], names: Vec::new() },
             value: value.map(str::to_string),
             fields: Vec::new(),
             fitted: None,
             loc: loc.clone(),
-            head_end: loc,
+            head_end: loc.clone(),
+            end: loc,
         }
     }
 

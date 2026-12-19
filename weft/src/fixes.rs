@@ -163,7 +163,7 @@ fn uses(items: &[Item]) -> Vec<Use<'_>> {
     items
         .iter()
         .filter_map(|i| match i {
-            Item::Use { path, kind, loc } => Some((path, kind, loc)),
+            Item::Use { path, kind, loc, .. } => Some((path, kind, loc)),
             _ => None,
         })
         .collect()

@@ -215,7 +215,7 @@ impl<'a> Defs<'a> {
 
     /// The top of a file: where an error about the file as a whole points.
     fn file_loc(&self, i: usize) -> Loc {
-        Loc { file: self.files[i].path.as_str().into(), line: 1, col: 1 }
+        Loc::point(self.files[i].path.as_str(), 1, 1)
     }
 
     /// The top module, looked up in the main file (index 0).
@@ -272,7 +272,7 @@ impl<'a> Defs<'a> {
 
     /// Resolves a name as seen from `file`, without an error.
     pub fn lookup(&self, file: usize, path: &[String]) -> Option<(DefId, Kind)> {
-        let loc = Loc { file: "".into(), line: 0, col: 0 };
+        let loc = Loc::point("", 0, 0);
         self.resolve(file, path, &loc).ok()
     }
 

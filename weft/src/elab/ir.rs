@@ -186,7 +186,7 @@ mod tests {
                 symbol_pins: vec![("1".into(), "".into(), "Passive".into()), ("2".into(), "".into(), "Passive".into())],
                 pins: vec![("1".into(), "A".into()), ("2".into(), "GND".into())],
                 nc: vec![],
-                end: Loc { file: "t.weft".into(), line: 1, col: 1 },
+                end: Loc::point("t.weft", 1, 1),
             }],
             nets: vec![("GND".into(), vec![("R1".into(), "2".into())])],
             lock: vec![],
