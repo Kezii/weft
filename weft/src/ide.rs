@@ -19,9 +19,6 @@ use crate::parse::{self, Arg, Call, Chain, Elem, IfaceMap, InterfaceDef, Item, M
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Fields every part instance accepts (besides its own).
-pub(crate) const COMMON_FIELDS: [&str; 3] = ["value", "footprint", "datasheet"];
-
 pub struct Ctx<'a> {
     /// Canonical path of the file.
     pub path: &'a Path,
@@ -586,8 +583,8 @@ pub(crate) fn module_signature(m: &ModuleDef) -> String {
 }
 
 fn part_body(defs: &Defs, _files: &[SourceFile], name: &str) -> Vec<CItem> {
-    let mut v: Vec<CItem> = ["pin", "pins", "iface"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect();
-    let mut fields: Vec<String> = COMMON_FIELDS.iter().map(|s| s.to_string()).collect();
+    let mut v: Vec<CItem> = ["pin", "pins", "iface", "ends", "polarized"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect();
+    let mut fields: Vec<String> = elab::INSTANCE_FIELDS.iter().filter(|&&f| f != "ref").map(|s| s.to_string()).collect();
     if let Some(p) = defs.part(&(0, name.to_string())) {
         for (f, _) in &p.fields {
             if !fields.contains(f) && f != "prefix" {
@@ -607,7 +604,7 @@ fn in_module(defs: &Defs, locals: &BTreeMap<String, Local>, pre: &str) -> Vec<CI
         match defs.lookup(0, &path) {
             Some((id, Kind::Part)) => {
                 let p = defs.part(&id);
-                let mut fields: Vec<String> = COMMON_FIELDS.iter().map(|s| s.to_string()).collect();
+                let mut fields: Vec<String> = elab::INSTANCE_FIELDS.iter().map(|s| s.to_string()).collect();
                 if let Some(p) = p {
                     for (f, _) in &p.fields {
                         if !fields.contains(f) && f != "prefix" {

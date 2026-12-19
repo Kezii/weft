@@ -57,7 +57,7 @@ const SCRIPTS: &[(&str, &str)] = &[
     ("netdiff.py", include_str!("../py/netdiff.py")),
 ];
 
-fn fnv(bytes: impl Iterator<Item = u8>) -> u64 {
+pub(crate) fn fnv(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in bytes {
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
@@ -178,6 +178,7 @@ pub fn stock_footprint_libs() -> Vec<(String, PathBuf)> {
         }
     }
     v.sort();
+    v.dedup();
     v
 }
 

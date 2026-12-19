@@ -153,10 +153,7 @@ impl Project {
     /// in $WEFT_HOME/target/<name>-<fingerprint of the project path>.
     pub fn target(&self) -> PathBuf {
         let abs = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in abs.to_string_lossy().bytes() {
-            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
-        }
+        let h = crate::home::fnv(abs.to_string_lossy().bytes());
         crate::home::home().join("target").join(format!("{}-{:08x}", self.m.package.name, h as u32))
     }
 
@@ -190,6 +187,12 @@ impl Project {
         }
     }
 
+    fn resolve_table_uri(&self, uri: &str) -> PathBuf {
+        let expanded = uri.replace("${KIPRJMOD}", &self.root.display().to_string());
+        let p = PathBuf::from(expanded);
+        if p.is_relative() { self.root.join(p) } else { p }
+    }
+
     /// Local libraries: project sym-lib-table, then [libs] (which wins).
     pub fn libs(&self) -> Result<BTreeMap<String, PathBuf>, Error> {
         let mut libs = BTreeMap::new();
@@ -197,8 +200,7 @@ impl Project {
         if table.exists() {
             let text = std::fs::read_to_string(&table).map_err(|e| Error::bare(format!("{}: {e}", table.display())))?;
             for (name, uri) in parse_sym_lib_table(&text) {
-                let uri = uri.replace("${KIPRJMOD}", &self.root.display().to_string());
-                libs.insert(name, PathBuf::from(uri));
+                libs.insert(name, self.resolve_table_uri(&uri));
             }
         }
         for (k, v) in &self.m.libs {
@@ -211,10 +213,7 @@ impl Project {
     pub fn fp_libs(&self) -> Vec<(String, PathBuf)> {
         let table = self.root.join("fp-lib-table");
         let Ok(text) = std::fs::read_to_string(&table) else { return Vec::new() };
-        parse_sym_lib_table(&text)
-            .into_iter()
-            .map(|(n, uri)| (n, PathBuf::from(uri.replace("${KIPRJMOD}", &self.root.display().to_string()))))
-            .collect()
+        parse_sym_lib_table(&text).into_iter().map(|(n, uri)| (n, self.resolve_table_uri(&uri))).collect()
     }
 
     /// Symbol sources for schematic generation: [package].symbols plus local libraries.
@@ -227,12 +226,138 @@ impl Project {
     }
 }
 
+enum Sexpr {
+    Atom(String),
+    List(Vec<Sexpr>),
+}
+
+impl Sexpr {
+    fn as_atom(&self) -> Option<&str> {
+        match self {
+            Sexpr::Atom(s) => Some(s),
+            Sexpr::List(_) => None,
+        }
+    }
+
+    fn as_list(&self) -> Option<&[Sexpr]> {
+        match self {
+            Sexpr::List(v) => Some(v),
+            Sexpr::Atom(_) => None,
+        }
+    }
+}
+
+/// Minimal S-expression parser for KiCad's `sym-lib-table` and `fp-lib-table`.
+fn parse_sexpr(text: &str) -> Vec<Sexpr> {
+    let mut stack: Vec<Vec<Sexpr>> = Vec::new();
+    let mut cur: Vec<Sexpr> = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+        } else if ch == '(' {
+            chars.next();
+            stack.push(cur);
+            cur = Vec::new();
+        } else if ch == ')' {
+            chars.next();
+            if let Some(mut parent) = stack.pop() {
+                parent.push(Sexpr::List(cur));
+                cur = parent;
+            }
+        } else if ch == '"' {
+            chars.next();
+            let mut s = String::new();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    break;
+                }
+                if c == '\\'
+                    && let Some(esc) = chars.next()
+                {
+                    match esc {
+                        'n' => s.push('\n'),
+                        'r' => s.push('\r'),
+                        't' => s.push('\t'),
+                        other => s.push(other),
+                    }
+                    continue;
+                }
+                s.push(c);
+            }
+            cur.push(Sexpr::Atom(s));
+        } else {
+            let mut s = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() || c == '(' || c == ')' || c == '"' {
+                    break;
+                }
+                s.push(c);
+                chars.next();
+            }
+            cur.push(Sexpr::Atom(s));
+        }
+    }
+    while let Some(mut parent) = stack.pop() {
+        parent.push(Sexpr::List(cur));
+        cur = parent;
+    }
+    cur
+}
+
 /// Minimal reader for KiCad's sym-lib-table and fp-lib-table: (lib (name "X") ... (uri "Y") ...).
 fn parse_sym_lib_table(text: &str) -> Vec<(String, String)> {
-    fn field(chunk: &str, key: &str) -> Option<String> {
-        let start = chunk.find(&format!("({key} \""))? + key.len() + 3;
-        let end = chunk[start..].find('"')? + start;
-        Some(chunk[start..end].to_string())
+    let mut out = Vec::new();
+    for top in parse_sexpr(text) {
+        let Some(items) = top.as_list() else { continue };
+        for child in items {
+            let Some(lib) = child.as_list() else { continue };
+            if lib.first().and_then(Sexpr::as_atom) != Some("lib") {
+                continue;
+            }
+            let disabled = lib.iter().skip(1).any(|c| c.as_list().and_then(|l| l.first()).and_then(Sexpr::as_atom) == Some("disabled"));
+            if disabled {
+                continue;
+            }
+            let field = |key: &str| {
+                lib.iter().skip(1).find_map(|c| {
+                    let l = c.as_list()?;
+                    (l.first()?.as_atom()? == key).then(|| l.get(1)?.as_atom().map(str::to_string))?
+                })
+            };
+            if let (Some(name), Some(uri)) = (field("name"), field("uri")) {
+                out.push((name, uri));
+            }
+        }
     }
-    text.split("(lib ").skip(1).filter(|c| !c.contains("(disabled)")).filter_map(|c| Some((field(c, "name")?, field(c, "uri")?))).collect()
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sym_lib_table_multiline_unquoted_and_disabled() {
+        let table = r#"
+(sym_lib_table
+  (version 7)
+  (lib (name "my_lib")(type "KiCad")(uri "${KIPRJMOD}/lib/my_lib.kicad_sym")(options "")(descr "contains (disabled) in descr"))
+  (lib
+    (name UnquotedLib)
+    (type KiCad)
+    (uri "lib/unquoted.kicad_sym")
+  )
+  (lib (name "off")(type "KiCad")(uri "lib/off.kicad_sym")(disabled))
+)
+"#;
+        let got = parse_sym_lib_table(table);
+        assert_eq!(
+            got,
+            vec![
+                ("my_lib".to_string(), "${KIPRJMOD}/lib/my_lib.kicad_sym".to_string()),
+                ("UnquotedLib".to_string(), "lib/unquoted.kicad_sym".to_string()),
+            ]
+        );
+    }
 }

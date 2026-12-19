@@ -575,8 +575,6 @@ pub fn designators(main: &Path, opts: &Options) -> HashMap<PathBuf, Vec<Hint>> {
 
 /// Types of the members used in a file's modules: the direction of a pin
 /// (`u.VIN: PowerIn`), the interface of a part interface (`u.i2c: I2c`).
-/// Types of the members used in a file's modules: the direction of a pin
-/// (`u.VIN: PowerIn`), the interface of a part interface (`u.i2c: I2c`).
 pub fn member_types(ctx: &Ctx) -> Vec<Hint> {
     let items = ide::parse(ctx.path, ctx.text);
     ide::with_defs(ctx, |defs, _| {

@@ -372,9 +372,13 @@ impl Cursor {
         self.is_path_sep_at(0)
     }
 
-    /// `=` that is not part of `==` or `=>`.
+    /// `=` that is not part of `==` or `=>` (`x=-1` has `Joint` spacing before `-`).
     fn is_assign_at(&self, n: usize) -> bool {
-        matches!(self.peek_at(n), Some(TT::Punct('=', Spacing::Alone, _)))
+        match self.peek_at(n) {
+            Some(TT::Punct('=', Spacing::Alone, _)) => true,
+            Some(TT::Punct('=', Spacing::Joint, _)) => !matches!(self.peek_at(n + 1), Some(TT::Punct('=' | '>', ..))),
+            _ => false,
+        }
     }
 
     fn is_kw(&self, kw: &str) -> bool {
@@ -798,7 +802,11 @@ fn parse_part_entry(
     ends: &mut Option<Box<Ends>>,
     polarized: &mut Option<bool>,
 ) -> Result<()> {
-    if b.is_kw("ends") && b.is_punct_at(1, '=') {
+    if b.is_kw("ends") && b.is_assign_at(1) {
+        let eloc = b.loc();
+        if ends.is_some() {
+            return Err(Error::at(&eloc, "`ends` set twice"));
+        }
         b.next();
         b.next();
         let loc = b.loc();
@@ -812,7 +820,11 @@ fn parse_part_entry(
         }
         b.expect_punct(';')?;
         *ends = Some(Box::new(Ends { left, right, loc }));
-    } else if b.is_kw("polarized") && b.is_punct_at(1, '=') {
+    } else if b.is_kw("polarized") && b.is_assign_at(1) {
+        let ploc = b.loc();
+        if polarized.is_some() {
+            return Err(Error::at(&ploc, "`polarized` set twice"));
+        }
         b.next();
         b.next();
         let vloc = b.loc();
@@ -873,15 +885,19 @@ fn parse_part_entry(
         b.expect_punct(';')?;
         ifaces.push(IfaceDecl { name, ty, map, loc: iloc });
     } else {
-        let key = b.expect_ident()?;
+        let key = b.expect_name()?;
+        if fields.iter().any(|(k, _)| k == &key.text) {
+            return Err(Error::at(&key.loc, format!("field `{key}` set twice")));
+        }
         b.expect_punct('=')?;
         let v = match parse_value(b)? {
             Value::Text(t) => t,
-            Value::Node(n) => n.base.text,
+            Value::Node(n) if n.subs.is_empty() => n.base.text,
+            Value::Node(n) => return Err(Error::at(&n.loc, "a field takes a single value, not a pin reference")),
             Value::Tuple(_, l) => return Err(Error::at(&l, "a field takes a single value")),
         };
         b.expect_punct(';')?;
-        fields.push((key, v));
+        fields.push((key.text, v));
     }
     Ok(())
 }
@@ -1094,8 +1110,8 @@ fn parse_call(c: &mut Cursor) -> Result<Call> {
 }
 
 fn parse_value(c: &mut Cursor) -> Result<Value> {
-    // minus sign in front of a number
-    if c.is_punct('-') && matches!(c.peek_at(1), Some(TT::Literal(..))) {
+    // minus sign in front of a numeric literal
+    if c.is_punct('-') && matches!(c.peek_at(1), Some(TT::Literal(l, _)) if l.chars().next().is_some_and(|ch| ch.is_ascii_digit())) {
         c.next();
         if let Some(TT::Literal(ref l, _)) = c.next() {
             return Ok(Value::Text(format!("-{l}")));
@@ -1124,7 +1140,8 @@ fn parse_node(c: &mut Cursor) -> Result<Node> {
         if c.is_punct('.') {
             c.next();
             subs.push(match c.next() {
-                Some(TT::Ident(ref mut text, ref loc) | TT::Literal(ref mut text, ref loc)) => {
+                Some(TT::Ident(ref mut text, ref loc)) => Name { text: std::mem::take(text), loc: loc.clone(), quoted: false },
+                Some(TT::Literal(ref mut text, ref loc)) if text.chars().next().is_some_and(|ch| ch.is_ascii_digit()) => {
                     Name { text: std::mem::take(text), loc: loc.clone(), quoted: false }
                 }
                 _ => return Err(Error::at(&loc, "expected a pin, port or signal name after `.`")),
@@ -1384,6 +1401,12 @@ mod tests {
         assert!(err("module M() { a ~ b }").contains("expected `;`"));
         assert!(err("x;").contains("expected a definition"));
         assert!(err("bom { R { a = \"1\"; a = \"2\"; } }").contains("field `a` set twice"));
+        assert!(err("part X = kicad \"Device:R\" { value = -\"hi\"; }").contains("expected a value"));
+        assert!(err("module M() { a ~ u.\"D+\"; }").contains("expected a pin, port or signal name"));
+        assert!(err("part X = kicad \"Device:R\" { value = a.b; }").contains("not a pin reference"));
+        assert!(err("part X = kicad \"Device:R\" { value = \"1\"; value = \"2\"; }").contains("field `value` set twice"));
+        // tight negative named argument (`x=-1` has Joint `=` before `-`)
+        assert!(matches!(&ok("module M() { u = R(value=-1); }")[..], [Item::Module(_)]));
     }
 
     #[test]
