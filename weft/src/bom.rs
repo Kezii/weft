@@ -42,8 +42,9 @@
 //! JLCPCB assembly BOM leaves it out, and the schematic marks it DNP and
 //! excluded from KiCad's BOM.
 
+use crate::diag::{Error, Fix, Loc};
 use crate::elab::{DefId, Defs, Design, Kind, SourceFile};
-use crate::parse::{BomEntry, Error, Fix, Item, Loc, show};
+use crate::parse::{BomEntry, Item, show};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 

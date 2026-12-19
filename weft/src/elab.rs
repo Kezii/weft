@@ -106,12 +106,8 @@ impl Part {
 
     /// A pin as the source would write it: its name, or its number.
     fn pin_label(&self, number: &str) -> String {
-        let ident = |s: &str| {
-            let mut c = s.chars();
-            c.next().is_some_and(|c| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_')
-        };
         match self.pins.iter().find(|p| p.number == number).and_then(|p| p.name.as_deref()) {
-            Some(n) if ident(n) => n.to_string(),
+            Some(n) if crate::lex::is_ident(n) => n.to_string(),
             Some(n) => format!("\"{n}\""),
             None => number.to_string(),
         }
@@ -1713,7 +1709,7 @@ impl<'a> Elab<'a> {
                 continue;
             }
             let node = |pin: &String| {
-                let pin = if crate::ide::is_ident(pin) { format!(".{pin}") } else { format!("[{pin:?}]") };
+                let pin = if crate::lex::is_ident(pin) { format!(".{pin}") } else { format!("[{pin:?}]") };
                 format!("{}{pin}", c.name.as_deref().unwrap_or("_"))
             };
             let (s, them) = if missing.len() > 1 { ("s", "them") } else { ("", "it") };

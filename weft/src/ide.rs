@@ -307,9 +307,7 @@ pub(crate) fn module_def<'d>(files: &'d [SourceFile], fi: usize, name: &str) -> 
     })
 }
 
-pub(crate) fn is_ident(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_alphabetic() || c == '_') && s.chars().all(is_word)
-}
+pub(crate) use crate::lex::is_ident;
 
 /// Pins grouped by name: (label, numbers, direction).
 pub(crate) fn pin_groups(p: &Part) -> Vec<(String, Vec<String>, String)> {
@@ -997,7 +995,7 @@ pub fn hover(ctx: &Ctx) -> Option<String> {
 fn bom_fields(ctx: &Ctx, call: &Call) -> Option<String> {
     let main = ctx.main.as_ref()?;
     let bom = ctx.opts.bom.as_ref()?;
-    let here = |l: &parse::Loc| PathBuf::from(&*l.file).canonicalize().ok().as_deref() == Some(ctx.path);
+    let here = |l: &crate::diag::Loc| PathBuf::from(&*l.file).canonicalize().ok().as_deref() == Some(ctx.path);
     let targets: Vec<Option<&str>> =
         if ctx.opts.tops.is_empty() { vec![None] } else { ctx.opts.tops.iter().map(|t| t.as_deref()).collect() };
     let name = bom.path.file_name()?.to_string_lossy();

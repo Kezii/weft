@@ -40,7 +40,7 @@
 //! other way to pick it (`weft build --top MODULE` for a file built on its
 //! own). A source file without `Root` does not compile.
 
-use crate::parse::Error;
+use crate::diag::Error;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

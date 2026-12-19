@@ -6,8 +6,8 @@
 //! are appended with the next free number, removed ones are dropped. Written
 //! by `weft build` and `weft check`; delete it to renumber everything.
 
+use crate::diag::Error;
 use crate::elab::Design;
-use crate::parse::Error;
 use std::path::PathBuf;
 
 #[derive(Clone)]

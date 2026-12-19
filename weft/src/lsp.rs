@@ -18,11 +18,12 @@
 //! part call and after each entry of the BOM file.
 
 use crate::compile::{self, Options};
+use crate::diag::{Error, Fix};
 use crate::fixes;
 use crate::ide;
 use crate::manifest::Project;
 use crate::nav;
-use crate::parse::{Error, Fix, parse_file};
+use crate::parse::parse_file;
 use lsp_server::{Connection, Message, Notification, Request, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, LogMessage, Notification as _,

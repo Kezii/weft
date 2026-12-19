@@ -2,6 +2,9 @@
 name = "weft"
 version = "0.0.1"
 edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+repository = "https://github.com/Kezii/weft"
 description = "weft: electrical schematics as code, compiled to KiCad"
 
 [dependencies]

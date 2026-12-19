@@ -6,9 +6,10 @@
 //!   std::<file>[::Item]    standard library embedded in the binary
 //!   a::b[::Item]           a/b.weft next to the main file
 
+use crate::diag::{Error, Loc};
 use crate::elab::{self, Import, SourceFile};
 use crate::home;
-use crate::parse::{self, Error, InterfaceDef, Item, Loc, ModuleDef, PartDef, UseKind, show};
+use crate::parse::{self, InterfaceDef, Item, ModuleDef, PartDef, UseKind, show};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

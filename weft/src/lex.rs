@@ -7,10 +7,16 @@
 //! language server). A file without lexical errors is exactly what `rustc`
 //! accepts as the input of a macro.
 
-use crate::parse::{Error, Loc};
+use crate::diag::{Error, Loc};
 use ra_ap_rustc_lexer::{self as rl, Base, LiteralKind, TokenKind};
 use rustc_literal_escaper::{EscapeError, Mode};
 use std::fmt;
+
+/// Whether `s` is a plain weft identifier (does not need quoting).
+pub fn is_ident(s: &str) -> bool {
+    let mut c = s.chars();
+    c.next().is_some_and(|ch| ch.is_alphabetic() || ch == '_') && c.all(|ch| ch.is_alphanumeric() || ch == '_')
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Delim {

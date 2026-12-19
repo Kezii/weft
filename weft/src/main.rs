@@ -1,23 +1,11 @@
 //! weft — electrical schematics as code, compiled to KiCad.
 
-mod bom;
-mod compile;
-mod elab;
-mod fixes;
-mod home;
-mod ide;
-mod lex;
-mod lock;
-mod lsp;
-mod manifest;
-mod nav;
-mod parse;
-
-use compile::Options;
-use manifest::Project;
-use parse::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use weft::compile::{self, Options};
+use weft::diag::Error;
+use weft::manifest::Project;
+use weft::{bom, home, lock, lsp};
 
 const HELP: &str = "\
 weft — electrical schematics as code, compiled to KiCad

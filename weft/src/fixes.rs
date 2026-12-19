@@ -12,9 +12,11 @@
 //! same file; entries go before the closing `}` of the last `bom` block.
 
 use crate::compile::Options;
+use crate::diag::{Fix, Loc};
 use crate::home;
-use crate::ide::{self, is_ident};
-use crate::parse::{Fix, Item, Loc, UseKind};
+use crate::ide;
+use crate::lex::is_ident;
+use crate::parse::{Item, UseKind};
 use std::path::{Path, PathBuf};
 
 /// An insertion: 0-based line, column in characters.

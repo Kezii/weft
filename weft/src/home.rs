@@ -1,7 +1,7 @@
 //! The global weft directory (like ~/.cargo): embedded Python scripts and the
 //! converted KiCad library. Defaults to `/tmp/weft`; `WEFT_HOME` overrides it.
 
-use crate::parse::Error;
+use crate::diag::Error;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
