@@ -18,7 +18,7 @@
 //! part call and after each entry of the BOM file.
 
 use crate::compile::{self, Options};
-use crate::diag::{Error, Fix};
+use crate::diag::{Error, Fix, LineIndex, Loc};
 use crate::fixes;
 use crate::ide;
 use crate::manifest::Project;
@@ -714,14 +714,18 @@ impl Server {
             bom.map(|b| b.canonicalize().unwrap_or(b)).unwrap_or_default(),
             list.iter().filter_map(|e| e.fix.as_deref().cloned()).filter(|f| matches!(f, Fix::BomEntry { .. })).collect(),
         );
-        let mut texts: HashMap<PathBuf, String> = HashMap::new();
+        let mut texts: HashMap<PathBuf, (String, LineIndex)> = HashMap::new();
         for e in &list {
             let (file, range) = match &e.loc {
                 Some(l) => {
                     let f = PathBuf::from(&*l.file);
                     let f = f.canonicalize().unwrap_or(f);
-                    let text = texts.entry(f.clone()).or_insert_with(|| self.text(&f));
-                    (f, range_at(text, l.line, l.col))
+                    let (text, idx) = texts.entry(f.clone()).or_insert_with(|| {
+                        let t = self.text(&f);
+                        let i = LineIndex::new(&t);
+                        (t, i)
+                    });
+                    (f, range_of(text, idx, l))
                 }
                 // no location: show it at the top of the file being edited
                 None => (path.to_path_buf(), Range::default()),
@@ -801,7 +805,18 @@ fn utf16_col(line: &str, chars: usize) -> u32 {
     line.chars().take(chars).map(|c| c.len_utf16() as u32).sum()
 }
 
-/// The LSP range of the token at (line, col), 1-based with col in characters.
+/// The LSP range of `loc`: uses its exact byte span when present, falling back
+/// to token-scanning at `(line, col)` only for synthetic locations.
+fn range_of(text: &str, idx: &LineIndex, loc: &Loc) -> Range {
+    if !loc.span.is_empty() {
+        let (sl, sc) = idx.line_utf16(text, loc.span.start);
+        let (el, ec) = idx.line_utf16(text, loc.span.end);
+        return Range { start: Position::new(sl, sc), end: Position::new(el, ec) };
+    }
+    range_at(text, loc.line, loc.col)
+}
+
+/// Fallback token range at (line, col), 1-based with col in characters.
 /// LSP columns count UTF-16 units.
 fn range_at(text: &str, line: usize, col: usize) -> Range {
     let l = line.saturating_sub(1);

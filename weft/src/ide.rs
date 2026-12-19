@@ -915,9 +915,10 @@ pub(crate) fn module_names(m: &ModuleDef) -> Vec<Occ<'_>> {
 }
 
 /// The name at a position (line 0-based, column in characters).
-pub(crate) fn name_at<'a>(items: &'a [Item], line: usize, col: usize) -> Option<Occ<'a>> {
+pub(crate) fn name_at<'a>(items: &'a [Item], text: &str, line: usize, col: usize) -> Option<Occ<'a>> {
+    let idx = crate::diag::LineIndex::new(text);
     names(items).into_iter().find(|o| {
-        let (s, e) = o.name.span();
+        let (s, e) = o.name.span_in(text, &idx);
         o.name.loc.line == line + 1 && s <= col && col <= e
     })
 }
@@ -986,7 +987,7 @@ pub(crate) fn resolve<'d>(o: &Occ<'d>, defs: &Defs, files: &[SourceFile], fi: us
 
 pub fn hover(ctx: &Ctx) -> Option<String> {
     let items = parse(ctx.path, ctx.text);
-    let o = name_at(&items, ctx.line, ctx.col)?;
+    let o = name_at(&items, ctx.text, ctx.line, ctx.col)?;
     with_defs(ctx, |defs, files| match resolve(&o, defs, files, 0)? {
         Target::File(f) => Some(format!("namespace `{}`: {} definitions", defs.file_label(f), defs.items_of(f).len())),
         Target::Member(l, segs, name, base) => {
@@ -1065,7 +1066,7 @@ pub(crate) fn file_path(files: &[SourceFile], f: usize) -> PathBuf {
 /// part, signals, ports, nets and components of a module, files in `use`.
 pub fn definition(ctx: &Ctx) -> Option<Place> {
     let items = parse(ctx.path, ctx.text);
-    let o = name_at(&items, ctx.line, ctx.col)?;
+    let o = name_at(&items, ctx.text, ctx.line, ctx.col)?;
     with_defs(ctx, |defs, files| {
         let (f, name) = declaration(&resolve(&o, defs, files, 0)?, defs, files, 0)?;
         Some(place(files, f, name.as_ref()))

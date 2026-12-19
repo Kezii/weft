@@ -76,10 +76,11 @@ pub struct Refs {
 /// Every occurrence of the name under the cursor, in the project's files.
 pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
     let items = ide::parse(ctx.path, ctx.text);
-    let o = ide::name_at(&items, ctx.line, ctx.col)?;
+    let o = ide::name_at(&items, ctx.text, ctx.line, ctx.col)?;
     with_project(ctx, |defs, files, fi| {
         let decl = ide::declaration(&ide::resolve(&o, defs, files, fi)?, defs, files, fi)?;
         let def = ide::place(files, decl.0, decl.1.as_ref());
+        let mut texts: HashMap<PathBuf, (String, crate::diag::LineIndex)> = HashMap::new();
         let mut spans = Vec::new();
         for i in 0..files.len() {
             let path = ide::file_path(files, i);
@@ -88,6 +89,7 @@ pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
             }
             // this file as in the editor, even when the project loaded with its last good text
             let names = ide::names(if i == fi { &items } else { &files[i].items });
+            let (src, idx) = file_text(&mut texts, ctx, &path);
             let mut found: Vec<Span> = names
                 .iter()
                 .filter(|x| x.name.text == o.name.text)
@@ -95,14 +97,17 @@ pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
                     let d = ide::resolve(x, defs, files, i).and_then(|t| ide::declaration(&t, defs, files, i));
                     d.is_some_and(|(f, n)| ide::place(files, f, n.as_ref()) == def)
                 })
-                .map(|x| span(&path, x.name))
+                .map(|x| span_in(&path, x.name, src, idx))
                 .collect();
             found.sort_by_key(|s| (s.line, s.s));
             spans.extend(found);
         }
         // the declaration (not found above when it is in a library), only if it
         // actually names this symbol (not a fallback to a part name for an unnamed pin)
-        let at_def = decl.1.as_ref().filter(|n| n.text == o.name.text).map(|n| span(&def.path, n));
+        let at_def = decl.1.as_ref().filter(|n| n.text == o.name.text).map(|n| {
+            let (src, idx) = file_text(&mut texts, ctx, &def.path);
+            span_in(&def.path, n, src, idx)
+        });
         spans.retain(|x| include_decl || at_def.as_ref().is_none_or(|d| x != d));
         if let Some(d) = at_def.filter(|_| include_decl)
             && !spans.contains(&d)
@@ -114,8 +119,24 @@ pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
     .flatten()
 }
 
-fn span(path: &Path, n: &Name) -> Span {
-    let (s, e) = n.span();
+fn file_text<'a>(
+    texts: &'a mut HashMap<PathBuf, (String, crate::diag::LineIndex)>,
+    ctx: &Ctx,
+    p: &Path,
+) -> &'a (String, crate::diag::LineIndex) {
+    texts.entry(p.to_path_buf()).or_insert_with(|| {
+        let t = if p == ctx.path {
+            ctx.text.to_string()
+        } else {
+            ctx.opts.overlay.get(p).cloned().unwrap_or_else(|| std::fs::read_to_string(p).unwrap_or_default())
+        };
+        let idx = crate::diag::LineIndex::new(&t);
+        (t, idx)
+    })
+}
+
+fn span_in(path: &Path, n: &Name, src: &str, idx: &crate::diag::LineIndex) -> Span {
+    let (s, e) = n.span_in(src, idx);
     Span { path: path.to_path_buf(), line: n.loc.line - 1, s, e, quoted: n.quoted }
 }
 
@@ -577,6 +598,7 @@ pub fn designators(main: &Path, opts: &Options) -> HashMap<PathBuf, Vec<Hint>> {
 /// (`u.VIN: PowerIn`), the interface of a part interface (`u.i2c: I2c`).
 pub fn member_types(ctx: &Ctx) -> Vec<Hint> {
     let items = ide::parse(ctx.path, ctx.text);
+    let idx = crate::diag::LineIndex::new(ctx.text);
     ide::with_defs(ctx, |defs, _| {
         let mut out = Vec::new();
         for it in &items {
@@ -596,8 +618,14 @@ pub fn member_types(ctx: &Ctx) -> Vec<Hint> {
                     None => p.pins.iter().find(|x| x.name.as_ref() == Some(member) || x.number == *member).map(|x| x.dir.clone()),
                 };
                 if let Some(l) = label {
-                    // after `.name`, or after `["name"]`
-                    let col = o.name.span().1 + if o.name.quoted { 2 } else { 0 };
+                    // after `.name`, or after `["name"]` (using real byte spans)
+                    let col = if o.name.quoted && !o.name.loc.span.is_empty() {
+                        let after = o.name.loc.span.end as usize;
+                        let close_br = ctx.text.get(after..).and_then(|s| s.find(']')).map_or(after, |i| after + i + 1);
+                        idx.line_col(ctx.text, close_br as u32).1
+                    } else {
+                        o.name.span_in(ctx.text, &idx).1 + if o.name.quoted { 2 } else { 0 }
+                    };
                     out.push(Hint { is_type: true, line: o.name.loc.line - 1, col, label: format!(": {l}"), tooltip: None });
                 }
             }

@@ -12,7 +12,7 @@
 //! same file; entries go before the closing `}` of the last `bom` block.
 
 use crate::compile::Options;
-use crate::diag::{Fix, Loc};
+use crate::diag::{Fix, LineIndex, Span};
 use crate::home;
 use crate::ide;
 use crate::lex::is_ident;
@@ -46,124 +46,29 @@ pub fn use_line(module: &[String], item: Option<&str>) -> String {
 
 // ---------------------------------------------------------------- positions
 
-fn offset(chars: &[char], line1: usize, col1: usize) -> usize {
-    let mut off = 0;
-    for _ in 1..line1 {
-        match chars[off..].iter().position(|&c| c == '\n') {
-            Some(i) => off += i + 1,
-            None => return chars.len(),
-        }
-    }
-    (off + col1.saturating_sub(1)).min(chars.len())
-}
-
-fn pos(chars: &[char], off: usize) -> (usize, usize) {
-    let before = &chars[..off];
-    let line = before.iter().filter(|&&c| c == '\n').count();
-    let col = before.iter().rev().take_while(|&&c| c != '\n').count();
-    (line, col)
-}
-
-/// The `;` that ends the statement starting at `start`, skipping strings and comments.
-fn stmt_end(chars: &[char], start: usize) -> Option<usize> {
-    let mut i = start;
-    while i < chars.len() {
-        match chars[i] {
-            ';' => return Some(i),
-            '"' => {
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            '/' if chars.get(i + 1) == Some(&'/') => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '/' if chars.get(i + 1) == Some(&'*') => {
-                i += 2;
-                let mut depth = 1usize;
-                while i < chars.len() && depth > 0 {
-                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
-                        depth += 1;
-                        i += 2;
-                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// The `}` that closes the `{` after `start`, skipping strings and comments.
-fn block_end(chars: &[char], start: usize) -> Option<usize> {
-    let (mut i, mut depth) = (start, 0usize);
-    while i < chars.len() {
-        match chars[i] {
-            '"' => {
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            '/' if chars.get(i + 1) == Some(&'/') => {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '/' if chars.get(i + 1) == Some(&'*') => {
-                i += 2;
-                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                    i += 1;
-                }
-                i += 1;
-            }
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Appends `s` as new lines at the end of the text.
-fn append(text: &str, s: &str) -> Ins {
-    let chars: Vec<char> = text.chars().collect();
-    let (line, col) = pos(&chars, chars.len());
+fn append(text: &str, idx: &LineIndex, s: &str) -> Ins {
+    let (line, col) = idx.line_col(text, text.len() as u32);
     let lead = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
     Ins { line, col, text: format!("{lead}{s}") }
 }
 
+/// Whether the byte at `off` has only whitespace before it on its line.
+fn alone_on_line(text: &str, idx: &LineIndex, off: u32) -> bool {
+    let line = idx.line(off);
+    let ls = idx.line_start(line).unwrap_or(0) as usize;
+    text.get(ls..off as usize).is_some_and(|s| s.chars().all(char::is_whitespace))
+}
+
 // ---------------------------------------------------------------- use
 
-type Use<'a> = (&'a crate::parse::Path, &'a UseKind, &'a Loc);
+type Use<'a> = (&'a crate::parse::Path, &'a UseKind, Span, Option<Span>);
 
 fn uses(items: &[Item]) -> Vec<Use<'_>> {
     items
         .iter()
         .filter_map(|i| match i {
-            Item::Use { path, kind, loc, .. } => Some((path, kind, loc)),
+            Item::Use { path, kind, span, braces, .. } => Some((path, kind, *span, *braces)),
             _ => None,
         })
         .collect()
@@ -172,7 +77,7 @@ fn uses(items: &[Item]) -> Vec<Use<'_>> {
 /// A `use` that brings `item` of `module` in: what to call it here
 /// (`R`, an alias, `Device::R`).
 fn alias_for(items: &[Item], module: &[String], item: &str) -> Option<String> {
-    for (p, kind, _) in uses(items) {
+    for (p, kind, _, _) in uses(items) {
         let hit = match kind {
             UseKind::Names(names) if p.segs == module => names.iter().find(|(n, _)| n.text == item).map(|(_, a)| a.text.clone()),
             UseKind::Name(a) if p.segs.len() == module.len() + 1 && p.segs[..module.len()] == *module && p.segs[module.len()] == item => {
@@ -189,34 +94,34 @@ fn alias_for(items: &[Item], module: &[String], item: &str) -> Option<String> {
     None
 }
 
-/// Insertion into an existing `use module::{...};` list, handling empty `{}` and
-/// trailing commas cleanly.
-fn insert_into_braces(chars: &[char], start: usize, items_text: &str) -> Option<Ins> {
-    let semi = stmt_end(chars, start)?;
-    let close = (start..semi).rev().find(|&i| chars[i] == '}')?;
-    let mut at = close;
-    while at > start && chars[at - 1].is_whitespace() {
-        at -= 1;
+/// Insertion into an existing `use module::{...};` list using its AST brace
+/// span, handling empty `{}` and trailing commas cleanly.
+fn insert_into_braces(text: &str, idx: &LineIndex, braces: Span, items_text: &str) -> Option<Ins> {
+    if braces.end <= braces.start + 1 {
+        return None;
     }
-    let prefix = match at.checked_sub(1).map(|i| chars[i]) {
+    let inside = text.get(braces.start as usize..(braces.end - 1) as usize)?;
+    let trimmed = inside.trim_end();
+    let at = braces.start + trimmed.len() as u32;
+    let prefix = match trimmed.chars().next_back() {
         Some('{') => "",
         Some(',') => " ",
         _ => ", ",
     };
-    let (line, col) = pos(chars, at);
+    let (line, col) = idx.line_col(text, at);
     Some(Ins { line, col, text: format!("{prefix}{items_text}") })
 }
 
 /// Insertion of one or more `use` lines after the last existing `use`, or after
 /// leading comments when the file has no `use` yet.
-fn insert_use_lines(text: &str, chars: &[char], all: &[(&crate::parse::Path, &UseKind, &Loc)], lines_to_add: &[String]) -> Ins {
+fn insert_use_lines(text: &str, idx: &LineIndex, all: &[Use<'_>], lines_to_add: &[String]) -> Ins {
     let joined = lines_to_add.join("\n");
-    let last = all.iter().filter_map(|(_, _, loc)| stmt_end(chars, offset(chars, loc.line, loc.col))).max();
+    let last = all.iter().filter(|(_, _, span, _)| !span.is_empty()).map(|(_, _, span, _)| span.end.saturating_sub(1)).max();
     if let Some(semi) = last {
-        let (l, _) = pos(chars, semi);
-        if l == chars.iter().filter(|&&c| c == '\n').count() {
-            // the last line has no newline
-            let (el, ec) = pos(chars, chars.len());
+        let l = idx.line(semi);
+        let last_line = idx.line(text.len() as u32);
+        if l == last_line && !text.ends_with('\n') {
+            let (el, ec) = idx.line_col(text, text.len() as u32);
             return Ins { line: el, col: ec, text: format!("\n{joined}") };
         }
         return Ins { line: l + 1, col: 0, text: format!("{joined}\n") };
@@ -225,7 +130,7 @@ fn insert_use_lines(text: &str, chars: &[char], all: &[(&crate::parse::Path, &Us
     let lines: Vec<&str> = text.lines().collect();
     match lines.iter().position(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//")) {
         Some(i) => Ins { line: i, col: 0, text: format!("{joined}\n\n") },
-        None => append(text, &format!("{joined}\n")),
+        None => append(text, idx, &format!("{joined}\n")),
     }
 }
 
@@ -234,19 +139,20 @@ fn insert_use_lines(text: &str, chars: &[char], all: &[(&crate::parse::Path, &Us
 /// last `use`, else at the top (after the leading comments).
 pub fn add_use(text: &str, path: &Path, module: &[String], item: Option<&str>) -> Ins {
     let items = ide::parse(path, text);
-    let chars: Vec<char> = text.chars().collect();
+    let idx = LineIndex::new(text);
     let all = uses(&items);
     if let Some(it) = item {
-        for (p, kind, loc) in &all {
+        for (p, kind, _, braces) in &all {
             if p.segs == module
                 && matches!(kind, UseKind::Names(_))
-                && let Some(ins) = insert_into_braces(&chars, offset(&chars, loc.line, loc.col), &seg(it))
+                && let Some(b) = braces
+                && let Some(ins) = insert_into_braces(text, &idx, *b, &seg(it))
             {
                 return ins;
             }
         }
     }
-    insert_use_lines(text, &chars, &all, &[use_line(module, item)])
+    insert_use_lines(text, &idx, &all, &[use_line(module, item)])
 }
 
 // ---------------------------------------------------------------- bom
@@ -279,7 +185,7 @@ fn find_bom_entry<'a>(items: &'a [Item], part_name: &str, value: Option<&str>) -
 /// fields empty for the user to fill in.
 pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
     let items = ide::parse(path, text);
-    let chars: Vec<char> = text.chars().collect();
+    let idx = LineIndex::new(text);
     let mut new_uses: Vec<(Vec<String>, String)> = Vec::new();
     let mut entries: Vec<String> = Vec::new();
     let mut out: Vec<Ins> = Vec::new();
@@ -302,17 +208,16 @@ pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
                 .filter(|m| !existing.fields.iter().any(|(k, _)| k.text == **m))
                 .map(|m| format!("{} = \"\";", seg(m)))
                 .collect();
-            if !need.is_empty()
-                && let Some(c) = block_end(&chars, offset(&chars, existing.loc.line, existing.loc.col))
-            {
-                let (line, col) = pos(&chars, c);
-                let alone = chars[c - col..c].iter().all(|ch| ch.is_whitespace());
-                if alone {
+            if !need.is_empty() && !existing.end.span.is_empty() {
+                let c = existing.end.span.start;
+                let (line, col) = idx.line_col(text, c);
+                if alone_on_line(text, &idx, c) {
                     let indent = if col >= 2 { " ".repeat(col + 2) } else { "    ".to_string() };
                     let block: String = need.iter().map(|s| format!("{indent}{s}\n")).collect();
                     out.push(Ins { line, col: 0, text: block });
                 } else {
-                    let lead = if c > 0 && chars[c - 1].is_whitespace() { "" } else { " " };
+                    let prev_ws = text.get(..c as usize).and_then(|s| s.chars().next_back()).is_some_and(char::is_whitespace);
+                    let lead = if prev_ws { "" } else { " " };
                     out.push(Ins { line, col, text: format!("{lead}{} ", need.join(" ")) });
                 }
             }
@@ -350,10 +255,13 @@ pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
     let mut standalone_uses: Vec<String> = Vec::new();
     for (m, its) in by_mod {
         let mut merged = false;
-        for (p, kind, loc) in &all {
-            if p.segs == m && matches!(kind, UseKind::Names(_)) {
+        for (p, kind, _, braces) in &all {
+            if p.segs == m
+                && matches!(kind, UseKind::Names(_))
+                && let Some(b) = braces
+            {
                 let joined = its.iter().map(|i| seg(i)).collect::<Vec<_>>().join(", ");
-                if let Some(ins) = insert_into_braces(&chars, offset(&chars, loc.line, loc.col), &joined) {
+                if let Some(ins) = insert_into_braces(text, &idx, *b, &joined) {
                     out.push(ins);
                     merged = true;
                     break;
@@ -370,18 +278,17 @@ pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
         }
     }
     if !standalone_uses.is_empty() {
-        out.push(insert_use_lines(text, &chars, &all, &standalone_uses));
+        out.push(insert_use_lines(text, &idx, &all, &standalone_uses));
     }
     if !entries.is_empty() {
         let close = items.iter().rev().find_map(|it| match it {
-            Item::Bom(b) => block_end(&chars, offset(&chars, b.loc.line, b.loc.col)),
+            Item::Bom(b) if !b.end.span.is_empty() => Some(b.end.span.start),
             _ => None,
         });
         match close {
             Some(c) => {
-                let (line, col) = pos(&chars, c);
-                let alone = chars[c - col..c].iter().all(|ch| ch.is_whitespace());
-                if alone {
+                let (line, col) = idx.line_col(text, c);
+                if alone_on_line(text, &idx, c) {
                     out.push(Ins { line, col: 0, text: entries.iter().map(|e| format!("{e}\n")).collect() });
                 } else {
                     out.push(Ins { line, col, text: format!("\n{}\n", entries.join("\n")) });
@@ -389,7 +296,7 @@ pub fn bom_edits(text: &str, path: &Path, fixes: &[Fix]) -> Vec<Ins> {
             }
             None => {
                 let lead = if text.ends_with("\n\n") { "" } else { "\n" };
-                out.push(append(text, &format!("{lead}{}", block_text(&entries))));
+                out.push(append(text, &idx, &format!("{lead}{}", block_text(&entries))));
             }
         }
     }
