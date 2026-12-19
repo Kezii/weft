@@ -138,6 +138,7 @@ pub fn value_key(v: &str) -> String {
         _ => None,
     };
     let mut exp = 0i32;
+    let mut had_r_prefix = false;
     if i < c.len()
         && let Some(e) = scale(c[i])
     {
@@ -146,12 +147,15 @@ pub fn value_key(v: &str) -> String {
         if rest_digits > 0 && !frac.is_empty() {
             return t.to_string();
         }
+        had_r_prefix = matches!(c[i], 'R' | 'r');
         exp = e;
         i += 1;
         frac.push_str(&digits(&mut i));
     }
     let unit: String = c[i..].iter().collect();
-    if !["", "F", "H", "Ω", "R", "ohm", "Ohm", "V", "A", "W", "Hz"].contains(&unit.as_str()) {
+    if (had_r_prefix && unit == "R")
+        || !["", "F", "H", "Ω", "\u{2126}", "R", "ohm", "Ohm", "OHM", "V", "A", "W", "Hz"].contains(&unit.as_str())
+    {
         return t.to_string();
     }
     // mantissa digits and a power of ten, without trailing/leading zeros
@@ -217,7 +221,7 @@ fn entries<'a>(defs: &Defs, files: &'a [SourceFile], fi: usize) -> Result<Vec<En
                 }
             }
             if out[i].fitted.is_none() {
-                out[i].fitted = out[j].fitted;
+                out[i].fitted = out[j].e.fitted;
             }
         }
     }
@@ -424,23 +428,37 @@ pub fn table(d: &Design, cfg: &Config) -> String {
     if d.comps.iter().any(|c| !c.fitted) && !columns.iter().any(|x| x == "fitted") {
         columns.push("fitted".into());
     }
-    let mut rows: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    // Group by (part definition, normalized value, column values) so `4k7` and
+    // `4.7k` merge into one BOM row while distinct parts with the same short
+    // name stay separate.
+    type RowKey = (crate::elab::DefId, String, Vec<String>);
+    type RowVal = (String, String, Vec<String>);
+    let mut rows: BTreeMap<RowKey, RowVal> = BTreeMap::new();
     for c in &d.comps {
-        let mut key = vec![c.part.clone(), c.field("value").unwrap_or("").to_string()];
-        key.extend(
-            columns
-                .iter()
-                .map(|k| match k.as_str() {
-                    "fitted" if c.field("fitted").is_none() => (if c.fitted { "yes" } else { "no" }).to_string(),
-                    _ => c.field(k).unwrap_or("").to_string(),
-                })
-                .collect::<Vec<_>>(),
-        );
-        rows.entry(key).or_default().push(c.ref_.clone());
+        let raw_val = c.field("value").unwrap_or("");
+        let cols: Vec<String> = columns
+            .iter()
+            .map(|k| match k.as_str() {
+                "fitted" => (if c.fitted { "yes" } else { "no" }).to_string(),
+                _ => c.field(k).unwrap_or("").to_string(),
+            })
+            .collect();
+        let key = (c.part_id.clone(), value_key(raw_val), cols);
+        let entry = rows.entry(key).or_insert_with(|| (c.part.clone(), raw_val.to_string(), Vec::new()));
+        entry.2.push(c.ref_.clone());
     }
+    let mut ordered: Vec<(Vec<String>, Vec<String>)> = rows
+        .into_iter()
+        .map(|((_, _, cols), (part, val, mut refs))| {
+            refs.sort_by_key(|r| ref_order(r));
+            let mut key = vec![part, val];
+            key.extend(cols);
+            (key, refs)
+        })
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = csv_line(["part", "value", "qty", "refs"].into_iter().chain(columns.iter().map(String::as_str)));
-    for (key, mut refs) in rows {
-        refs.sort_by_key(|r| ref_order(r));
+    for (key, refs) in ordered {
         let (qty, refs) = (refs.len().to_string(), refs.join(" "));
         let cells = [&key[0], &key[1], &qty, &refs].into_iter().chain(&key[2..]).map(String::as_str);
         out.push_str(&csv_line(cells));
@@ -449,13 +467,13 @@ pub fn table(d: &Design, cfg: &Config) -> String {
 }
 
 /// The BOM in JLCPCB's assembly format: `Comment,Designator,Footprint,LCSC Part #`,
-/// one row per (value, footprint, LCSC code) with the designators
+/// one row per (normalized value, footprint, LCSC code) with the designators
 /// comma-separated in one cell. Comment is the value (the part's name when it
 /// has none), Footprint the footprint name without its library, and the code
 /// comes from the `LCSC` field (empty when a component has none). Components
 /// that are not fitted (DNP) are left out: they are not assembled.
 pub fn table_jlcpcb(d: &Design) -> String {
-    let mut groups: BTreeMap<[&str; 3], Vec<&str>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, &str, &str), (&str, Vec<&str>)> = BTreeMap::new();
     for c in &d.comps {
         if !c.fitted {
             continue;
@@ -464,15 +482,16 @@ pub fn table_jlcpcb(d: &Design) -> String {
         let footprint = c.field("footprint").unwrap_or("");
         let footprint = footprint.split_once(':').map_or(footprint, |(_, f)| f);
         let lcsc = c.field("LCSC").unwrap_or("");
-        groups.entry([value, footprint, lcsc]).or_default().push(&c.ref_);
+        let entry = groups.entry((value_key(value), footprint, lcsc)).or_insert_with(|| (value, Vec::new()));
+        entry.1.push(&c.ref_);
     }
     let mut rows: Vec<_> = groups.into_iter().collect();
-    for (_, refs) in &mut rows {
+    for (_, (_, refs)) in &mut rows {
         refs.sort_by_key(|r| ref_order(r));
     }
-    rows.sort_by_key(|(_, refs)| ref_order(refs[0]));
+    rows.sort_by_key(|(_, (_, refs))| ref_order(refs[0]));
     let mut out = csv_line(["Comment", "Designator", "Footprint", "LCSC Part #"].into_iter());
-    for ([value, footprint, lcsc], refs) in rows {
+    for ((_, footprint, lcsc), (value, refs)) in rows {
         out.push_str(&csv_line([value, &refs.join(","), footprint, lcsc].into_iter()));
     }
     out
@@ -630,10 +649,29 @@ part C0805X = C0805 { }
         assert_eq!(value_key("000"), "0");
         assert_eq!(value_key("0k"), "0");
         assert_eq!(value_key("1000000"), value_key("1M"));
+        // Unicode OHM SIGN (U+2126) and uppercase OHM match Ω; double-R is rejected
+        assert_eq!(value_key("4.7k\u{2126}"), value_key("4k7"));
+        assert_eq!(value_key("10OHM"), value_key("10"));
+        assert_eq!(value_key("10RR"), "10RR");
         // empty and prefix-only values stay as they are
         assert_eq!(value_key(""), "");
         assert_eq!(value_key("k"), "k");
         assert_eq!(value_key("Ω"), "Ω");
+    }
+
+    #[test]
+    fn table_merges_equivalent_value_spellings() {
+        let d = design(
+            "  A -- R(4k7) -- B;  A -- R(4.7k) -- B;",
+            "use t::R;\nbom { R { footprint = \"F0402\"; } R(4700) { LCSC = \"C25900\"; } }\n",
+        );
+        let cfg = Config { path: PathBuf::new(), required: vec!["footprint".into()] };
+        let t = table(&d, &cfg);
+        assert_eq!(t.lines().count(), 2, "expected header + 1 merged row:\n{t}");
+        assert!(t.contains(",2,R1 R2,"), "{t}");
+        let j = table_jlcpcb(&d);
+        assert_eq!(j.lines().count(), 2, "expected header + 1 merged JLCPCB row:\n{j}");
+        assert!(j.contains("\"R1,R2\""), "{j}");
     }
 
     #[test]

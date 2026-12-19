@@ -41,16 +41,19 @@ PREFIX = {'p': 1e-12, 'n': 1e-9, 'u': 1e-6, 'µ': 1e-6, 'μ': 1e-6, 'm': 1e-3,
 
 
 def norm_value(v):
-    """'4.7k' == '4k7' == '4700' == '4.7kΩ'; '4R7' == '4.7'; '100nF' == '0.1µF' == '0.1μF'."""
-    s = v.strip().replace('Ω', '').replace('ohm', '').replace(' ', '')
-    s = re.sub(r'(?<=\d)[Rr](?=\d)', '.', s)        # RPN notation: 4R7 is 4.7 ohms
-    m = re.fullmatch(r'(\d+)(?:\.(\d+))?([pnuµμmkKMG]?)(\d*)([A-Za-z]*)', s)
+    """'4.7k' == '4k7' == '4700' == '4.7kΩ'; '4R7' == '4.7'; '100nF' == '100n' == '0.1µF'."""
+    t = v.strip()
+    m = re.fullmatch(r'(\d+)(?:\.(\d+))?([pnuµμmRrkKMG]?)(\d*)([A-Za-zΩ\u2126]*)', t)
     if m:
         ip, fp, pre, tail, unit = m.groups()
-        if unit.upper() in ('', 'R', 'F', 'H', 'V', 'A', 'HZ', 'W') and not (fp and tail):
-            num = float(f'{ip}.{fp or tail or 0}') * PREFIX[pre]
-            return f'{num:.6g}{unit.upper().replace("R", "")}'
-    return v.strip()
+        if fp and tail:
+            return t
+        if pre in ('R', 'r') and unit == 'R':
+            return t
+        if unit in ('', 'F', 'H', 'Ω', '\u2126', 'R', 'ohm', 'Ohm', 'OHM', 'V', 'A', 'W', 'Hz'):
+            num = float(f'{ip}.{fp or tail or 0}') * PREFIX.get(pre, 1.0)
+            return f'{num:.6g}'
+    return t
 
 
 def h(x):
@@ -70,21 +73,24 @@ class Graph:
 
     def initial(self, ref):
         c = self.comps[ref]
-        return h((c.lib, norm_value(c.value), c.footprint if self.use_fp else ''))
+        return h((c.lib, norm_value(c.value), c.footprint if self.use_fp else '', c.dnp))
 
     def describe(self, ref):
         c = self.comps[ref]
         part = c.lib.split(':')[-1]
-        return f'{ref}({part})' if c.value in (part, '') else f'{ref}({part} {c.value})'
+        dnp = ' DNP' if c.dnp else ''
+        return f'{ref}({part}{dnp})' if c.value in (part, '') else f'{ref}({part} {c.value}{dnp})'
 
 
-def refine(graphs, rounds=12):
+def refine(graphs, rounds=None):
     """Refines all netlists in parallel: same colours = same structure.
 
     Also returns the net colours of the first round: they depend only on the
     pins a net touches directly, so they point at *where* a difference is (in
     later rounds a local difference spreads to every net).
     """
+    if rounds is None:
+        rounds = max(12, max((len(g.comps) + len(g.nets) for g in graphs), default=0) + 1)
     ccol = [{r: g.initial(r) for r in g.comps} for g in graphs]
     ncol = [None] * len(graphs)
     first = None
@@ -136,7 +142,8 @@ def main():
         desc = {}
         for g in (ga, gb):
             for r, c in g.comps.items():
-                desc[g.initial(r)] = f'{c.lib} {c.value!r} {c.footprint if g.use_fp else ""}'.rstrip()
+                dnp = ' [DNP]' if c.dnp else ''
+                desc[g.initial(r)] = f'{c.lib} {c.value!r} {c.footprint if g.use_fp else ""}{dnp}'.rstrip()
         for k in sorted(set(ia) | set(ib), key=lambda k: desc[k]):
             if ia[k] != ib[k]:
                 print(f'  {ia[k]:3d} vs {ib[k]:3d}  {desc[k]}')
@@ -162,17 +169,17 @@ def main():
     # 3. names (optional)
     if ok and args.names:
         def names(g, cols):
-            out = defaultdict(set)
+            out = defaultdict(Counter)
             for n, col in zip(g.nets, cols):
-                nm = n.name.lstrip('/')
-                if not nm.startswith(('Net-(', 'unconnected-(')):
-                    out[col].add(nm)
+                base = n.name.rsplit('/', 1)[-1]
+                if not base.startswith(('Net-(', 'unconnected-(')):
+                    out[col][n.name.lstrip('/')] += 1
             return out
         na, nb = names(ga, ncol[0]), names(gb, ncol[1])
         for col in set(na) | set(nb):
-            if na.get(col, set()) != nb.get(col, set()):
+            if na.get(col, Counter()) != nb.get(col, Counter()):
                 ok = False
-                print(f'NAME DIFFERS: {sorted(na.get(col, []))} vs {sorted(nb.get(col, []))}')
+                print(f'NAME DIFFERS: {sorted(na.get(col, Counter()).elements())} vs {sorted(nb.get(col, Counter()).elements())}')
 
     if ok:
         print(f'equal: {len(ga.comps)} components, {len(ga.nets)} nets')

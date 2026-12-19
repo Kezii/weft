@@ -10,6 +10,7 @@ class Comp:
     value: str
     footprint: str
     lib: str          # "Device:R"
+    dnp: bool = False
 
 
 @dataclass
@@ -25,7 +26,8 @@ def load(path):
         ls = sx.child(c, 'libsource')
         lib = f"{sx.value(ls, 'lib', '')}:{sx.value(ls, 'part', '')}" if ls else ''
         ref = sx.value(c, 'ref')
-        comps[ref] = Comp(ref, sx.value(c, 'value', ''), sx.value(c, 'footprint', ''), lib)
+        dnp = any(sx.value(p, 'name') == 'dnp' for p in sx.children(c, 'property'))
+        comps[ref] = Comp(ref, sx.value(c, 'value', ''), sx.value(c, 'footprint', ''), lib, dnp)
     nets = []
     for n in sx.children(sx.child(root, 'nets'), 'net'):
         net = Net(sx.value(n, 'name', ''))
