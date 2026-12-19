@@ -44,13 +44,28 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
             let v = with_defs(ctx, |defs, _| callables(defs, &tp, &[Kind::Interface, Kind::Part])).unwrap_or_default();
             return done(v);
         }
-        return done(["use", "part", "interface", "module", "bom"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect());
+        return done(["use", "part", "interface", "module", "netclass", "bom"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect());
     }
     let Some((kw, name)) = item else { return done(Vec::new()) };
 
     // ---- after a single `:`: a type (`port: T`, `net x: T`, `net x: Ns::T`,
     // `iface x: T`, `name: Part(...)`) or, in a pin declaration, a direction
     let before_word = pre.trim_end_matches(is_word).trim_end();
+    if before_word.ends_with('@') {
+        let mut v = with_defs(ctx, |defs, _| callables(defs, "", &[Kind::Netclass])).unwrap_or_default();
+        v.extend(
+            [
+                ("90ohm", "differential impedance"),
+                ("100ohm", "differential impedance"),
+                ("50ohm", "single-ended impedance"),
+                ("3.3V", "rail voltage"),
+                ("0V", "ground voltage"),
+            ]
+            .into_iter()
+            .map(|(lbl, det)| CItem::new(lbl, CKind::Keyword).detail(det)),
+        );
+        return done(v);
+    }
     let type_prefix = if before_word.ends_with(':') && !before_word.ends_with("::") {
         Some("")
     } else if before_word.ends_with("::") {
@@ -70,6 +85,19 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
 
     let r = with_defs(ctx, |defs, files| {
         if let Some(tp) = type_prefix {
+            if kw == "part" && t.starts_with("domain ") {
+                let Some(p) = defs.part(&(0, name.clone())) else { return Vec::new() };
+                let mut v = Vec::new();
+                for (label, _, dir) in super::pin_groups(&p) {
+                    if crate::lex::is_ident(&label) {
+                        v.push(CItem::new(label, CKind::Field).detail(dir));
+                    }
+                }
+                for i in &p.ifaces {
+                    v.push(CItem::new(i.name.clone(), CKind::Interface).detail(defs.shape_name(&i.shape)));
+                }
+                return v;
+            }
             if kw == "interface" {
                 let mut v = callables(defs, tp, &[Kind::Interface]);
                 if !tp.contains("::") {
@@ -82,6 +110,10 @@ pub fn complete(ctx: &Ctx, footprints: &dyn Fn() -> Footprints) -> Completion {
         }
         match kw.as_str() {
             "part" => part_body(defs, files, &name),
+            "netclass" => elab::NETCLASS_FIELDS
+                .iter()
+                .map(|f| CItem::new(*f, CKind::Field).detail("netclass rule").insert(format!("{f} = ")))
+                .collect(),
             // BOM file: parts, then their fields
             "bom" if depth == 1 => callables(defs, &pre, &[Kind::Part]),
             "bom" => {
@@ -162,7 +194,7 @@ fn stock_symbols(lib: &str) -> Vec<String> {
 fn item_kind(kw: &str) -> CKind {
     match kw {
         "part" => CKind::Part,
-        "interface" => CKind::Interface,
+        "interface" | "netclass" => CKind::Interface,
         _ => CKind::Module,
     }
 }
@@ -259,19 +291,22 @@ fn def_item(defs: &Defs, id: &DefId, name: &str, k: Kind) -> CItem {
             .iface(id)
             .map(|i| format!("{{ {} }}", i.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")))
             .unwrap_or_default(),
+        Kind::Netclass => "netclass".into(),
     };
     let kind = match k {
         Kind::Part => CKind::Part,
         Kind::Module => CKind::Module,
-        Kind::Interface => CKind::Interface,
+        Kind::Interface | Kind::Netclass => CKind::Interface,
     };
     CItem::new(name, kind).detail(detail)
 }
 
 fn part_body(defs: &Defs, _files: &[SourceFile], name: &str) -> Vec<CItem> {
-    let mut v: Vec<CItem> =
-        ["pin", "pins", "alias", "dir", "iface", "ends", "polarized"].iter().map(|k| CItem::new(*k, CKind::Keyword)).collect();
-    let mut fields: Vec<String> = elab::INSTANCE_FIELDS.iter().filter(|&&f| f != "ref").map(|s| s.to_string()).collect();
+    let mut v: Vec<CItem> = ["pin", "pins", "alias", "dir", "domain", "swappable", "iface", "ends", "polarized"]
+        .iter()
+        .map(|k| CItem::new(*k, CKind::Keyword))
+        .collect();
+    let mut fields: Vec<String> = elab::INSTANCE_FIELDS.iter().filter(|&&f| f != "ref" && f != "near").map(|s| s.to_string()).collect();
     if let Some(p) = defs.part(&(0, name.to_string())) {
         for (f, _) in &p.fields {
             if !fields.contains(f) && f != "prefix" {
@@ -322,12 +357,27 @@ fn in_module(ctx: &Ctx, defs: &Defs, locals: &BTreeMap<String, Local>, pre: &str
                 }
                 return v;
             }
+            None if path.len() == 1 && elab::LAYOUT_BUILTINS.contains(&path[0].as_str()) => {
+                let mut v = local_items(defs, locals);
+                let extra: &[&str] = match path[0].as_str() {
+                    "near" => &["max"],
+                    "match" => &["tol", "name"],
+                    "keep_away" => &["gap"],
+                    "flow" | "swappable" => &["name"],
+                    _ => &[],
+                };
+                for k in extra {
+                    v.push(CItem::new(format!("{k} ="), CKind::Field).detail("layout parameter").insert(format!("{k} = ")));
+                }
+                return v;
+            }
             _ => {}
         }
     }
     let mut v = local_items(defs, locals);
     v.extend(callables(defs, pre, &[Kind::Part, Kind::Module]));
     v.extend(["net", "nc"].iter().map(|k| CItem::new(*k, CKind::Keyword)));
+    v.extend(elab::LAYOUT_BUILTINS.iter().map(|k| CItem::new(*k, CKind::Keyword).detail("layout directive")));
     v
 }
 

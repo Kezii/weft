@@ -1,9 +1,11 @@
 //! Elaborated design and IR (version 0) JSON serialization.
 
+use crate::ast::VRange;
 use crate::diag::{Error, Loc};
 use crate::elab::resolve::DefId;
 use serde::Serialize;
 use serde::ser::SerializeMap;
+use std::collections::BTreeMap;
 
 /// The elaborated circuit, before serialization: the BOM step fills in
 /// fields here before the IR is written.
@@ -12,6 +14,10 @@ pub struct Design {
     pub ports: Vec<String>,
     pub comps: Vec<OutComp>,
     pub nets: Vec<(String, Vec<(String, String)>)>,
+    /// Resolved rail operating voltages by final net name (for post-BOM rating ERC & hover).
+    pub net_voltages: BTreeMap<String, VRange>,
+    /// Physical, EM, timing, placement, and autorouter swap constraints.
+    pub layout: crate::elab::layout::LayoutIr,
     /// The new weft.lock: (designator, identity).
     pub lock: Vec<(String, String)>,
     /// Designators added or removed with respect to the old lock.
@@ -49,6 +55,10 @@ pub struct OutComp {
     pub source_fitted: Option<bool>,
     /// Explicit `bom` set on the part definition or part call in `.weft`.
     pub source_in_bom: Option<bool>,
+    /// Explicitly exempted from missing-`near` warnings (`near = false`).
+    pub near_exempt: bool,
+    /// Instantiated adjacent to a `.pins` physical pad expansion.
+    pub from_pins: bool,
     /// Outer-to-inner `.weft` source file indices along the module call stack
     /// that instantiated this component (for hierarchical `bom { ... }` blocks).
     pub file_chain: Vec<usize>,
@@ -61,6 +71,8 @@ pub struct OutComp {
     /// (pin number, net name), connected pins only.
     pub pins: Vec<(String, String)>,
     pub nc: Vec<String>,
+    /// Start location of the call that created this component.
+    pub loc: Loc,
     /// The closing `)` of the call that created it (not in the IR): for the
     /// language server.
     pub end: Loc,
@@ -113,6 +125,8 @@ struct IrDesign<'a> {
     ports: &'a [String],
     components: Vec<IrComp<'a>>,
     nets: Vec<IrNet<'a>>,
+    #[serde(skip_serializing_if = "crate::elab::layout::LayoutIr::is_empty")]
+    layout: &'a crate::elab::layout::LayoutIr,
 }
 
 #[derive(Serialize)]
@@ -166,6 +180,7 @@ impl Design {
                 })
                 .collect(),
             nets: self.nets.iter().map(|(name, nodes)| IrNet { name, nodes }).collect(),
+            layout: &self.layout,
         };
         let mut s = serde_json::to_string_pretty(&ir).expect("IR JSON serialization cannot fail");
         s.push('\n');
@@ -201,15 +216,20 @@ mod tests {
                 in_bom: true,
                 source_fitted: None,
                 source_in_bom: None,
+                near_exempt: false,
+                from_pins: false,
                 file_chain: vec![0],
                 lib_id: "Device:R".into(),
                 fields: vec![("value".into(), "10k".into()), ("footprint".into(), "R_0402".into()), ("LCSC".into(), "C25744".into())],
                 symbol_pins: vec![("1".into(), "".into(), "Passive".into()), ("2".into(), "".into(), "Passive".into())],
                 pins: vec![("1".into(), "A".into()), ("2".into(), "GND".into())],
                 nc: vec![],
+                loc: Loc::point("t.weft", 1, 1),
                 end: Loc::point("t.weft", 1, 1),
             }],
             nets: vec![("GND".into(), vec![("R1".into(), "2".into())])],
+            net_voltages: BTreeMap::new(),
+            layout: Default::default(),
             lock: vec![],
             lock_notes: vec![],
             warnings: vec![],

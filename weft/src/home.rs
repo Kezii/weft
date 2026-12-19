@@ -85,6 +85,7 @@ const SCRIPTS: &[(&str, &str)] = &[
     ("netlist.py", include_str!("../py/netlist.py")),
     ("kicad2weft.py", include_str!("../py/kicad2weft.py")),
     ("ir2sch.py", include_str!("../py/ir2sch.py")),
+    ("ir2layout.py", include_str!("../py/ir2layout.py")),
     ("netdiff.py", include_str!("../py/netdiff.py")),
 ];
 

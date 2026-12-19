@@ -6,6 +6,9 @@ source = "usb_c.weft"
 [libs]
 easyeda2kicad = "lib/easyeda2kicad.kicad_sym"
 
+[erc]
+layout_hints = "off"
+
 [[test]]
 name      = "matches-kicad-schematic"
 reference = "tests/usb_c.kicad_sch"   # the original hand-drawn KiCad schematic

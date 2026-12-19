@@ -36,7 +36,15 @@ module.exports = grammar({
   rules: {
     source_file: ($) => repeat($._item),
 
-    _item: ($) => choice($.use_declaration, $.part_definition, $.interface_definition, $.module_definition, $.bom_definition),
+    _item: ($) =>
+      choice(
+        $.use_declaration,
+        $.part_definition,
+        $.interface_definition,
+        $.module_definition,
+        $.netclass_definition,
+        $.bom_definition,
+      ),
 
     // ---- use
 
@@ -75,6 +83,8 @@ module.exports = grammar({
             $.pins_declaration,
             $.alias_declaration,
             $.dir_declaration,
+            $.domain_declaration,
+            $.swappable_declaration,
             $.iface_declaration,
             $.ends_declaration,
             $.polarized_declaration,
@@ -83,17 +93,51 @@ module.exports = grammar({
         ),
         '}',
       ),
+    voltage_lit: ($) => seq(optional(choice('+', '-')), $.number),
+    voltage_range: ($) => seq('@', $.voltage_lit, optional(seq('..', $.voltage_lit))),
+    net_spec: ($) =>
+      seq('@', choice(seq($.voltage_lit, optional(seq('..', $.voltage_lit))), field('class', $.path))),
     pin_declaration: ($) =>
-      seq('pin', field('name', $._pin), '=', commaSep1($._pin), ':', field('direction', $.direction), ';'),
-    pins_declaration: ($) => seq('pins', commaSep1($._pin), ':', field('direction', $.direction), ';'),
+      seq(
+        'pin',
+        field('name', $._pin),
+        '=',
+        commaSep1($._pin),
+        optional($.voltage_range),
+        ':',
+        field('direction', $.direction),
+        ';',
+      ),
+    pins_declaration: ($) =>
+      seq('pins', commaSep1($._pin), optional($.voltage_range), ':', field('direction', $.direction), ';'),
     alias_declaration: ($) =>
-      seq('alias', commaSep1($._pin), '=', field('target', $._pin), optional(seq(':', field('direction', $.direction))), ';'),
-    dir_declaration: ($) => seq('dir', commaSep1($._pin), ':', field('direction', $.direction), ';'),
+      seq(
+        'alias',
+        commaSep1($._pin),
+        '=',
+        field('target', $._pin),
+        optional($.voltage_range),
+        optional(seq(':', field('direction', $.direction))),
+        ';',
+      ),
+    dir_declaration: ($) =>
+      seq(
+        'dir',
+        commaSep1($._pin),
+        choice(
+          seq($.voltage_range, optional(seq(':', field('direction', $.direction)))),
+          seq(':', field('direction', $.direction)),
+        ),
+        ';',
+      ),
+    domain_declaration: ($) => seq('domain', field('supply', $._pin), ':', commaSep1($._pin), ';'),
+    swappable_declaration: ($) => seq('swappable', '(', commaSep1($._pin), ')', ';'),
     iface_declaration: ($) =>
       seq(
         'iface',
         field('name', $.identifier),
         optional($.array_size),
+        repeat($.net_spec),
         optional(seq(':', field('type', $.path))),
         '=',
         $.iface_group,
@@ -122,14 +166,21 @@ module.exports = grammar({
       seq(
         field('name', $.identifier),
         optional($.array_size),
+        optional(field('export', $.string)),
+        repeat($.net_spec),
         optional(seq(':', choice(field('direction', alias($.signal_direction, $.direction)), field('type', $.path)))),
         ';',
       ),
 
+    // ---- netclass
+
+    netclass_definition: ($) => seq('netclass', field('name', $.identifier), '{', repeat($.field_assignment), '}'),
+
     // ---- module
 
     module_definition: ($) =>
-      seq('module', field('name', $.identifier), $.ports, field('body', $.block)),
+      seq('module', field('name', $.identifier), $.ports, optional($.module_ends), field('body', $.block)),
+    module_ends: ($) => seq('ends', '(', field('left', $.identifier), ',', field('right', $.identifier), ')'),
     ports: ($) => seq('(', commaSep($.port), ')'),
     port: ($) =>
       choice(
@@ -137,13 +188,15 @@ module.exports = grammar({
         seq(
           field('name', $.identifier),
           optional($.array_size),
+          repeat($.net_spec),
           optional(seq(':', field('type', $.path), optional($.array_size))),
         ),
       ),
     block: ($) => seq('{', repeat($._statement), '}'),
 
     _statement: ($) => choice($.net_declaration, $.nc_statement, $.binding, $.chain_statement),
-    net_item: ($) => seq(field('name', $.identifier), optional($.array_size), optional(field('export', $.string))),
+    net_item: ($) =>
+      seq(field('name', $.identifier), optional($.array_size), optional(field('export', $.string)), repeat($.net_spec)),
     net_declaration: ($) =>
       seq('net', commaSep1($.net_item), optional(seq(':', field('type', $.path), optional($.array_size))), ';'),
     nc_statement: ($) => seq('nc', commaSep1($.node), ';'),
@@ -199,8 +252,15 @@ module.exports = grammar({
     // ---- bom (the project's BOM file)
 
     bom_definition: ($) => seq('bom', '{', repeat($.bom_entry), '}'),
+    bom_selector: ($) => seq(field('name', choice($.identifier, $.string)), '=', field('value', $._value)),
     bom_entry: ($) =>
-      seq(field('part', $.path), optional(seq('(', field('value', $._value), ')')), '{', repeat($.field_assignment), '}'),
+      seq(
+        field('part', $.path),
+        optional(seq('(', commaSep1(choice($.bom_selector, field('value', $._value))), ')')),
+        '{',
+        repeat($.field_assignment),
+        '}',
+      ),
 
     // ---- tokens (Rust's rules, simplified)
 

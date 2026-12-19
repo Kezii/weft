@@ -104,6 +104,7 @@ pub fn references(ctx: &Ctx, include_decl: bool) -> Option<Refs> {
                 Item::Part(p) => p.name == o.name.text,
                 Item::Interface(i) => i.name == o.name.text,
                 Item::Module(m) => m.name == o.name.text,
+                Item::Netclass(nc) => nc.name == o.name.text,
                 Item::Use { .. } | Item::Bom(_) => false,
             });
         if is_alias_occ(&o, is_ns_target)
@@ -383,14 +384,13 @@ pub fn signature(ctx: &Ctx) -> Option<Signature> {
     let named = current.split_once('=').map(|(k, _)| k.trim().to_string()).filter(|k| ide::is_ident(k));
     let path: Vec<String> = callee.split("::").map(str::to_string).collect();
     ide::with_defs(ctx, |defs, _| {
-        let (id, kind) = defs.lookup(0, &path)?;
-        let (name, params, doc): (String, Vec<String>, Option<String>) = match kind {
-            Kind::Module => {
+        let (name, params, is_part, doc): (String, Vec<String>, bool, Option<String>) = match defs.lookup(0, &path) {
+            Some((id, Kind::Module)) => {
                 let m = defs.module(&id)?;
                 let ps = m.ports.iter().map(|p| p.display()).collect();
-                (m.name.to_string(), ps, None)
+                (m.name.to_string(), ps, false, None)
             }
-            Kind::Part => {
+            Some((id, Kind::Part)) => {
                 let p = defs.part(&id)?;
                 let mut fields: Vec<String> = elab::INSTANCE_FIELDS.iter().map(|s| s.to_string()).collect();
                 for (f, _) in &p.fields {
@@ -400,9 +400,22 @@ pub fn signature(ctx: &Ctx) -> Option<Signature> {
                 }
                 let ps = fields.iter().enumerate().map(|(i, f)| if i == 0 { f.clone() } else { format!("{f} = …") }).collect();
                 let value = p.field("value").filter(|v| !v.is_empty()).map(|v| format!(", default value `{v}`")).unwrap_or_default();
-                (p.name.clone(), ps, Some(format!("part, symbol `{}`{value}", p.lib_id)))
+                (p.name.clone(), ps, true, Some(format!("part, symbol `{}`{value}", p.lib_id)))
             }
-            Kind::Interface => return None,
+            Some((_, Kind::Interface | Kind::Netclass)) => return None,
+            None if path.len() == 1 => {
+                let (ps, d): (&[&str], &str) = match path[0].as_str() {
+                    "near" => (&["subject", "target", "max = 3.0mm"], "placement proximity constraint"),
+                    "match" => (&["signals...", "tol = 1.0mm", "name = \"...\""], "length/delay match group"),
+                    "keep_away" => (&["aggressor", "victim", "gap"], "crosstalk/noise clearance gap"),
+                    "flow" => (&["stage1", "stage2...", "name = \"...\""], "ordered flow-through chain"),
+                    "kelvin" => (&["sense_pin", "target"], "dedicated Kelvin sense path"),
+                    "swappable" => (&["pins_or_diffpairs...", "name = \"...\""], "pin or DiffPair polarity swap group"),
+                    _ => return None,
+                };
+                (path[0].clone(), ps.iter().map(|s| (*s).to_string()).collect(), false, Some(d.to_string()))
+            }
+            None => return None,
         };
         let mut label = format!("{name}(");
         let mut offsets = Vec::new();
@@ -417,12 +430,12 @@ pub fn signature(ctx: &Ctx) -> Option<Signature> {
         label.push(')');
         let word = |p: &String| {
             let p = p.strip_prefix("const ").unwrap_or(p);
-            p.split([':', ' ', '[']).next().unwrap_or("").to_string()
+            p.split([':', ' ', '[', '.']).next().unwrap_or("").to_string()
         };
         let active = match &named {
             Some(n) => params.iter().position(|p| word(p) == *n),
             // a part takes one positional argument, its value
-            None if kind == Kind::Part => (commas == 0).then_some(0),
+            None if is_part => (commas == 0).then_some(0),
             None => (commas < params.len()).then_some(commas),
         };
         Some(Signature { label, params: offsets, active, doc })
@@ -476,8 +489,15 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
                 let Some(n) = e.part.names.last() else { continue };
                 let fields: Vec<String> = e.fields.iter().map(|(k, v)| format!("{k} = {v}")).collect();
                 let mut s = sym(n, SymKind::Part, Some(fields.join(", ")));
+                let mut args = Vec::new();
                 if let Some(v) = &e.value {
-                    s.name = format!("{}({v})", e.part.join("::"));
+                    args.push(v.clone());
+                }
+                for (k, v) in &e.selectors {
+                    args.push(format!("{k} = {v}"));
+                }
+                if !args.is_empty() {
+                    s.name = format!("{}({})", e.part.join("::"), args.join(", "));
                 }
                 out.push(s);
             }
@@ -492,6 +512,7 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
                 (&p.name, SymKind::Part, &p.loc, &p.end, Some(base))
             }
             Item::Interface(i) => (&i.name, SymKind::Interface, &i.loc, &i.end, None),
+            Item::Netclass(nc) => (&nc.name, SymKind::Interface, &nc.loc, &nc.end, Some("netclass".into())),
             Item::Module(m) => (&m.name, SymKind::Module, &m.loc, &m.end, Some(ide::module_signature(m))),
             Item::Use { .. } | Item::Bom(_) => continue,
         };
@@ -560,7 +581,7 @@ pub fn document_symbols(path: &Path, text: &str) -> Vec<Symbol> {
                     s.children.push(sym(n, kind, Some(ty)));
                 }
             }
-            Item::Use { .. } | Item::Bom(_) => {}
+            Item::Use { .. } | Item::Bom(_) | Item::Netclass(_) => {}
         }
         out.push(s);
     }
@@ -599,6 +620,7 @@ pub fn workspace_symbols_from(files: &[SourceFile], query: &str) -> Vec<WsSymbol
             let (name, kind) = match it {
                 Item::Part(p) => (&p.name, SymKind::Part),
                 Item::Interface(x) => (&x.name, SymKind::Interface),
+                Item::Netclass(nc) => (&nc.name, SymKind::Interface),
                 Item::Module(m) => (&m.name, SymKind::Module),
                 Item::Use { .. } | Item::Bom(_) => continue,
             };

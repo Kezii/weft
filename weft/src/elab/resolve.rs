@@ -11,7 +11,8 @@ use std::sync::Arc;
 pub const DIRS: &[&str] = &["In", "Out", "Io", "Od", "Oe", "Tri", "Passive", "PowerIn", "PowerOut", "Nc", "Free", "Unspecified"];
 
 /// Fields an instance can always set, besides the part's own.
-pub const INSTANCE_FIELDS: &[&str] = &["value", "footprint", "datasheet", "ref", "fitted", "bom", "tol", "voltage", "current", "power"];
+pub const INSTANCE_FIELDS: &[&str] =
+    &["value", "footprint", "datasheet", "ref", "fitted", "bom", "tol", "voltage", "current", "power", "near"];
 
 /// What a `use` brought into a file's scope.
 #[derive(Debug, Clone)]
@@ -44,6 +45,7 @@ pub enum Kind {
     Part,
     Interface,
     Module,
+    Netclass,
 }
 
 pub fn kind_name(k: Kind) -> &'static str {
@@ -51,6 +53,7 @@ pub fn kind_name(k: Kind) -> &'static str {
         Kind::Part => "part",
         Kind::Interface => "interface",
         Kind::Module => "module",
+        Kind::Netclass => "netclass",
     }
 }
 
@@ -59,6 +62,7 @@ pub struct Pin {
     pub number: String,
     pub name: Option<String>,
     pub dir: String,
+    pub voltage: Option<VRange>,
 }
 
 pub const MAX_ARRAY_LEN: usize = 4096;
@@ -81,6 +85,8 @@ pub struct IfaceField {
     pub shape: Shape,
     pub offset: usize,
     pub stride: usize,
+    pub file: usize,
+    pub spec: NetSpec,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +97,10 @@ pub struct Iface {
     pub signals: Vec<String>,
     /// Flattened human-readable signal paths (`p`, `a[0]`, `dqs[0].p`).
     pub display_signals: Vec<String>,
+    /// Optional explicit KiCad export net label per flattened leaf signal (`v3v3 "+3.3V";`).
+    pub exports: Vec<Option<String>>,
+    /// Optional operating voltage per flattened leaf signal (`v3v3 "+3.3V" @ 3.3V;`).
+    pub voltages: Vec<Option<VRange>>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +109,8 @@ pub struct PartIface {
     pub shape: Shape,
     /// One pin name or number per leaf wire of `shape`, in flat leaf order.
     pub pins: Vec<String>,
+    pub file: usize,
+    pub spec: NetSpec,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +121,12 @@ pub struct Part {
     pub pins: Vec<Pin>,
     /// `(alias_name, target_pin_numbers)`
     pub aliases: Vec<(String, Vec<String>)>,
+    /// `(member_pin_number, supply_pin_label, supply_pin_numbers)`
+    pub domains: Vec<(String, String, Vec<String>)>,
+    /// `(group_name, pin_numbers)` declared via `swappable(...)` on `part`.
+    pub swappable_pins: Vec<(String, Vec<String>)>,
+    /// Coupled 2-pin resistor/element pack channels `Vec<(pin_a, pin_b)>` declared via `swappable(a, b);`.
+    pub swappable_packs: Vec<Vec<(String, String)>>,
     pub ifaces: Vec<PartIface>,
     /// Composition chain, root first: [Device::R, usb_c::R0402].
     pub lineage: Vec<DefId>,
@@ -189,6 +207,7 @@ pub struct Defs<'a> {
     parts: RefCell<HashMap<DefId, Arc<Part>>>,
     pub(crate) ifaces: HashMap<DefId, Iface>,
     pub(crate) modules: HashMap<DefId, &'a ModuleDef>,
+    pub(crate) netclasses: HashMap<DefId, crate::elab::layout::Netclass>,
 }
 
 impl<'a> Defs<'a> {
@@ -332,6 +351,20 @@ impl<'a> Defs<'a> {
         self.ifaces.get(id)
     }
 
+    pub fn netclass(&self, id: &DefId) -> Option<&crate::elab::layout::Netclass> {
+        self.netclasses.get(id)
+    }
+
+    pub fn is_diff_pair_iface(&self, iid: &DefId) -> bool {
+        self.ifaces.get(iid).is_some_and(|i| {
+            i.fields.len() == 2
+                && i.fields[0].name == "p"
+                && i.fields[0].shape == Shape::Net
+                && i.fields[1].name == "n"
+                && i.fields[1].shape == Shape::Net
+        })
+    }
+
     pub fn shape_stride(&self, shape: &Shape) -> usize {
         match shape {
             Shape::Net => 1,
@@ -370,6 +403,42 @@ impl<'a> Defs<'a> {
                         let disp_s = format!("[{i}]{ds}");
                         out.push((net_s, disp_s));
                     }
+                }
+                out
+            }
+        }
+    }
+
+    /// Optional explicit KiCad export net labels for each leaf wire of `shape`.
+    pub fn shape_exports(&self, shape: &Shape) -> Vec<Option<String>> {
+        match shape {
+            Shape::Net => vec![None],
+            Shape::Tuple(n) => vec![None; *n],
+            Shape::Iface(id) => self.ifaces.get(id).map_or_else(Vec::new, |i| i.exports.clone()),
+            Shape::Array(n, elem) => {
+                let sub = self.shape_exports(elem);
+                let mut out = Vec::with_capacity(n * sub.len());
+                for i in 0..*n {
+                    for e in &sub {
+                        out.push(e.as_ref().map(|s| format!("{i}_{s}")));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Optional operating voltages for each leaf wire of `shape`.
+    pub fn shape_voltages(&self, shape: &Shape) -> Vec<Option<VRange>> {
+        match shape {
+            Shape::Net => vec![None],
+            Shape::Tuple(n) => vec![None; *n],
+            Shape::Iface(id) => self.ifaces.get(id).map_or_else(Vec::new, |i| i.voltages.clone()),
+            Shape::Array(n, elem) => {
+                let sub = self.shape_voltages(elem);
+                let mut out = Vec::with_capacity(n * sub.len());
+                for _ in 0..*n {
+                    out.extend(sub.iter().cloned());
                 }
                 out
             }
@@ -467,6 +536,7 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
     let mut eager_parts: Vec<DefId> = Vec::new();
     let mut raw_ifaces: Vec<(DefId, &InterfaceDef)> = Vec::new();
     let mut modules = HashMap::new();
+    let mut netclasses = HashMap::new();
     for (fi, f) in files.iter().enumerate() {
         let is_gen = crate::home::generated(&f.canon);
         let mut loc_map: HashMap<&str, Kind> = HashMap::with_capacity(f.items.len());
@@ -476,6 +546,7 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
                 Item::Part(p) => (p.name.text.as_str(), Kind::Part, &p.name.loc),
                 Item::Interface(i) => (i.name.text.as_str(), Kind::Interface, &i.name.loc),
                 Item::Module(m) => (m.name.text.as_str(), Kind::Module, &m.name.loc),
+                Item::Netclass(nc) => (nc.name.text.as_str(), Kind::Netclass, &nc.name.loc),
                 Item::Use { .. } | Item::Bom(_) => continue,
             };
             if loc_map.insert(name, kind).is_some() {
@@ -489,10 +560,29 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
                     }
                 }
                 Item::Interface(i) => raw_ifaces.push(((fi, name.to_string()), i)),
+                Item::Netclass(nc) => {
+                    netclasses.insert((fi, name.to_string()), parse_netclass_def(nc)?);
+                }
                 Item::Module(m) => {
                     for (i, p) in m.ports.iter().enumerate() {
                         if m.ports[..i].iter().any(|q| q.name == p.name) {
                             return Err(Error::at(&p.name.loc, format!("module `{}`: port `{}` declared twice", m.name, p.name)));
+                        }
+                    }
+                    if let Some(e) = &m.ends {
+                        for end_name in [&e.left, &e.right] {
+                            let Some(pd) = m.ports.iter().find(|p| p.name == *end_name) else {
+                                return Err(Error::at(&end_name.loc, format!("module `{}` has no port `{end_name}`", m.name)));
+                            };
+                            if pd.is_const() {
+                                return Err(Error::at(
+                                    &end_name.loc,
+                                    format!("`const` parameter `{end_name}` cannot be an end of `{}`", m.name),
+                                ));
+                            }
+                        }
+                        if e.left == e.right {
+                            return Err(Error::at(&e.right.loc, format!("`ends` of `{}` names port `{}` twice", m.name, e.right)));
                         }
                     }
                     modules.insert((fi, name.to_string()), m);
@@ -503,7 +593,7 @@ pub fn collect(files: &[SourceFile]) -> Result<Defs<'_>> {
         locals.push(loc_map);
         raw_parts.push(part_map);
     }
-    let mut defs = Defs { files, locals, raw_parts, parts: RefCell::new(HashMap::new()), ifaces: HashMap::new(), modules };
+    let mut defs = Defs { files, locals, raw_parts, parts: RefCell::new(HashMap::new()), ifaces: HashMap::new(), modules, netclasses };
     let raw_iface_map: HashMap<DefId, &InterfaceDef> = raw_ifaces.iter().cloned().collect();
     for (id, _) in &raw_ifaces {
         resolve_iface(&mut defs, &raw_iface_map, id, &mut Vec::new())?;
@@ -554,6 +644,161 @@ pub(crate) fn eval_static_len(expr: &IntExpr) -> Result<usize> {
     Ok(v as usize)
 }
 
+fn parse_netclass_def(def: &NetclassDef) -> Result<crate::elab::layout::Netclass> {
+    use crate::ast::{parse_mm, parse_ohms, parse_ps};
+    use crate::elab::layout::{NETCLASS_FIELDS, Netclass};
+    let mut nc = Netclass { name: def.name.to_string(), ..Default::default() };
+    let mut seen = HashSet::new();
+    for (k, v, vloc) in &def.fields {
+        if !NETCLASS_FIELDS.contains(&k.text.as_str()) {
+            return Err(Error::at(&k.loc, format!("netclass `{}` has no field `{k}` (valid: {})", def.name, NETCLASS_FIELDS.join(", "))));
+        }
+        if !seen.insert(k.text.as_str()) {
+            return Err(Error::at(&k.loc, format!("netclass `{}`: field `{k}` specified twice", def.name)));
+        }
+        let req_mm =
+            |label: &str| parse_mm(v).ok_or_else(|| Error::at(vloc, format!("`{label}` expects length in `mm`/`um`/`mil`, got `{v}`")));
+        match k.text.as_str() {
+            "impedance" => {
+                nc.impedance_ohm = Some(
+                    parse_ohms(v, true)
+                        .ok_or_else(|| Error::at(vloc, format!("`impedance` expects Ohms (e.g. `50ohm`, `50Ω`), got `{v}`")))?,
+                );
+            }
+            "diff_impedance" => {
+                nc.diff_impedance_ohm = Some(
+                    parse_ohms(v, true)
+                        .ok_or_else(|| Error::at(vloc, format!("`diff_impedance` expects Ohms (e.g. `90ohm`, `100Ω`), got `{v}`")))?,
+                );
+            }
+            "skew" => {
+                if let Some(mm) = parse_mm(v) {
+                    nc.skew_mm = Some(mm);
+                } else if let Some(ps) = parse_ps(v) {
+                    nc.skew_ps = Some(ps);
+                } else {
+                    return Err(Error::at(vloc, format!("`skew` expects length (`0.15mm`) or delay (`5ps`), got `{v}`")));
+                }
+            }
+            "width" => nc.width_mm = Some(req_mm("width")?),
+            "min_width" => nc.min_width_mm = Some(req_mm("min_width")?),
+            "diff_gap" => nc.diff_gap_mm = Some(req_mm("diff_gap")?),
+            "clearance" => nc.clearance_mm = Some(req_mm("clearance")?),
+            "via_diameter" => nc.via_diameter_mm = Some(req_mm("via_diameter")?),
+            "via_drill" => nc.via_drill_mm = Some(req_mm("via_drill")?),
+            "max_vias" => {
+                nc.max_vias = Some(
+                    v.trim()
+                        .parse::<usize>()
+                        .map_err(|_| Error::at(vloc, format!("`max_vias` expects a non-negative integer, got `{v}`")))?,
+                );
+            }
+            "route" => {
+                if !matches!(v.as_str(), "trace" | "plane") {
+                    return Err(Error::at(vloc, format!("`route` expects `trace` or `plane`, got `{v}`")));
+                }
+                nc.route = Some(v.clone());
+            }
+            "return_vias" => {
+                if !matches!(v.as_str(), "true" | "false") {
+                    return Err(Error::at(vloc, format!("`return_vias` expects `true` or `false`, got `{v}`")));
+                }
+                nc.return_vias = Some(v == "true");
+            }
+            "layers" => {
+                if v.trim().is_empty() {
+                    return Err(Error::at(vloc, "`layers` cannot be empty"));
+                }
+                nc.layers = Some(v.clone());
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(nc)
+}
+
+fn resolve_part_swappable(part: &mut Part, sw: &PartSwapDecl) -> Result<()> {
+    if sw.items.len() == 2
+        && let (Some(ia), Some(ib)) =
+            (part.ifaces.iter().find(|i| i.name == sw.items[0].text), part.ifaces.iter().find(|i| i.name == sw.items[1].text))
+    {
+        if ia.pins.len() != ib.pins.len() || ia.pins.len() < 2 {
+            return Err(Error::at(
+                &sw.loc,
+                format!(
+                    "coupled `swappable({}, {})` requires two interface arrays of equal length >= 2 (got {} and {})",
+                    ia.name,
+                    ib.name,
+                    ia.pins.len(),
+                    ib.pins.len()
+                ),
+            ));
+        }
+        let mut channels = Vec::with_capacity(ia.pins.len());
+        for (pa, pb) in ia.pins.iter().zip(&ib.pins) {
+            let na = match part.lookup(pa).as_slice() {
+                [n] => n.clone(),
+                _ => return Err(Error::at(&sw.loc, format!("pack channel pin `{pa}` must resolve to a single physical pad"))),
+            };
+            let nb = match part.lookup(pb).as_slice() {
+                [n] => n.clone(),
+                _ => return Err(Error::at(&sw.loc, format!("pack channel pin `{pb}` must resolve to a single physical pad"))),
+            };
+            if na == nb {
+                return Err(Error::at(&sw.loc, format!("pack channel connects pin `{na}` to itself")));
+            }
+            channels.push((na, nb));
+        }
+        part.swappable_packs.push(channels);
+        return Ok(());
+    }
+
+    if sw.items.len() == 1
+        && let Some(pi) = part.ifaces.iter().find(|i| i.name == sw.items[0].text)
+    {
+        let mut pads = Vec::new();
+        for p in &pi.pins {
+            for num in part.lookup(p) {
+                if !pads.contains(&num) {
+                    pads.push(num);
+                }
+            }
+        }
+        if pads.len() < 2 {
+            return Err(Error::at(&sw.loc, format!("`swappable({})` must contain at least 2 pins", sw.items[0])));
+        }
+        part.swappable_pins.push((sw.items[0].to_string(), pads));
+        return Ok(());
+    }
+
+    if sw.items.len() < 2 {
+        return Err(Error::at(&sw.loc, "`swappable` inside `part` requires an interface array or at least 2 pins"));
+    }
+    let mut pads = Vec::new();
+    for item in &sw.items {
+        let nums = part.lookup(item);
+        if nums.is_empty() {
+            return Err(Error::at(&item.loc, format!("`{}` has no pin or interface `{item}`; pins: {}", part.name, part.pin_names())));
+        }
+        for n in nums {
+            if let Some(p) = part.pins.iter().find(|p| p.number == n)
+                && matches!(p.dir.as_str(), "PowerIn" | "PowerOut" | "Nc")
+            {
+                return Err(Error::at(&item.loc, format!("pin `{item}` (`{}`) cannot be `swappable`", p.dir)));
+            }
+            if !pads.contains(&n) {
+                pads.push(n);
+            }
+        }
+    }
+    if pads.len() < 2 {
+        return Err(Error::at(&sw.loc, "`swappable` group must contain at least 2 distinct physical pins"));
+    }
+    let gname = format!("swap_{}", part.swappable_pins.len() + 1);
+    part.swappable_pins.push((gname, pads));
+    Ok(())
+}
+
 fn resolve_iface<'a>(defs: &mut Defs<'a>, raw_map: &HashMap<DefId, &'a InterfaceDef>, id: &DefId, stack: &mut Vec<DefId>) -> Result<()> {
     if defs.ifaces.contains_key(id) {
         return Ok(());
@@ -571,10 +816,18 @@ fn resolve_iface<'a>(defs: &mut Defs<'a>, raw_map: &HashMap<DefId, &'a Interface
     let mut fields = Vec::new();
     let mut signals = Vec::new();
     let mut display_signals = Vec::new();
+    let mut exports = Vec::new();
+    let mut voltages = Vec::new();
+    let mut seen_exports = HashSet::new();
     let mut offset = 0usize;
     for s in &def.signals {
         if fields.iter().any(|f: &IfaceField| f.name == s.name.text) {
             return Err(Error::at(&s.name.loc, format!("signal `{}` declared twice", s.name)));
+        }
+        if let Some((exp, eloc)) = &s.export
+            && !seen_exports.insert(exp.clone())
+        {
+            return Err(Error::at(eloc, format!("signal export name `{exp:?}` declared twice in interface `{}`", def.name)));
         }
         let elem_shape = match &s.ty {
             None => Shape::Net,
@@ -595,21 +848,34 @@ fn resolve_iface<'a>(defs: &mut Defs<'a>, raw_map: &HashMap<DefId, &'a Interface
             Some(len_expr) => Shape::Array(eval_static_len(len_expr)?, Box::new(elem_shape)),
         };
         let leaves = defs.shape_leaves(&shape);
+        let sub_exps = defs.shape_exports(&shape);
+        let sub_vs = defs.shape_voltages(&shape);
         let stride = leaves.len();
         if offset + stride > MAX_ARRAY_LEN * 4 {
             return Err(Error::at(&s.loc, format!("interface `{}` exceeds maximum flattened signal count", def.name)));
         }
-        for (ns, ds) in leaves {
+        for (((ns, ds), sub_exp), sub_v) in leaves.into_iter().zip(sub_exps).zip(sub_vs) {
             let net_name = if ns.is_empty() { s.name.to_string() } else { format!("{}_{ns}", s.name) };
             let disp_name = format!("{}{ds}", s.name);
+            let leaf_exp = match (&s.export, sub_exp) {
+                (Some((exp, _)), Some(se)) => Some(format!("{exp}_{se}")),
+                (Some((exp, _)), None) => Some(if ns.is_empty() { exp.clone() } else { format!("{exp}_{ns}") }),
+                (None, Some(se)) => Some(format!("{}_{se}", s.name)),
+                (None, None) => None,
+            };
             signals.push(net_name);
             display_signals.push(disp_name);
+            exports.push(leaf_exp);
+            voltages.push(s.spec.voltage.clone().or(sub_v));
         }
-        fields.push(IfaceField { name: s.name.to_string(), shape, offset, stride });
+        if let Some((cpath, cloc)) = &s.spec.class {
+            defs.resolve_kind(id.0, cpath, Kind::Netclass, cloc)?;
+        }
+        fields.push(IfaceField { name: s.name.to_string(), shape, offset, stride, file: id.0, spec: s.spec.clone() });
         offset += stride;
     }
     stack.pop();
-    defs.ifaces.insert(id.clone(), Iface { name: def.name.to_string(), fields, signals, display_signals });
+    defs.ifaces.insert(id.clone(), Iface { name: def.name.to_string(), fields, signals, display_signals, exports, voltages });
     Ok(())
 }
 
@@ -646,6 +912,9 @@ impl<'a> Defs<'a> {
                     fields: Vec::new(),
                     pins: Vec::new(),
                     aliases: Vec::new(),
+                    domains: Vec::new(),
+                    swappable_pins: Vec::new(),
+                    swappable_packs: Vec::new(),
                     ifaces: Vec::new(),
                     lineage: Vec::new(),
                     ends: None,
@@ -681,7 +950,12 @@ impl<'a> Defs<'a> {
             part.pins.reserve(def.pins.iter().map(|d| d.numbers.len()).sum());
             for d in &def.pins {
                 for n in &d.numbers {
-                    part.pins.push(Pin { number: n.to_string(), name: d.name.as_ref().map(|n| n.to_string()), dir: d.dir.clone() });
+                    part.pins.push(Pin {
+                        number: n.to_string(),
+                        name: d.name.as_ref().map(|n| n.to_string()),
+                        dir: d.dir.clone(),
+                        voltage: d.voltage.clone(),
+                    });
                 }
             }
         }
@@ -692,6 +966,13 @@ impl<'a> Defs<'a> {
             let nums = part.lookup(&ad.target);
             if nums.is_empty() {
                 return Err(Error::at(&ad.target.loc, format!("`{}` has no pin `{}`; pins: {}", part.name, ad.target, part.pin_names())));
+            }
+            if let Some(vr) = &ad.voltage {
+                for p in &mut part.pins {
+                    if nums.contains(&p.number) {
+                        p.voltage = Some(vr.clone());
+                    }
+                }
             }
             if let Some((d, dloc)) = &ad.dir {
                 if !DIRS.contains(&d.as_str()) {
@@ -711,8 +992,10 @@ impl<'a> Defs<'a> {
             }
         }
         for dd in &def.dirs {
-            if !DIRS.contains(&dd.dir.as_str()) {
-                return Err(Error::at(&dd.loc, format!("unknown direction `{}`; valid: {}", dd.dir, DIRS.join(", "))));
+            if let Some(dir) = &dd.dir
+                && !DIRS.contains(&dir.as_str())
+            {
+                return Err(Error::at(&dd.loc, format!("unknown direction `{dir}`; valid: {}", DIRS.join(", "))));
             }
             for pname in &dd.pins {
                 let nums = part.lookup(pname);
@@ -721,7 +1004,12 @@ impl<'a> Defs<'a> {
                 }
                 for p in &mut part.pins {
                     if nums.contains(&p.number) {
-                        p.dir = dd.dir.clone();
+                        if let Some(dir) = &dd.dir {
+                            p.dir = dir.clone();
+                        }
+                        if let Some(vr) = &dd.voltage {
+                            p.voltage = Some(vr.clone());
+                        }
                     }
                 }
             }
@@ -760,7 +1048,60 @@ impl<'a> Defs<'a> {
             if part.ifaces.iter().any(|i| i.name == decl.name) || !part.lookup(&decl.name).is_empty() {
                 return Err(Error::at(&decl.name.loc, format!("`{}` already has a pin or interface named `{}`", part.name, decl.name)));
             }
-            part.ifaces.push(PartIface { name: decl.name.to_string(), shape, pins });
+            if let Some((cpath, cloc)) = &decl.spec.class {
+                self.resolve_kind(id.0, cpath, Kind::Netclass, cloc)?;
+            }
+            if let Some(vr) = &decl.spec.voltage {
+                let mut mapped_nums = Vec::new();
+                for p in &pins {
+                    mapped_nums.extend(part.lookup(p));
+                }
+                for pin in &mut part.pins {
+                    if mapped_nums.contains(&pin.number) {
+                        pin.voltage = Some(vr.clone());
+                    }
+                }
+            }
+            part.ifaces.push(PartIface { name: decl.name.to_string(), shape, pins, file: id.0, spec: decl.spec.clone() });
+        }
+        for dom in &def.domains {
+            let sup_nums = part.lookup(&dom.supply);
+            if sup_nums.is_empty() {
+                return Err(Error::at(&dom.supply.loc, format!("`{}` has no pin `{}`; pins: {}", part.name, dom.supply, part.pin_names())));
+            }
+            let sup_label = dom.supply.to_string();
+            for m in &dom.members {
+                let mut member_nums: Vec<String> = Vec::new();
+                if let Some(pi) = part.ifaces.iter().find(|i| i.name == m.text) {
+                    for leaf in &pi.pins {
+                        for num in part.lookup(leaf) {
+                            if !member_nums.contains(&num) {
+                                member_nums.push(num);
+                            }
+                        }
+                    }
+                } else {
+                    member_nums = part.lookup(m);
+                }
+                if member_nums.is_empty() {
+                    return Err(Error::at(&m.loc, format!("`{}` has no pin or interface `{m}`; pins: {}", part.name, part.pin_names())));
+                }
+                for num in member_nums {
+                    if sup_nums.contains(&num) {
+                        return Err(Error::at(&m.loc, format!("supply pin `{}` cannot belong to its own `domain`", dom.supply)));
+                    }
+                    match part.domains.iter_mut().find(|(pnum, _, _)| *pnum == num) {
+                        Some(entry) => {
+                            entry.1 = sup_label.clone();
+                            entry.2 = sup_nums.clone();
+                        }
+                        None => part.domains.push((num, sup_label.clone(), sup_nums.clone())),
+                    }
+                }
+            }
+        }
+        for sw in &def.swappables {
+            resolve_part_swappable(&mut part, sw)?;
         }
         if let Some(e) = &def.ends {
             let left = one_pin(&part, &e.left)?;

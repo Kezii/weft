@@ -46,6 +46,27 @@ def tok(s):
     return quote(s)
 
 
+def _alias_cand(raw, is_full_pin):
+    """Identifier alias for a `/` segment or non-identifier pin token:
+    `~{CS}` -> `CS_N`, `RAS#` -> `RAS_N`, `IO_{0}` -> `IO0`, `TX1+`/`TX1-` -> `TX1_P`/`TX1_N`.
+    """
+    if not is_full_pin and IDENT.match(raw) and raw not in KEYWORDS:
+        return raw
+    norm = re.sub(r'_\{([A-Za-z0-9_]+)\}', r'\1', raw)
+    m = re.fullmatch(r'~\{([A-Za-z_][A-Za-z0-9_]*)\}(_[0-9]+_*)?', norm)
+    if m:
+        cand = f'{m.group(1)}_N{m.group(2) or ""}'
+    elif (m := re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)#(_[0-9]+_*)?', norm)):
+        cand = f'{m.group(1)}_N{m.group(2) or ""}'
+    elif (m := re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*)([+-])(_[0-9]+_*)?', norm)):
+        cand = f'{m.group(1)}_{"P" if m.group(2) == "+" else "N"}{m.group(3) or ""}'
+    elif norm != raw and IDENT.match(norm):
+        cand = norm
+    else:
+        return None
+    return cand if IDENT.match(cand) and cand not in KEYWORDS else None
+
+
 def part_name(lib_id):
     if ':' not in lib_id:
         raise ValueError(f'invalid symbol id "{lib_id}": expected "Library:Symbol"')
@@ -116,20 +137,22 @@ def emit(lib, lib_id, out, name=None):
     for pin_name, d, nums in named:
         out.write(f'  pin {tok(pin_name):<{width}} = {", ".join(tok(n) for n in nums)} : {d};\n')
 
-    # Unpack unambiguous `/`-separated multifunction pin names into explicit
-    # `alias` declarations; document colliding segments as comments so users
-    # can copy-paste the alias they want into a `part` refinement.
+    # Unpack unambiguous `/`-separated multifunction pin names, active-low
+    # (`~{CS}`, `RAS#` -> `CS_N`, `RAS_N`), subscript (`IO_{0}` -> `IO0`), and
+    # differential (`TX1+`/`TX1-` -> `TX1_P`/`TX1_N`) tokens into explicit
+    # `alias` declarations; document collisions as comments.
     distinct_pin_names = list(OrderedDict.fromkeys(pn for (pn, _, _) in named))
     exact_names = set(distinct_pin_names) | {str(p['number']) for p in uniq}
     pin_segs = OrderedDict()
     seg_pins = OrderedDict()
     for pn in distinct_pin_names:
-        if '/' not in pn:
-            continue
+        parts = pn.split('/') if '/' in pn else [pn]
+        is_full = '/' not in pn
         segs = []
-        for raw in pn.split('/'):
-            if IDENT.match(raw) and raw not in KEYWORDS and raw not in segs:
-                segs.append(raw)
+        for raw in parts:
+            cand = _alias_cand(raw, is_full)
+            if cand and cand not in segs:
+                segs.append(cand)
         if segs:
             pin_segs[pn] = segs
             for s in segs:
@@ -140,9 +163,9 @@ def emit(lib, lib_id, out, name=None):
             out.write(f'  alias {", ".join(unamb)} = {tok(pn)};\n')
     for s, pns in seg_pins.items():
         if s in exact_names:
-            out.write(f'  // skipped `/` alias {s} on {", ".join(quote(p) for p in pns)}: already a pin name\n')
+            out.write(f'  // skipped alias {s} on {", ".join(quote(p) for p in pns)}: already a pin name\n')
         elif len(pns) > 1:
-            out.write(f'  // ambiguous `/` alias: {s} ({", ".join(quote(p) for p in pns)})\n')
+            out.write(f'  // ambiguous alias: {s} ({", ".join(quote(p) for p in pns)})\n')
             out.write(f'  //   alias {s} = {quote(pns[0])};\n')
 
     # A diode: two pins, named A and K. Its forward direction is A -> K, so a

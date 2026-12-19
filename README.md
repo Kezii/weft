@@ -8,12 +8,13 @@ It is isomorphic to a KiCad schematic (without 2D placement) and adds modules, s
 - `rustc_lexer` syntax
 - Single-binary CLI (`weft`) and built-in LSP server (`weft lsp`)
 - Direct KiCad symbol import: stock libraries (`use kicad::Device`), project libraries (`[libs]`, `sym-lib-table`, `easyeda2kicad`)
-- Series/shunt chain notation (`~`, `--`, `[...]`), repeat multipliers (`23 * [...]`, `2 * L(...)`), polarized end checks (`[A, K]`)
-- Part composition, pin aliases & direction overrides (`alias`, `dir`, automatic `/` multifunction pin unpacking), signal arrays & nested interfaces (`interface`, `iface`, `dq[0..8]`), typed component ports
+- Series/shunt chain notation (`~`, `--`, `[...]`), two-terminal modules in chains (`module Filter(...) ends(a, b)`), repeat multipliers (`23 * [...]`, `2 * L(...)`), polarized end checks (`[A, K]`)
+- Part composition, pin aliases & direction overrides (`alias`, `dir`, automatic `/`, active-low `~{CS}`/`RAS#`, subscript `IO_{0}`, and diff `TX1+`/`TX1-` alias unpacking), signal arrays & nested interfaces (`interface`, `iface`, `dq[0..8]`), typed component ports
 - Loop-free vectorial primitives: parameterized modules (`const`), module-call broadcasting, array field projection (`ck.p`), `.chunks(K)[.., ...]`, component arrays (`led[3] = Part()`), `.pins`, `.join`, and tuple splatting (`(u1.tx, u1.rx) ~ (u2.rx, u2.tx)`)
-- Compile-time checks: unconnected pins (`nc` on pins, interfaces, or slices), single-connection typos, fighting outputs, undriven inputs, connected `Nc` pins
-- Hierarchical manufacturing data (`bom.weft` and module-scoped `bom` blocks): footprints, distributor codes, DNP (`fitted = false`), PCB copper features (`bom = false`), generic and JLCPCB BOM export
-- Stable designators across source edits (`weft.lock`) and explicit KiCad export net labels (`net v3v3 "+3.3V";`)
+- Compile-time checks: unconnected pins (`nc` on pins, interfaces, or slices), single-connection typos, fighting outputs, undriven inputs, connected `Nc` pins, rail voltage conflicts (`@ 3.3V`, `@ 5V..9V`), pin/port voltage bounds, IC supply-domain compatibility (`domain VCCIO0 : uhsif;`), post-BOM passive voltage rating / derating (`[erc] voltage_derating`), `swappable` voltage-domain safety, and missing layout-hint warnings (`[erc] layout_hints`)
+- First-class layout, EM, timing, placement, and autorouter hints: `netclass`, inline `@ 90ohm` / `@ 50Ω` / `@ <Netclass>`, pad-exact `near`, XNet-aware `match` (with 2D `.chunks(K)` broadcasting), `keep_away`, `flow`, `kelvin`, and `swappable` (pins, resistor-pack channels, `DiffPair` polarity), compiling to KiCad `.kicad_dru` and `KiCadRoutingTools` floorplan/routing JSON (`weft layout`)
+- Hierarchical manufacturing data (`bom.weft` and module-scoped `bom` blocks): value + attribute selectors (`C(100nF, voltage = 50V)`), footprints, distributor codes, DNP (`fitted = false`), PCB copper features (`bom = false`), generic and JLCPCB BOM export
+- Stable designators across source edits (`weft.lock`) and explicit KiCad export net labels (`net v3v3 "+3.3V";` and `interface Rails { v3v3 "+3.3V"; }`)
 - Standalone `.kicad_sch` builds or KiCad project sub-sheets (`[sheets]` in `Weft.toml`)
 - Netlist equivalence tests against reference `.kicad_sch` files (`weft test`, `weft diff`)
 
@@ -49,19 +50,21 @@ weft build
 weft bom --format jlcpcb
 ```
 
-### Series / shunt chains
+### Series / shunt chains and two-terminal modules
 
 ```c
 use kicad::Device::{C, L};
 
-module PiFilter(in, out, gnd) {
-  in -- [C(1uF) -- gnd] -- L(1uH) -- [C(1uF) -- gnd] -- out;
+module PiFilter(in, out, gnd, const l = 1uH, const c = 1uF) ends(in, out) {
+  in -- [C(c) -- gnd] -- L(l) -- [C(c) -- gnd] -- out;
 
   //  in ------- L ------- out
   //        C         C
   //        |         |
   //       gnd       gnd
 }
+
+// Use PiFilter inline inside any chain: `vin -- PiFilter(gnd) -- vout;`
 ```
 
 ### Part composition, signal bundles, and component ports
@@ -74,14 +77,14 @@ use kicad::Connector::USB_C_Receptacle;
 use std::iface::{DiffPair, I2c};
 
 part UsbC = USB_C_Receptacle {
-  iface usb2 : DiffPair = ("D+", "D-");
-  iface tx1  : DiffPair = ("TX1+", "TX1-");
-  iface rx1  : DiffPair = ("RX1+", "RX1-");
+  iface usb2 : DiffPair = (D_P, D_N);
+  iface tx1  : DiffPair = (TX1_P, TX1_N);
+  iface rx1  : DiffPair = (RX1_P, RX1_N);
 }
 
-// One capacitor per signal in the bundle (2 capacitors total).
-module AcCouple(a: DiffPair, b: DiffPair) {
-  a -- C(100nF) -- b;
+// Two-terminal module (`ends(a, b)`): runs once per signal in a bundle chain.
+module AcCouple(a, b, const c = 100nF) ends(a, b) {
+  a -- C(c) -- b;
 }
 
 // One pull-up per signal in the bundle.
@@ -153,11 +156,14 @@ use kicad::Device::{R, C};
 use kicad::Mechanical::MountingHole_Pad;
 
 bom {
-  R                { footprint = "Resistor_SMD:R_0402_1005Metric"; }
-  R(10k)           { LCSC = "C25744"; }
-  C                { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
-  R(0R)            { fitted = false; }  // DNP in KiCad and omitted from JLCPCB BOM
-  MountingHole_Pad { footprint = "MountingHole:MountingHole_2.2mm_M2_Pad"; bom = false; }
+  R                         { footprint = "Resistor_SMD:R_0402_1005Metric"; }
+  R(10k)                    { LCSC = "C25744"; }
+  R(100R, tol = "0.1%")     { LCSC = "C705627"; }
+  C                         { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+  C(100nF)                  { voltage = 16V; LCSC = "C1525"; }
+  C(100nF, voltage = 50V)   { LCSC = "C307331"; }
+  R(0R)                     { fitted = false; }  // DNP in KiCad and omitted from JLCPCB BOM
+  MountingHole_Pad          { footprint = "MountingHole:MountingHole_2.2mm_M2_Pad"; bom = false; }
 }
 ```
 
@@ -178,6 +184,79 @@ easyeda2kicad = "lib/easyeda2kicad.kicad_sym"
 
 [bom]
 required = ["footprint", "LCSC"]
+
+[erc]
+voltage_derating = 0.8
+layout_hints     = "warn"
+```
+
+### Voltage and supply-domain ERC
+
+Declare rail voltages (`@ 3.3V`, `@ 5V..9V`), allowed pin/port windows, and IC supply domains (`domain <supply> : <pins/ifaces>;`). `weft check` rejects shorted rails, out-of-range inputs, cross-domain I/O mismatches, and two-terminal passives whose `voltage` rating (from source or `bom`) is exceeded:
+
+```c
+interface PowerRails {
+  v3v3 "+3.3V" @ 3.3V;
+  v1v8 "1V8"   @ 1.8V;
+}
+
+part Buck1A = TLV62568DBV {
+  dir VIN @ 2.5V..5.5V : PowerIn;
+  dir GND @ 0V         : PowerIn;
+}
+
+part Fpga = LFE5U_25F_7BG256I {
+  domain VCCIO0 : uhsif;
+  domain VCCIO8 : jtag, uart, flash_qspi;
+}
+
+module Root() {
+  net GND @ 0V, VSYS @ 5V..9V;
+  net rails : PowerRails;
+  VSYS -- C(100nF, voltage = 50V, near = false) -- GND;   // 16 V default 0402 cap here would fail ERC
+}
+```
+
+### Layout, EM, timing, and autorouter hints
+
+Physical intent lives alongside connectivity with no wrapper block. `weft build` emits `<name>.kicad_dru` when DRC rules exist; `weft layout --format dru|krt` exports `.kicad_dru` or `KiCadRoutingTools` JSON (`floorplan.json`, `groups.json`, `routing.krt.json`). `weft check` and `weft lsp` warn when an active `DiffPair` lacks impedance or a bypass capacitor, crystal, or controlled-impedance series passive lacks `near`:
+
+```c
+netclass UsbSs {
+  diff_impedance = 90ohm;
+  skew           = 0.15mm;
+  max_vias       = 2;
+  return_vias    = true;
+}
+
+netclass PowerPlane {
+  route     = plane;
+  clearance = 0.2mm;
+}
+
+part RPack4 = R_Pack04 {
+  iface a[4] = (1, 2, 3, 4);
+  iface b[4] = (8, 7, 6, 5);
+  swappable(a, b);                                         // coupled 2-pin pack channels + XNet link
+}
+
+module HighSpeed(fpga: Fpga, dimm_dq[64], dimm_dqs[8]: DiffPair, gnd @ 0V @ PowerPlane) {
+  net ss_tx @ UsbSs : DiffPair, clk_50m @ 50ohm;
+  net v1v5 "+1.5V" @ 1.5V @ PowerPlane;
+
+  // Pad-exact proximity: each cap pairs 1-to-1 with its physical ball of `fpga`.
+  (fpga.VCC.pins, fpga.VCCIO1.pins) -- C(100nF, near = 2.5mm) -- gnd;
+
+  // 2D `.chunks(8)` broadcasts `match` and `swappable` into 8 byte-lane groups,
+  // tracing XNets automatically across inline series resistor packs.
+  match(fpga.dq.chunks(8), dimm_dqs, tol = 1.2mm);
+  swappable(fpga.dq.chunks(8));
+  swappable(ss_tx);                                        // DiffPair P/N polarity swap
+
+  keep_away(sw_node, fb_node, 2.0mm);
+  kelvin(reg.VOSNS, v1v5);
+  flow(j_usb, esd, mux);
+}
 ```
 
 ## Requirements

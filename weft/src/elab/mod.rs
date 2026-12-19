@@ -2,13 +2,15 @@
 //! (`nets`), module flattening (`Elab`), component identities (`identity`),
 //! electrical checks (`erc`), and IR serialization (`ir`).
 
-mod erc;
+pub mod erc;
 mod identity;
 pub mod ir;
+pub mod layout;
 mod nets;
 pub mod resolve;
 
 pub use ir::{Design, OutComp, split_ref};
+pub use layout::{LAYOUT_BUILTINS, NETCLASS_FIELDS, Netclass};
 pub use resolve::{
     DIRS, DefId, Defs, INSTANCE_FIELDS, Iface, IfaceField, Import, Kind, MAX_ARRAY_LEN, Part, PartIface, Pin, Shape, SourceFile, collect,
     kind_name,
@@ -32,34 +34,46 @@ pub(crate) struct Comp {
     pub(crate) ref_: Option<String>,
     pub(crate) pin_net: BTreeMap<String, usize>,
     pub(crate) nc: BTreeSet<String>,
+    pub(crate) near_exempt: bool,
+    pub(crate) pending_near: Option<(f64, Loc)>,
     /// The call that created it, and its closing `)`.
     pub(crate) loc: Loc,
     end: Loc,
 }
 
 #[derive(Clone)]
-enum Bind {
+pub(crate) enum Bind {
     Net(usize),
     /// A structured bundle or array of nets, flattened in leaf order.
     Bundle(Shape, Vec<usize>),
     Comp(usize),
     CompArray(Vec<usize>),
-    Mod(String, HashMap<String, Bind>),
-    ModArray(String, Vec<HashMap<String, Bind>>),
+    Mod(usize, String, HashMap<String, Bind>),
+    ModArray(Vec<usize>, String, Vec<HashMap<String, Bind>>),
     /// A compile-time constant value (`const` parameter).
     Val(String),
 }
 
 /// What a node resolves to.
 #[derive(Clone)]
-enum Conn {
+pub(crate) enum Conn {
     Net(usize),
     Bundle(Shape, Vec<usize>),
 }
 
+/// Optional pin anchor for a chain wire lane: `(comp_idx, pad_numbers, from_pins_dot)`.
+pub(crate) type PinAnchor = Option<(usize, Vec<String>, bool)>;
+
+#[derive(Clone)]
+struct ChainHead {
+    net: usize,
+    pin_anchor: PinAnchor,
+    pending_part: Option<(usize, String)>,
+}
+
 /// A chain with its nodes already resolved.
 enum R<'c> {
-    Conn(Conn, Loc),
+    Conn(Conn, Vec<PinAnchor>, Loc),
     Call(Option<String>, &'c Call),
     Branch(Vec<R<'c>>, Loc),
     Repeat(usize, Box<R<'c>>, Loc),
@@ -110,30 +124,50 @@ pub(crate) enum Arg0 {
     Val(String),
 }
 
-struct Scope {
-    id: usize,
-    file: usize,
-    prefix: String, // net name prefix: "" at the top, "usb." inside
-    depth: usize,
-    binds: HashMap<String, Bind>,
+pub(crate) struct Scope {
+    pub(crate) id: usize,
+    pub(crate) file: usize,
+    pub(crate) prefix: String, // net name prefix: "" at the top, "usb." inside
+    pub(crate) depth: usize,
+    pub(crate) binds: HashMap<String, Bind>,
+    pub(crate) port_anchors: HashMap<String, Vec<PinAnchor>>,
     anon: HashMap<String, usize>,
     seen_exports: HashSet<String>,
 }
 
 impl Scope {
     fn new(id: usize, file: usize, prefix: String, depth: usize) -> Self {
-        Scope { id, file, prefix, depth, binds: HashMap::new(), anon: HashMap::new(), seen_exports: HashSet::new() }
+        Scope {
+            id,
+            file,
+            prefix,
+            depth,
+            binds: HashMap::new(),
+            port_anchors: HashMap::new(),
+            anon: HashMap::new(),
+            seen_exports: HashSet::new(),
+        }
     }
 }
 
+pub(crate) struct PortVCheck {
+    pub(crate) nets: Vec<usize>,
+    pub(crate) allow: VRange,
+    pub(crate) port: String,
+    pub(crate) module: String,
+    pub(crate) loc: Loc,
+}
+
 pub struct Elab<'a> {
-    defs: &'a Defs<'a>,
+    pub(crate) defs: &'a Defs<'a>,
     pub(crate) nets: Nets,
     pub(crate) comps: Vec<Comp>,
     order: usize,
     depth_guard: usize,
     pub(crate) top_ports: Vec<usize>,
     pub(crate) scopes: Vec<ScopeInfo>,
+    pub(crate) port_v_checks: Vec<PortVCheck>,
+    pub(crate) layout: layout::RawLayout,
     /// Designators start at ref_base + 1 (R301, C301, ... with 300).
     pub ref_base: usize,
     /// weft.lock entries (designator, identity), in file order.
@@ -150,6 +184,8 @@ impl<'a> Elab<'a> {
             depth_guard: 0,
             top_ports: Vec::new(),
             scopes: Vec::new(),
+            port_v_checks: Vec::new(),
+            layout: layout::RawLayout::default(),
             ref_base: 0,
             lock: Vec::new(),
         }
@@ -173,21 +209,29 @@ impl<'a> Elab<'a> {
     /// A port type: a part (component port) or an interface.
     fn port_type(&self, file: usize, ty: &[String], loc: &Loc) -> Result<(DefId, Kind)> {
         let (id, k) = self.defs.resolve(file, ty, loc)?;
-        if k == Kind::Module {
-            return Err(Error::at(loc, format!("`{}` is a module: a port type must be a part or an interface", show(ty))));
+        if !matches!(k, Kind::Part | Kind::Interface) {
+            return Err(Error::at(loc, format!("`{}` is a {}: a port type must be a part or an interface", show(ty), kind_name(k))));
         }
         Ok((id, k))
     }
 
-    /// New nets for every leaf wire of `shape`, named `<base>_<net_suffix>`.
-    fn new_bundle(&mut self, shape: &Shape, depth: usize, base: &str) -> Vec<usize> {
-        self.defs
-            .shape_leaves(shape)
+    /// New nets for every leaf wire of `shape`, applying any signal export names.
+    fn new_bundle(&mut self, shape: &Shape, depth: usize, prefix: &str, stem: &str, explicit_stem: bool) -> Vec<usize> {
+        let leaves = self.defs.shape_leaves(shape);
+        let exps = self.defs.shape_exports(shape);
+        let direct_iface = matches!(shape, Shape::Iface(_)) && !explicit_stem;
+        leaves
             .into_iter()
-            .map(|(ns, _)| {
+            .zip(exps)
+            .map(|((ns, _), exp)| {
                 let n = self.nets.new_net();
                 let o = self.tick();
-                let name = if ns.is_empty() { base.to_string() } else { format!("{base}_{ns}") };
+                let name = match exp {
+                    Some(e) if direct_iface => format!("{prefix}{e}"),
+                    Some(e) => format!("{prefix}{stem}_{e}"),
+                    None if ns.is_empty() => format!("{prefix}{stem}"),
+                    None => format!("{prefix}{stem}_{ns}"),
+                };
                 self.nets.name(n, depth, o, name);
                 self.nets.mark_explicit(n);
                 n
@@ -209,7 +253,7 @@ impl<'a> Elab<'a> {
         Ok(v as usize)
     }
 
-    fn eval_index(&self, expr: &IntExpr, len: usize, scope: &Scope) -> Result<usize> {
+    pub(crate) fn eval_index(&self, expr: &IntExpr, len: usize, scope: &Scope) -> Result<usize> {
         let v = self.eval_int(expr, scope)?;
         if v < 0 || v as usize >= len {
             return Err(Error::at(expr.loc(), format!("index {v} out of bounds for length {len}")));
@@ -257,7 +301,7 @@ impl<'a> Elab<'a> {
                     }
                     Ok(Ok(shape))
                 }
-                (_, Kind::Module) => unreachable!(),
+                (_, Kind::Module | Kind::Netclass) => unreachable!(),
             },
         }
     }
@@ -275,7 +319,7 @@ impl<'a> Elab<'a> {
                         format!("the top module cannot have required `const` parameter `{p}` without `= default`"),
                     ));
                 }
-                PortKind::Port { len, ty, ty_len } => {
+                PortKind::Port { len, ty, ty_len, .. } => {
                     match self.resolve_port_spec(id.0, p, len.as_ref(), ty.as_ref(), ty_len.as_ref(), None)? {
                         Err(_) => return Err(Error::at(&p.loc, format!("the top module cannot have component ports (`{p}`)"))),
                         Ok(Shape::Net) => {
@@ -287,7 +331,7 @@ impl<'a> Elab<'a> {
                             ports.push(Bind::Net(n));
                         }
                         Ok(shape) => {
-                            let nets = self.new_bundle(&shape, 0, p);
+                            let nets = self.new_bundle(&shape, 0, "", p, false);
                             self.top_ports.extend(&nets);
                             ports.push(Bind::Bundle(shape, nets));
                         }
@@ -297,32 +341,79 @@ impl<'a> Elab<'a> {
         }
         let sid = self.new_scope(None, id.0, Inst::Top);
         let mut scope = Scope::new(sid, id.0, String::new(), 0);
-        self.instantiate(def, &mut scope, ports)
+        self.instantiate(def, &mut scope, ports, None)
     }
 
-    fn instantiate(&mut self, def: &ModuleDef, scope: &mut Scope, ports: Vec<Bind>) -> Result<()> {
+    fn instantiate(&mut self, def: &ModuleDef, scope: &mut Scope, ports: Vec<Bind>, call_loc: Option<&Loc>) -> Result<()> {
         self.depth_guard += 1;
         if self.depth_guard > 64 {
             return Err(Error::at(&def.loc, "modules nested too deeply (recursion?)"));
         }
+        let empty_spec = NetSpec::default();
         for (pd, b) in def.ports.iter().zip(ports) {
             let p = &pd.name;
+            let port_spec = match &pd.kind {
+                PortKind::Port { spec, .. } => spec.as_deref(),
+                PortKind::Const { .. } => None,
+            };
+            let port_v = port_spec.and_then(|s| s.voltage.as_ref());
+            if let Some(sp) = port_spec
+                && !sp.is_empty()
+                && matches!(&b, Bind::Comp(..) | Bind::CompArray(..))
+            {
+                if let Some(vr) = &sp.voltage {
+                    return Err(Error::at(&vr.loc, format!("component port `{p}` cannot declare a voltage `@ {}`", vr.text)));
+                }
+                return Err(Error::at(&p.loc, format!("component port `{p}` cannot declare `{}`", sp.display_suffix().trim())));
+            }
             match &b {
                 Bind::Net(n) => {
                     let o = self.tick();
                     self.nets.name(*n, scope.depth, o, format!("{}{p}", scope.prefix));
                     self.nets.mark_explicit(*n);
                     self.label(scope.id, 0, *n, p.to_string());
+                    if let Some(vr) = port_v {
+                        if scope.depth == 0 {
+                            self.nets.set_rail_voltage(*n, vr.clone(), p.to_string());
+                        } else {
+                            self.port_v_checks.push(PortVCheck {
+                                nets: vec![*n],
+                                allow: vr.clone(),
+                                port: p.to_string(),
+                                module: def.name.to_string(),
+                                loc: call_loc.cloned().unwrap_or_else(|| p.loc.clone()),
+                            });
+                        }
+                    }
+                    if let Some(sp) = port_spec {
+                        self.apply_net_spec(scope.file, &Shape::Net, &[*n], sp, (p.as_str(), &p.loc), false)?;
+                    }
                 }
                 Bind::Bundle(shape, nets) => {
                     let leaves = self.defs.shape_leaves(shape);
-                    for ((ns, ds), n) in leaves.iter().zip(nets) {
+                    let shape_vs = self.defs.shape_voltages(shape);
+                    for (((ns, ds), n), sv) in leaves.iter().zip(nets).zip(shape_vs) {
                         let o = self.tick();
                         let net_name = if ns.is_empty() { format!("{}{p}", scope.prefix) } else { format!("{}{p}_{ns}", scope.prefix) };
                         self.nets.name(*n, scope.depth, o, net_name);
                         self.nets.mark_explicit(*n);
-                        self.label(scope.id, 0, *n, format!("{p}{ds}"));
+                        let label = format!("{p}{ds}");
+                        self.label(scope.id, 0, *n, label.clone());
+                        if let Some(vr) = port_v.cloned().or(sv) {
+                            if scope.depth == 0 {
+                                self.nets.set_rail_voltage(*n, vr, label);
+                            } else {
+                                self.port_v_checks.push(PortVCheck {
+                                    nets: vec![*n],
+                                    allow: vr,
+                                    port: label,
+                                    module: def.name.to_string(),
+                                    loc: call_loc.cloned().unwrap_or_else(|| p.loc.clone()),
+                                });
+                            }
+                        }
                     }
+                    self.apply_net_spec(scope.file, shape, nets, port_spec.unwrap_or(&empty_spec), (p.as_str(), &p.loc), false)?;
                 }
                 Bind::Comp(ci) => self.scopes[scope.id].comps.push((p.to_string(), *ci)),
                 Bind::CompArray(..) | Bind::Mod(..) | Bind::ModArray(..) | Bind::Val(_) => {}
@@ -363,29 +454,36 @@ impl<'a> Elab<'a> {
                     if self.defs.shape_stride(&shape) > MAX_ARRAY_LEN * 4 {
                         return Err(Error::at(&n.loc, format!("net `{n}` exceeds maximum flattened signal count")));
                     }
-                    let stem = if let Some((exp, eloc)) = &d.export {
+                    let raw_stem = if let Some((exp, eloc)) = &d.export {
                         if !scope.seen_exports.insert(exp.clone()) {
                             return Err(Error::at(eloc, format!("net export name `{exp:?}` declared twice in this module")));
                         }
-                        format!("{}{exp}", scope.prefix)
+                        exp.as_str()
                     } else {
-                        format!("{}{n}", scope.prefix)
+                        n.as_str()
                     };
                     let b = match shape {
                         Shape::Net => {
                             let id = self.nets.new_net();
                             self.nets.mark_explicit(id);
                             let o = self.tick();
-                            self.nets.name(id, scope.depth, o, stem);
+                            self.nets.name(id, scope.depth, o, format!("{}{raw_stem}", scope.prefix));
                             self.label(scope.id, 1, id, n.to_string());
+                            self.apply_net_spec(scope.file, &Shape::Net, &[id], &d.spec, (n.as_str(), &n.loc), true)?;
                             Bind::Net(id)
                         }
                         shape => {
-                            let nets = self.new_bundle(&shape, scope.depth, &stem);
+                            let nets = self.new_bundle(&shape, scope.depth, &scope.prefix, raw_stem, d.export.is_some());
                             let leaves = self.defs.shape_leaves(&shape);
-                            for ((_, ds), &id) in leaves.iter().zip(&nets) {
-                                self.label(scope.id, 1, id, format!("{n}{ds}"));
+                            let shape_vs = self.defs.shape_voltages(&shape);
+                            for (((_, ds), &id), sv) in leaves.iter().zip(&nets).zip(shape_vs) {
+                                let label = format!("{n}{ds}");
+                                self.label(scope.id, 1, id, label.clone());
+                                if let Some(vr) = d.spec.voltage.clone().or(sv) {
+                                    self.nets.set_rail_voltage(id, vr, label);
+                                }
                             }
+                            self.apply_net_spec(scope.file, &shape, &nets, &d.spec, (n.as_str(), &n.loc), false)?;
                             Bind::Bundle(shape, nets)
                         }
                     };
@@ -402,6 +500,9 @@ impl<'a> Elab<'a> {
                 }
             }
             Stmt::Bind { name, len, call, loc } => {
+                if self.is_layout_builtin(scope.file, call) {
+                    return Err(Error::at(loc, format!("layout directive `{}` does not produce a value to bind", show(&call.callee))));
+                }
                 if scope.binds.contains_key(name.as_str()) {
                     return Err(Error::at(loc, format!("`{name}` is already defined in this module")));
                 }
@@ -415,6 +516,16 @@ impl<'a> Elab<'a> {
                 scope.binds.insert(name.to_string(), b);
             }
             Stmt::Chain(ch) => {
+                if let [Elem::Call(None, call)] = ch.elems.as_slice()
+                    && self.is_layout_builtin(scope.file, call)
+                {
+                    return self.exec_layout_builtin(call, scope);
+                }
+                if let [Elem::Call(Some(n), call)] = ch.elems.as_slice()
+                    && self.is_layout_builtin(scope.file, call)
+                {
+                    return Err(Error::at(&n.loc, format!("layout directive `{}` does not produce a value to bind", show(&call.callee))));
+                }
                 if let [Elem::Call(name, call)] = ch.elems.as_slice() {
                     if let Some(e) = &call.ends {
                         return Err(Error::at(
@@ -442,8 +553,14 @@ impl<'a> Elab<'a> {
                         ));
                     }
                     let (id, _) = self.defs.resolve(scope.file, &call.callee, &call.loc)?;
+                    let mut rep_sids = Vec::with_capacity(total);
                     for _ in 0..total {
-                        self.call_module(&id, call, None, None, scope)?;
+                        if let Bind::Mod(sid, _, _) = self.call_module(&id, call, None, None, scope)? {
+                            rep_sids.push(sid);
+                        }
+                    }
+                    if rep_sids.len() >= 2 {
+                        self.layout.replicate_scopes.push((self.defs.modules[&id].name.to_string(), rep_sids));
                     }
                 } else if matches!(ch.elems.as_slice(), [Elem::Node(_) | Elem::Tuple(..)]) {
                     return Err(Error::at(&ch.loc, "a node alone connects nothing"));
@@ -456,8 +573,12 @@ impl<'a> Elab<'a> {
                         ));
                     }
                     let width = self.width(&tree)?;
-                    for k in 0..width {
-                        self.emit(&tree, None, k, width, scope)?;
+                    if self.tree_has_bundle_module(&tree, scope)? {
+                        self.emit_vec(&tree, None, width, scope)?;
+                    } else {
+                        for k in 0..width {
+                            self.emit(&tree, None, k, width, scope)?;
+                        }
                     }
                 }
             }
@@ -504,6 +625,10 @@ impl<'a> Elab<'a> {
                 &call.loc,
                 format!("`{}` is an interface: declare one with `net x : {};`", show(&call.callee), show(&call.callee)),
             )),
+            Kind::Netclass => Err(Error::at(
+                &call.loc,
+                format!("`{}` is a netclass: attach it to a net or port with `@ {}`", show(&call.callee), show(&call.callee)),
+            )),
         }
     }
 
@@ -525,6 +650,10 @@ impl<'a> Elab<'a> {
             Kind::Interface => Err(Error::at(
                 &call.loc,
                 format!("`{}` is an interface: declare one with `net {base_name}[{count}] : {};`", show(&call.callee), show(&call.callee)),
+            )),
+            Kind::Netclass => Err(Error::at(
+                &call.loc,
+                format!("`{}` is a netclass: attach it to a net or port with `@ {}`", show(&call.callee), show(&call.callee)),
             )),
         }
     }
@@ -562,7 +691,7 @@ impl<'a> Elab<'a> {
         }
     }
 
-    fn eval_scalar_arg(&self, v: &Value, _loc: &Loc, scope: &Scope) -> Result<String> {
+    pub(crate) fn eval_scalar_arg(&self, v: &Value, _loc: &Loc, scope: &Scope) -> Result<String> {
         match v {
             Value::Text(t) => Ok(t.clone()),
             Value::Expr(e) => Ok(self.eval_int(e, scope)?.to_string()),
@@ -587,6 +716,9 @@ impl<'a> Elab<'a> {
     ) -> Result<Bind> {
         let mut part = (*self.defs.part_checked(id)?).clone();
         let mut ref_ = None;
+        let mut near_exempt = false;
+        let mut pending_near: Option<(f64, Loc)> = None;
+        let mut explicit_near: Vec<(usize, Vec<String>, f64)> = Vec::new();
         let mut pos = 0;
         for a in &call.args {
             let (k, v, loc) = match a {
@@ -608,6 +740,49 @@ impl<'a> Elab<'a> {
                 }
                 _ => (v, loc),
             };
+            if k == "near" {
+                match v_elem {
+                    Value::Node(n) if n.subs.is_empty() && n.base.text == "false" => {
+                        near_exempt = true;
+                        pending_near = None;
+                        explicit_near.clear();
+                    }
+                    Value::Node(n) if n.subs.is_empty() && n.base.text == "true" => {
+                        return Err(Error::at(v_loc, "`near` takes a distance (`2.5mm`), a target (`u`, `u.VDD`), or `false`"));
+                    }
+                    Value::Text(_) => {
+                        let s = self.eval_scalar_arg(v_elem, v_loc, scope)?;
+                        let mm = parse_mm(&s)
+                            .ok_or_else(|| Error::at(v_loc, format!("`near` expects distance in `mm`/`um`/`mil`, got `{s}`")))?;
+                        pending_near = Some((mm, v_loc.clone()));
+                    }
+                    Value::Node(n)
+                        if n.subs.is_empty()
+                            && (!scope.binds.contains_key(n.base.as_str())
+                                || matches!(scope.binds.get(n.base.as_str()), Some(Bind::Val(_)))) =>
+                    {
+                        let s = self.eval_scalar_arg(v_elem, v_loc, scope)?;
+                        let mm = parse_mm(&s).ok_or_else(|| {
+                            Error::at(v_loc, format!("`near`: `{s}` is neither a distance (`2.5mm`) nor a defined component or pin"))
+                        })?;
+                        pending_near = Some((mm, v_loc.clone()));
+                    }
+                    _ => {
+                        let targets = self.resolve_comp_targets(v_elem, v_loc, scope)?;
+                        if let Some((idx, total)) = elem_idx
+                            && targets.len() == total
+                        {
+                            let (tc, tp) = &targets[idx];
+                            explicit_near.push((*tc, tp.clone(), 3.0));
+                        } else {
+                            for (tc, tp) in targets {
+                                explicit_near.push((tc, tp, 3.0));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if matches!(k.as_str(), "fitted" | "bom") {
                 let flag = match v_elem {
                     Value::Node(n) if n.subs.is_empty() && matches!(n.base.text.as_str(), "true" | "false") => n.base.text == "true",
@@ -633,9 +808,11 @@ impl<'a> Elab<'a> {
                 part.set_field(&k, &text);
             }
         }
+        let ci = self.comps.len();
         if let Some((ql, _)) = names {
-            self.scopes[scope.id].comps.push((ql.to_string(), self.comps.len()));
+            self.scopes[scope.id].comps.push((ql.to_string(), ci));
         }
+        let part_swaps = if part.fitted.unwrap_or(true) { part.swappable_pins.clone() } else { Vec::new() };
         self.comps.push(Comp {
             scope: scope.id,
             name: names.map(|(ql, _)| ql.to_string()),
@@ -644,10 +821,20 @@ impl<'a> Elab<'a> {
             ref_,
             pin_net: BTreeMap::new(),
             nc: BTreeSet::new(),
+            near_exempt,
+            pending_near,
             loc: call.loc.clone(),
             end: call.end.clone(),
         });
-        Ok(Bind::Comp(self.comps.len() - 1))
+        for (tc, tp, max_mm) in explicit_near {
+            if tc != ci {
+                self.layout.proximity.push(layout::RawProximity { comp: ci, comp_pads: Vec::new(), target: tc, target_pads: tp, max_mm });
+            }
+        }
+        for (group, pads) in part_swaps {
+            self.layout.pin_swaps.push(layout::RawPinSwap { comp: ci, group, pads, loc: call.loc.clone() });
+        }
+        Ok(Bind::Comp(ci))
     }
 
     fn call_module(
@@ -659,8 +846,8 @@ impl<'a> Elab<'a> {
         scope: &mut Scope,
     ) -> Result<Bind> {
         enum PortPass {
-            Scalar(Bind),
-            Vec(Vec<Bind>),
+            Scalar(Bind, Vec<PinAnchor>),
+            Vec(Vec<(Bind, Vec<PinAnchor>)>),
         }
 
         let def = self.defs.modules[id];
@@ -713,19 +900,19 @@ impl<'a> Elab<'a> {
                         set_vec(vs.len(), pd.name.as_str(), aloc)?;
                         let mut vals = Vec::with_capacity(vs.len());
                         for it in vs {
-                            vals.push(Bind::Val(self.eval_scalar_arg(it, aloc, scope)?));
+                            vals.push((Bind::Val(self.eval_scalar_arg(it, aloc, scope)?), Vec::new()));
                         }
                         passes[i] = Some(PortPass::Vec(vals));
                     }
                     Some((v, loc)) => {
                         let s = self.eval_scalar_arg(v, loc, scope)?;
                         const_scope.binds.insert(pd.name.to_string(), Bind::Val(s.clone()));
-                        passes[i] = Some(PortPass::Scalar(Bind::Val(s)));
+                        passes[i] = Some(PortPass::Scalar(Bind::Val(s), Vec::new()));
                     }
                     None => {
                         if let Some(s) = default {
                             const_scope.binds.insert(pd.name.to_string(), Bind::Val(s.clone()));
-                            passes[i] = Some(PortPass::Scalar(Bind::Val(s.clone())));
+                            passes[i] = Some(PortPass::Scalar(Bind::Val(s.clone()), Vec::new()));
                         }
                     }
                 }
@@ -749,25 +936,25 @@ impl<'a> Elab<'a> {
             }
             let (v, loc) = raw_args[i].unwrap();
             let pname = pd.name.as_str();
-            let PortKind::Port { len, ty, ty_len } = &pd.kind else { unreachable!() };
+            let PortKind::Port { len, ty, ty_len, .. } = &pd.kind else { unreachable!() };
             match self.resolve_port_spec(id.0, &pd.name, len.as_ref(), ty.as_ref(), ty_len.as_ref(), Some(&const_scope))? {
                 Err(pid) => {
                     let cis = self.resolve_comp_arg(v, loc, pname, &pid, scope)?;
                     match cis {
-                        Ok(ci) => passes[i] = Some(PortPass::Scalar(Bind::Comp(ci))),
+                        Ok(ci) => passes[i] = Some(PortPass::Scalar(Bind::Comp(ci), Vec::new())),
                         Err((list, aloc)) => {
                             set_vec(list.len(), pname, &aloc)?;
-                            passes[i] = Some(PortPass::Vec(list.into_iter().map(Bind::Comp).collect()));
+                            passes[i] = Some(PortPass::Vec(list.into_iter().map(|c| (Bind::Comp(c), Vec::new())).collect()));
                         }
                     }
                 }
                 Ok(Shape::Net) => {
-                    let conn = self.value_conn(v, loc, pname, "a net", scope)?;
+                    let (conn, ancs) = self.value_conn_with_anchors(v, loc, pname, "a net", scope)?;
                     match conn {
-                        Conn::Net(nid) => passes[i] = Some(PortPass::Scalar(Bind::Net(nid))),
+                        Conn::Net(nid) => passes[i] = Some(PortPass::Scalar(Bind::Net(nid), ancs)),
                         Conn::Bundle(Shape::Array(n, elem), nets) if *elem == Shape::Net => {
                             set_vec(n, pname, loc)?;
-                            passes[i] = Some(PortPass::Vec(nets.into_iter().map(Bind::Net).collect()));
+                            passes[i] = Some(PortPass::Vec(nets.into_iter().zip(ancs).map(|(nid, a)| (Bind::Net(nid), vec![a])).collect()));
                         }
                         Conn::Bundle(..) => {
                             if let Value::Node(n) = v {
@@ -780,19 +967,22 @@ impl<'a> Elab<'a> {
                 Ok(want_shape) => {
                     let want_name = self.defs.shape_name(&want_shape);
                     let want_width = self.defs.shape_stride(&want_shape);
-                    let conn = self.value_conn(v, loc, pname, &format!("a `{want_name}`"), scope)?;
+                    let (conn, ancs) = self.value_conn_with_anchors(v, loc, pname, &format!("a `{want_name}`"), scope)?;
                     match conn {
                         Conn::Net(_) => return Err(Error::at(loc, format!("port `{pname}` is a `{want_name}`, got a single net"))),
                         Conn::Bundle(got_shape, nets) => {
                             if self.shapes_compatible(&want_shape, &got_shape).is_ok() {
-                                passes[i] = Some(PortPass::Scalar(Bind::Bundle(want_shape, nets)));
+                                passes[i] = Some(PortPass::Scalar(Bind::Bundle(want_shape, nets), ancs));
                             } else if let Shape::Array(n, inner_got) = &got_shape
                                 && self.shapes_compatible(&want_shape, inner_got).is_ok()
                             {
                                 set_vec(*n, pname, loc)?;
                                 let mut chunks = Vec::with_capacity(*n);
                                 for k in 0..*n {
-                                    chunks.push(Bind::Bundle(want_shape.clone(), nets[k * want_width..(k + 1) * want_width].to_vec()));
+                                    chunks.push((
+                                        Bind::Bundle(want_shape.clone(), nets[k * want_width..(k + 1) * want_width].to_vec()),
+                                        ancs[k * want_width..(k + 1) * want_width].to_vec(),
+                                    ));
                                 }
                                 passes[i] = Some(PortPass::Vec(chunks));
                             } else {
@@ -824,15 +1014,19 @@ impl<'a> Elab<'a> {
         let total = vec_width.as_ref().map_or(1, |(n, _)| *n);
         let is_array = vec_width.is_some() && (total > 1 || explicit_count.is_some());
         let mut port_maps = Vec::with_capacity(total);
+        let mut sids = Vec::with_capacity(total);
 
         for k in 0..total {
-            let ports: Vec<Bind> = passes
-                .iter()
-                .map(|p| match p {
-                    PortPass::Scalar(b) => b.clone(),
+            let mut ports: Vec<Bind> = Vec::with_capacity(passes.len());
+            let mut p_ancs: Vec<Vec<PinAnchor>> = Vec::with_capacity(passes.len());
+            for p in &passes {
+                let (b, a) = match p {
+                    PortPass::Scalar(b, a) => (b.clone(), a.clone()),
                     PortPass::Vec(bs) => bs[k].clone(),
-                })
-                .collect();
+                };
+                ports.push(b);
+                p_ancs.push(a);
+            }
             let (inst, si) = match name {
                 Some(n) if is_array => (format!("{n}_{k}"), Inst::Named(format!("{n}[{k}]"))),
                 Some(n) => (n.to_string(), Inst::Named(n.to_string())),
@@ -858,8 +1052,14 @@ impl<'a> Elab<'a> {
                 }
             };
             let sid = self.new_scope(Some(scope.id), id.0, si);
+            sids.push(sid);
             let mut sub = Scope::new(sid, id.0, format!("{}{inst}.", scope.prefix), scope.depth + 1);
-            self.instantiate(def, &mut sub, ports)?;
+            for (pd, ancs) in def.ports.iter().zip(p_ancs) {
+                if ancs.iter().any(Option::is_some) {
+                    sub.port_anchors.insert(pd.name.to_string(), ancs);
+                }
+            }
+            self.instantiate(def, &mut sub, ports, Some(&call.loc))?;
             let port_map = def
                 .ports
                 .iter()
@@ -871,10 +1071,14 @@ impl<'a> Elab<'a> {
             port_maps.push(port_map);
         }
 
+        if sids.len() >= 2 {
+            self.layout.replicate_scopes.push((def.name.to_string(), sids.clone()));
+        }
+
         if is_array {
-            Ok(Bind::ModArray(def.name.to_string(), port_maps))
+            Ok(Bind::ModArray(sids, def.name.to_string(), port_maps))
         } else {
-            Ok(Bind::Mod(def.name.to_string(), port_maps.into_iter().next().unwrap()))
+            Ok(Bind::Mod(sids[0], def.name.to_string(), port_maps.into_iter().next().unwrap()))
         }
     }
 
@@ -934,18 +1138,27 @@ impl<'a> Elab<'a> {
         }
     }
 
-    fn value_conn(&mut self, v: &Value, call_loc: &Loc, pname: &str, expected: &str, scope: &mut Scope) -> Result<Conn> {
+    fn value_conn_with_anchors(
+        &mut self,
+        v: &Value,
+        call_loc: &Loc,
+        pname: &str,
+        expected: &str,
+        scope: &mut Scope,
+    ) -> Result<(Conn, Vec<PinAnchor>)> {
         match v {
-            Value::Node(n) => self.node(n, scope),
-            Value::Tuple(nodes, _) => self.tuple(nodes, scope),
+            Value::Node(n) => self.node_with_anchors(n, scope),
+            Value::Tuple(nodes, _) => self.tuple_with_anchors(nodes, scope),
             Value::Array(items, aloc) => {
                 if items.len() > MAX_ARRAY_LEN {
                     return Err(Error::at(aloc, format!("array argument has {} elements (maximum {MAX_ARRAY_LEN})", items.len())));
                 }
                 let mut elem_shape: Option<Shape> = None;
                 let mut flat_nets = Vec::new();
+                let mut flat_ancs = Vec::new();
                 for it in items {
-                    let (sh, ns) = match self.value_conn(it, aloc, pname, expected, scope)? {
+                    let (c, ancs) = self.value_conn_with_anchors(it, aloc, pname, expected, scope)?;
+                    let (sh, ns) = match c {
                         Conn::Net(nid) => (Shape::Net, vec![nid]),
                         Conn::Bundle(sh, ns) => (sh, ns),
                     };
@@ -960,12 +1173,17 @@ impl<'a> Elab<'a> {
                         },
                     });
                     flat_nets.extend(ns);
+                    flat_ancs.extend(ancs);
                 }
-                Ok(Conn::Bundle(Shape::Array(items.len(), Box::new(elem_shape.unwrap())), flat_nets))
+                Ok((Conn::Bundle(Shape::Array(items.len(), Box::new(elem_shape.unwrap())), flat_nets), flat_ancs))
             }
             Value::Text(t) => Err(Error::at(call_loc, format!("port `{pname}` takes {expected}, found `{t}`"))),
             Value::Expr(e) => Err(Error::at(e.loc(), format!("port `{pname}` takes {expected}, found an integer expression"))),
         }
+    }
+
+    pub(crate) fn value_conn(&mut self, v: &Value, call_loc: &Loc, pname: &str, expected: &str, scope: &mut Scope) -> Result<Conn> {
+        self.value_conn_with_anchors(v, call_loc, pname, expected, scope).map(|(c, _)| c)
     }
 
     /// Checks whether two bundle shapes can be connected together, returning
@@ -1025,7 +1243,7 @@ impl<'a> Elab<'a> {
         Some(first)
     }
 
-    fn eval_slice_indices(&self, items: &[SliceItem], arr_len: usize, iloc: &Loc, scope: &Scope) -> Result<Vec<usize>> {
+    pub(crate) fn eval_slice_indices(&self, items: &[SliceItem], arr_len: usize, iloc: &Loc, scope: &Scope) -> Result<Vec<usize>> {
         let mut indices = Vec::new();
         for it in items {
             match it {
@@ -1053,7 +1271,14 @@ impl<'a> Elab<'a> {
         Ok(indices)
     }
 
-    fn select_pure_subs(&self, mut shape: Shape, mut indices: Vec<usize>, subs: &[Sub], owner: &str, scope: &Scope) -> Result<Vec<usize>> {
+    pub(crate) fn select_pure_subs_with_shape(
+        &self,
+        mut shape: Shape,
+        mut indices: Vec<usize>,
+        subs: &[Sub],
+        owner: &str,
+        scope: &Scope,
+    ) -> Result<(Shape, Vec<usize>)> {
         for sub in subs {
             match sub {
                 Sub::Field(fname) if fname.text == "join" => {
@@ -1091,10 +1316,14 @@ impl<'a> Elab<'a> {
                 }
             }
         }
-        Ok(indices)
+        Ok((shape, indices))
     }
 
-    fn comp_pins(&mut self, node: &Node, scope: &Scope) -> Result<Vec<(usize, Vec<String>)>> {
+    fn select_pure_subs(&self, shape: Shape, indices: Vec<usize>, subs: &[Sub], owner: &str, scope: &Scope) -> Result<Vec<usize>> {
+        self.select_pure_subs_with_shape(shape, indices, subs, owner, scope).map(|(_, idx)| idx)
+    }
+
+    pub(crate) fn comp_pins(&self, node: &Node, scope: &Scope) -> Result<Vec<(usize, Vec<String>)>> {
         let (cis, rest) = match scope.binds.get(node.base.as_str()).cloned() {
             Some(Bind::Comp(ci)) => (vec![ci], node.subs.as_slice()),
             Some(Bind::CompArray(cis)) => match node.subs.first() {
@@ -1155,7 +1384,7 @@ impl<'a> Elab<'a> {
         }
     }
 
-    fn project_field(&self, shape: &Shape, nets: &[usize], fname: &Name, owner: &str) -> Result<(Shape, Vec<usize>)> {
+    fn project_field<T: Clone>(&self, shape: &Shape, items: &[T], fname: &Name, owner: &str) -> Result<(Shape, Vec<T>)> {
         match shape {
             Shape::Iface(iid) => {
                 let iface = &self.defs.ifaces[iid];
@@ -1163,7 +1392,7 @@ impl<'a> Elab<'a> {
                     let avail: Vec<&str> = iface.fields.iter().map(|f| f.name.as_str()).collect();
                     return Err(Error::at(&fname.loc, format!("`{}` has no signal `{fname}`; signals: {}", iface.name, avail.join(", "))));
                 };
-                Ok((f.shape.clone(), nets[f.offset..f.offset + f.stride].to_vec()))
+                Ok((f.shape.clone(), items[f.offset..f.offset + f.stride].to_vec()))
             }
             Shape::Array(n, elem) => {
                 if matches!(**elem, Shape::Net) {
@@ -1173,27 +1402,27 @@ impl<'a> Elab<'a> {
                     ));
                 }
                 let stride = self.defs.shape_stride(elem);
-                let mut out_nets = Vec::new();
+                let mut out_items = Vec::new();
                 let mut out_elem = None;
                 for k in 0..*n {
-                    let (sub_sh, sub_ns) = self.project_field(elem, &nets[k * stride..(k + 1) * stride], fname, owner)?;
+                    let (sub_sh, sub_ns) = self.project_field(elem, &items[k * stride..(k + 1) * stride], fname, owner)?;
                     out_elem = Some(sub_sh);
-                    out_nets.extend(sub_ns);
+                    out_items.extend(sub_ns);
                 }
-                Ok((Shape::Array(*n, Box::new(out_elem.unwrap())), out_nets))
+                Ok((Shape::Array(*n, Box::new(out_elem.unwrap())), out_items))
             }
             Shape::Net | Shape::Tuple(_) => Err(Error::at(&fname.loc, format!("`{owner}` is a net, it has no `.{fname}`"))),
         }
     }
 
-    fn index_shape(
+    fn index_shape<T: Clone>(
         &self,
         shape: &Shape,
-        nets: &[usize],
+        list: &[T],
         (keep_outer, items, iloc): (bool, &[SliceItem], &Loc),
         owner: &str,
         scope: &Scope,
-    ) -> Result<(Shape, Vec<usize>)> {
+    ) -> Result<(Shape, Vec<T>)> {
         if keep_outer {
             let Shape::Array(outer_n, inner_shape) = shape else {
                 return Err(Error::at(
@@ -1202,15 +1431,15 @@ impl<'a> Elab<'a> {
                 ));
             };
             let inner_stride = self.defs.shape_stride(inner_shape);
-            let mut out_nets = Vec::new();
+            let mut out_items = Vec::new();
             let mut out_inner = None;
             for k in 0..*outer_n {
                 let (sub_sh, sub_ns) =
-                    self.index_shape(inner_shape, &nets[k * inner_stride..(k + 1) * inner_stride], (false, items, iloc), owner, scope)?;
+                    self.index_shape(inner_shape, &list[k * inner_stride..(k + 1) * inner_stride], (false, items, iloc), owner, scope)?;
                 out_inner = Some(sub_sh);
-                out_nets.extend(sub_ns);
+                out_items.extend(sub_ns);
             }
-            return Ok((Shape::Array(*outer_n, Box::new(out_inner.unwrap())), out_nets));
+            return Ok((Shape::Array(*outer_n, Box::new(out_inner.unwrap())), out_items));
         }
 
         let (arr_len, elem_shape, stride) = match shape {
@@ -1223,27 +1452,27 @@ impl<'a> Elab<'a> {
         };
         if let [SliceItem::Single(idx_expr)] = items {
             let i = self.eval_index(idx_expr, arr_len, scope)?;
-            Ok((elem_shape, nets[i * stride..(i + 1) * stride].to_vec()))
+            Ok((elem_shape, list[i * stride..(i + 1) * stride].to_vec()))
         } else {
             let indices = self.eval_slice_indices(items, arr_len, iloc, scope)?;
             let mut picked = Vec::with_capacity(indices.len() * stride);
             for i in &indices {
-                picked.extend_from_slice(&nets[i * stride..(i + 1) * stride]);
+                picked.extend_from_slice(&list[i * stride..(i + 1) * stride]);
             }
             Ok((Shape::Array(indices.len(), Box::new(elem_shape)), picked))
         }
     }
 
-    /// Evaluates `.field`, `.join`, `.chunks(K)`, and `[...]` steps on `(shape, nets)`.
-    fn apply_subs(
+    /// Evaluates `.field`, `.join`, `.chunks(K)`, and `[...]` steps on `(shape, lanes)`.
+    fn apply_subs_with_anchors(
         &mut self,
         mut shape: Shape,
-        mut nets: Vec<usize>,
+        mut lanes: Vec<(usize, PinAnchor)>,
         subs: &[Sub],
         owner: &str,
         node_loc: &Loc,
         scope: &Scope,
-    ) -> Result<Conn> {
+    ) -> Result<(Conn, Vec<PinAnchor>)> {
         for sub in subs {
             match sub {
                 Sub::Field(fname) if fname.text == "join" && matches!(shape, Shape::Array(..) | Shape::Tuple(..)) => {
@@ -1253,17 +1482,33 @@ impl<'a> Elab<'a> {
                             format!("cannot `.join` `{}`: project a single wire signal first before joining", self.defs.shape_name(&shape)),
                         ));
                     }
-                    let first = nets[0];
-                    for &n in &nets[1..] {
+                    let first = lanes[0].0;
+                    for &(n, _) in &lanes[1..] {
                         self.nets.union(first, n);
                     }
+                    let joined_anchor = match &lanes[0].1 {
+                        Some((ci0, _, _)) if lanes.iter().all(|(_, a)| matches!(a, Some((ci, _, _)) if ci == ci0)) => {
+                            let mut pads = Vec::new();
+                            for (_, a) in &lanes {
+                                if let Some((_, ps, _)) = a {
+                                    for p in ps {
+                                        if !pads.contains(p) {
+                                            pads.push(p.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            Some((*ci0, pads, false))
+                        }
+                        _ => None,
+                    };
                     shape = Shape::Net;
-                    nets = vec![first];
+                    lanes = vec![(first, joined_anchor)];
                 }
                 Sub::Field(fname) => {
-                    let (sh, ns) = self.project_field(&shape, &nets, fname, owner)?;
+                    let (sh, ns) = self.project_field(&shape, &lanes, fname, owner)?;
                     shape = sh;
-                    nets = ns;
+                    lanes = ns;
                 }
                 Sub::Chunks(k_expr, cloc) => {
                     let k = self.eval_len(k_expr, Some(scope))?;
@@ -1286,20 +1531,41 @@ impl<'a> Elab<'a> {
                     shape = Shape::Array(arr_len / k, Box::new(Shape::Array(k, Box::new(elem_shape))));
                 }
                 Sub::Index { keep_outer, items, loc } => {
-                    let (sh, ns) = self.index_shape(&shape, &nets, (*keep_outer, items, loc), owner, scope)?;
+                    let (sh, ns) = self.index_shape(&shape, &lanes, (*keep_outer, items, loc), owner, scope)?;
                     shape = sh;
-                    nets = ns;
+                    lanes = ns;
                 }
             }
         }
         let _ = node_loc;
+        let (nets, anchors): (Vec<usize>, Vec<PinAnchor>) = lanes.into_iter().unzip();
         match shape {
-            Shape::Net => Ok(Conn::Net(nets[0])),
-            other => Ok(Conn::Bundle(other, nets)),
+            Shape::Net => Ok((Conn::Net(nets[0]), anchors)),
+            other => Ok((Conn::Bundle(other, nets), anchors)),
         }
     }
 
-    fn comp_single_node(&mut self, ci: usize, base_label: &str, subs: &[Sub], node_loc: &Loc, scope: &Scope) -> Result<Conn> {
+    fn apply_subs(
+        &mut self,
+        shape: Shape,
+        nets: Vec<usize>,
+        subs: &[Sub],
+        owner: &str,
+        node_loc: &Loc,
+        scope: &Scope,
+    ) -> Result<(Conn, Vec<PinAnchor>)> {
+        let lanes = nets.into_iter().map(|n| (n, None)).collect();
+        self.apply_subs_with_anchors(shape, lanes, subs, owner, node_loc, scope)
+    }
+
+    fn comp_single_node(
+        &mut self,
+        ci: usize,
+        base_label: &str,
+        subs: &[Sub],
+        node_loc: &Loc,
+        scope: &Scope,
+    ) -> Result<(Conn, Vec<PinAnchor>)> {
         let Some(first_sub) = subs.first() else {
             return Err(Error::at(node_loc, format!("`{base_label}` is a component: name the pin, `{base_label}.NAME`")));
         };
@@ -1308,9 +1574,13 @@ impl<'a> Elab<'a> {
         };
         let part_iface = self.comps[ci].part.ifaces.iter().find(|i| i.name == first.text).cloned();
         if let Some(pi) = part_iface {
+            let mut lanes = Vec::with_capacity(pi.pins.len());
             let mut nets = Vec::with_capacity(pi.pins.len());
             for p in &pi.pins {
-                nets.push(self.pin_conn(ci, p).expect("interface pins are checked at definition"));
+                let pad_nums = self.comps[ci].part.lookup(p);
+                let nid = self.pin_conn(ci, p).expect("interface pins are checked at definition");
+                nets.push(nid);
+                lanes.push((nid, Some((ci, pad_nums, false))));
             }
             let leaves = self.defs.shape_leaves(&pi.shape);
             let (depth, home) = self.comps[ci].home.clone();
@@ -1320,7 +1590,8 @@ impl<'a> Elab<'a> {
                 self.nets.name_weak(*n, depth, o, label);
             }
             let owner = format!("{base_label}.{first}");
-            return self.apply_subs(pi.shape, nets, &subs[1..], &owner, node_loc, scope);
+            self.apply_net_spec(pi.file, &pi.shape, &nets, &pi.spec, (&owner, node_loc), false)?;
+            return self.apply_subs_with_anchors(pi.shape, lanes, &subs[1..], &owner, node_loc, scope);
         }
         let nums = self.comps[ci].part.lookup(first);
         if nums.is_empty() {
@@ -1333,16 +1604,16 @@ impl<'a> Elab<'a> {
             && second.text == "pins"
         {
             let (depth, home) = self.comps[ci].home.clone();
-            let mut pad_nets = Vec::with_capacity(nums.len());
+            let mut lanes = Vec::with_capacity(nums.len());
             for num in &nums {
                 let n = self.pin_net(ci, num);
                 let o = self.tick();
                 self.nets.name_weak(n, depth, o, format!("{home}.{num}"));
-                pad_nets.push(n);
+                lanes.push((n, Some((ci, vec![num.clone()], true))));
             }
-            let shape = Shape::Array(pad_nets.len(), Box::new(Shape::Net));
+            let shape = Shape::Array(lanes.len(), Box::new(Shape::Net));
             let owner = format!("{base_label}.{first}.pins");
-            return self.apply_subs(shape, pad_nets, &subs[2..], &owner, node_loc, scope);
+            return self.apply_subs_with_anchors(shape, lanes, &subs[2..], &owner, node_loc, scope);
         }
         if subs.len() > 1 {
             return Err(Error::at(node_loc, format!("`{base_label}.{first}`: too many `.` levels")));
@@ -1351,15 +1622,24 @@ impl<'a> Elab<'a> {
         let (depth, home) = self.comps[ci].home.clone();
         let o = self.tick();
         self.nets.name_weak(n, depth, o, format!("{home}.{first}"));
-        Ok(Conn::Net(n))
+        Ok((Conn::Net(n), vec![Some((ci, nums, false))]))
     }
 
-    /// Resolves a node to a net or a bundle.
-    fn node(&mut self, node: &Node, scope: &mut Scope) -> Result<Conn> {
+    /// Resolves a node to a net or a bundle plus optional per-lane pin anchors.
+    fn node_with_anchors(&mut self, node: &Node, scope: &mut Scope) -> Result<(Conn, Vec<PinAnchor>)> {
         let subs = node.subs.as_slice();
         match scope.binds.get(node.base.as_str()).cloned() {
-            Some(Bind::Net(n)) => self.apply_subs(Shape::Net, vec![n], subs, node.base.as_str(), &node.loc, scope),
-            Some(Bind::Bundle(shape, nets)) => self.apply_subs(shape, nets, subs, node.base.as_str(), &node.loc, scope),
+            Some(Bind::Net(n)) => {
+                let anc = scope.port_anchors.get(node.base.as_str()).and_then(|v| v.first().cloned()).unwrap_or(None);
+                self.apply_subs_with_anchors(Shape::Net, vec![(n, anc)], subs, node.base.as_str(), &node.loc, scope)
+            }
+            Some(Bind::Bundle(shape, nets)) => {
+                let lanes = match scope.port_anchors.get(node.base.as_str()) {
+                    Some(ancs) if ancs.len() == nets.len() => nets.into_iter().zip(ancs.iter().cloned()).collect(),
+                    _ => nets.into_iter().map(|n| (n, None)).collect(),
+                };
+                self.apply_subs_with_anchors(shape, lanes, subs, node.base.as_str(), &node.loc, scope)
+            }
             Some(Bind::Comp(ci)) => self.comp_single_node(ci, node.base.as_str(), subs, &node.loc, scope),
             Some(Bind::CompArray(mut cis)) => {
                 let mut rest = subs;
@@ -1384,19 +1664,23 @@ impl<'a> Elab<'a> {
                 let part_iface = self.comps[cis[0]].part.ifaces.iter().find(|i| i.name == first.text).cloned();
                 if let Some(pi) = part_iface {
                     let leaves = self.defs.shape_leaves(&pi.shape);
-                    let mut all_nets = Vec::with_capacity(cis.len() * pi.pins.len());
+                    let mut all_lanes = Vec::with_capacity(cis.len() * pi.pins.len());
                     for &ci in &cis {
                         let (depth, home) = self.comps[ci].home.clone();
+                        let mut ci_nets = Vec::with_capacity(pi.pins.len());
                         for (p, (ns, _)) in pi.pins.iter().zip(&leaves) {
+                            let pad_nums = self.comps[ci].part.lookup(p);
                             let n = self.pin_conn(ci, p).expect("interface pins are checked at definition");
                             let o = self.tick();
                             let label = if ns.is_empty() { format!("{home}.{first}") } else { format!("{home}.{first}_{ns}") };
                             self.nets.name_weak(n, depth, o, label);
-                            all_nets.push(n);
+                            ci_nets.push(n);
+                            all_lanes.push((n, Some((ci, pad_nums, false))));
                         }
+                        self.apply_net_spec(pi.file, &pi.shape, &ci_nets, &pi.spec, (&format!("{home}.{first}"), &node.loc), false)?;
                     }
                     let shape = Shape::Array(cis.len(), Box::new(pi.shape));
-                    return self.apply_subs(shape, all_nets, &rest[1..], &owner, &node.loc, scope);
+                    return self.apply_subs_with_anchors(shape, all_lanes, &rest[1..], &owner, &node.loc, scope);
                 }
                 let nums = self.comps[cis[0]].part.lookup(first);
                 if nums.is_empty() {
@@ -1418,24 +1702,25 @@ impl<'a> Elab<'a> {
                             let n = self.pin_net(ci, num);
                             let o = self.tick();
                             self.nets.name_weak(n, depth, o, format!("{home}.{num}"));
-                            all_pads.push(n);
+                            all_pads.push((n, Some((ci, vec![num.clone()], true))));
                         }
                     }
                     let shape = Shape::Array(cis.len(), Box::new(Shape::Array(nums.len(), Box::new(Shape::Net))));
-                    return self.apply_subs(shape, all_pads, &rest[2..], &format!("{owner}.pins"), &node.loc, scope);
+                    return self.apply_subs_with_anchors(shape, all_pads, &rest[2..], &format!("{owner}.pins"), &node.loc, scope);
                 }
-                let mut pin_nets = Vec::with_capacity(cis.len());
+                let mut pin_lanes = Vec::with_capacity(cis.len());
                 for &ci in &cis {
+                    let ci_nums = self.comps[ci].part.lookup(first);
                     let n = self.pin_conn(ci, first).expect("nums checked non-empty");
                     let (depth, home) = self.comps[ci].home.clone();
                     let o = self.tick();
                     self.nets.name_weak(n, depth, o, format!("{home}.{first}"));
-                    pin_nets.push(n);
+                    pin_lanes.push((n, Some((ci, ci_nums, false))));
                 }
                 let shape = Shape::Array(cis.len(), Box::new(Shape::Net));
-                self.apply_subs(shape, pin_nets, &rest[1..], &owner, &node.loc, scope)
+                self.apply_subs_with_anchors(shape, pin_lanes, &rest[1..], &owner, &node.loc, scope)
             }
-            Some(Bind::Mod(m, ports)) => {
+            Some(Bind::Mod(_, m, ports)) => {
                 let Some(Sub::Field(first)) = subs.first() else {
                     return Err(Error::at(&node.loc, format!("`{}` is a `{m}` module: name the port", node.base)));
                 };
@@ -1449,7 +1734,7 @@ impl<'a> Elab<'a> {
                     _ => unreachable!(),
                 }
             }
-            Some(Bind::ModArray(m, mut insts)) => {
+            Some(Bind::ModArray(_, m, mut insts)) => {
                 let mut rest = subs;
                 if let Some(Sub::Index { keep_outer: false, items, loc }) = rest.first() {
                     if let [SliceItem::Single(idx_expr)] = items.as_slice() {
@@ -1506,33 +1791,46 @@ impl<'a> Elab<'a> {
                 self.nets.implicit_loc[id] = Some((node.base.to_string(), node.loc.clone()));
                 self.label(scope.id, 1, id, node.base.to_string());
                 scope.binds.insert(node.base.to_string(), Bind::Net(id));
-                Ok(Conn::Net(id))
+                Ok((Conn::Net(id), vec![None]))
             }
             None => Err(Error::at(&node.loc, format!("`{}` is not defined", node.base))),
         }
     }
 
-    fn tuple(&mut self, nodes: &[Node], scope: &mut Scope) -> Result<Conn> {
+    fn tuple_with_anchors(&mut self, nodes: &[Node], scope: &mut Scope) -> Result<(Conn, Vec<PinAnchor>)> {
         let mut nets = Vec::new();
+        let mut anchors = Vec::new();
         for n in nodes {
-            match self.node(n, scope)? {
+            let (c, a) = self.node_with_anchors(n, scope)?;
+            match c {
                 Conn::Net(id) => nets.push(id),
                 Conn::Bundle(_, sub_nets) => nets.extend(sub_nets),
             }
+            anchors.extend(a);
         }
-        Ok(Conn::Bundle(Shape::Tuple(nets.len()), nets))
+        Ok((Conn::Bundle(Shape::Tuple(nets.len()), nets), anchors))
     }
 
     fn pre_elem<'c>(&mut self, e: &'c Elem, scope: &mut Scope) -> Result<R<'c>> {
         Ok(match e {
-            Elem::Node(n) => R::Conn(self.node(n, scope)?, n.loc.clone()),
-            Elem::Tuple(ns, l) => R::Conn(self.tuple(ns, scope)?, l.clone()),
+            Elem::Node(n) => {
+                let (c, a) = self.node_with_anchors(n, scope)?;
+                R::Conn(c, a, n.loc.clone())
+            }
+            Elem::Tuple(ns, l) => {
+                let (c, a) = self.tuple_with_anchors(ns, scope)?;
+                R::Conn(c, a, l.clone())
+            }
             Elem::Call(name, call) => {
+                if self.is_layout_builtin(scope.file, call) {
+                    return Err(Error::at(&call.loc, format!("layout directive `{}` must be a standalone statement", show(&call.callee))));
+                }
                 let (_, kind) = self.defs.resolve(scope.file, &call.callee, &call.loc)?;
-                if kind != Kind::Part {
+                if !matches!(kind, Kind::Part | Kind::Module) {
+                    let art = if kind == Kind::Interface { "an" } else { "a" };
                     return Err(Error::at(
                         &call.loc,
-                        format!("`{}` is a {}, not a two-terminal part", show(&call.callee), kind_name(kind)),
+                        format!("`{}` is {art} {}, not a two-terminal part or module", show(&call.callee), kind_name(kind)),
                     ));
                 }
                 R::Call(name.as_ref().map(|n| n.to_string()), call)
@@ -1572,7 +1870,7 @@ impl<'a> Elab<'a> {
         fn walk(t: &[R], out: &mut Vec<(Shape, usize, Loc)>) {
             for r in t {
                 match r {
-                    R::Conn(Conn::Bundle(shape, nets), l) => out.push((shape.clone(), nets.len(), l.clone())),
+                    R::Conn(Conn::Bundle(shape, nets), _, l) => out.push((shape.clone(), nets.len(), l.clone())),
                     R::Branch(b, _) => walk(b, out),
                     R::Repeat(_, inner, _) => walk(std::slice::from_ref(inner), out),
                     _ => {}
@@ -1586,7 +1884,7 @@ impl<'a> Elab<'a> {
             let mut cur = prev;
             for r in t {
                 match r {
-                    R::Conn(c, l) => {
+                    R::Conn(c, _, l) => {
                         if let Some(p) = cur {
                             let one_is_bundle = matches!(p, Conn::Bundle(..)) != matches!(c, Conn::Bundle(..));
                             if one_is_bundle {
@@ -1630,78 +1928,414 @@ impl<'a> Elab<'a> {
         Ok(w)
     }
 
-    fn emit_one(&mut self, r: &R<'_>, cur: &mut Option<usize>, k: usize, width: usize, scope: &mut Scope) -> Result<()> {
-        match r {
-            R::Conn(c, _) => {
-                let id = match c {
-                    Conn::Net(n) => *n,
-                    Conn::Bundle(_, nets) => nets[k],
-                };
-                if let Some(c) = *cur {
-                    self.nets.union(c, id);
-                }
-                *cur = Some(id);
+    fn module_chain_end_shape(&self, id: &DefId, call: &Call) -> Result<(usize, usize, Shape)> {
+        let def = self.defs.modules[id];
+        let Some(ends_spec) = call.ends.as_deref().or(def.ends.as_deref()) else {
+            return Err(Error::at(
+                &call.loc,
+                format!(
+                    "module `{}` has no `ends(...)`: declare `module {}(...) ends(a, b)` or name two ports `{}(...)[a, b]`",
+                    def.name,
+                    def.name,
+                    show(&call.callee)
+                ),
+            ));
+        };
+        let find_port = |n: &Name| -> Result<usize> {
+            def.ports.iter().position(|p| p.name == *n).ok_or_else(|| Error::at(&n.loc, format!("module `{}` has no port `{n}`", def.name)))
+        };
+        let li = find_port(&ends_spec.left)?;
+        let ri = find_port(&ends_spec.right)?;
+        if li == ri {
+            return Err(Error::at(&ends_spec.loc, format!("both ends of `{}` are port `{}`", show(&call.callee), ends_spec.left)));
+        }
+        let mut const_scope = Scope::new(0, id.0, String::new(), 0);
+        for pd in &def.ports {
+            if let PortKind::Const { default: Some(d) } = &pd.kind {
+                const_scope.binds.insert(pd.name.to_string(), Bind::Val(d.clone()));
             }
-            R::Call(name, call) => {
-                if name.is_some() && width > 1 {
-                    return Err(Error::at(&call.loc, "a named part in a bundle chain would be created once per signal"));
+        }
+        let port_shape = |idx: usize, eloc: &Loc| -> Result<Shape> {
+            let pd = &def.ports[idx];
+            match &pd.kind {
+                PortKind::Const { .. } => {
+                    Err(Error::at(eloc, format!("`const` parameter `{}` cannot be an end of `{}`", pd.name, def.name)))
                 }
-                let b = self.call(call, name.as_deref().map(|n| (n, n)), scope)?;
-                let Bind::Comp(ci) = b else { unreachable!() };
-                if let Some(n) = name {
-                    if scope.binds.contains_key(n.as_str()) {
-                        return Err(Error::at(&call.loc, format!("`{n}` is already defined in this module")));
+                PortKind::Port { len, ty, ty_len, .. } => {
+                    match self.resolve_port_spec(id.0, &pd.name, len.as_ref(), ty.as_ref(), ty_len.as_ref(), Some(&const_scope))? {
+                        Ok(sh) => Ok(sh),
+                        Err(_) => Err(Error::at(eloc, format!("component port `{}` cannot be an end of `{}`", pd.name, def.name))),
                     }
-                    scope.binds.insert(n.clone(), Bind::Comp(ci));
                 }
-                let nums: Vec<String> = self.comps[ci].part.pins.iter().map(|p| p.number.clone()).collect();
-                if nums.len() != 2 {
+            }
+        };
+        let lsh = port_shape(li, &ends_spec.left.loc)?;
+        let rsh = port_shape(ri, &ends_spec.right.loc)?;
+        if lsh != rsh {
+            return Err(Error::at(
+                &ends_spec.loc,
+                format!(
+                    "ends `{}` (`{}`) and `{}` (`{}`) of `{}` must have the same type",
+                    def.ports[li].name,
+                    self.defs.shape_name(&lsh),
+                    def.ports[ri].name,
+                    self.defs.shape_name(&rsh),
+                    def.name
+                ),
+            ));
+        }
+        Ok((li, ri, lsh))
+    }
+
+    fn tree_has_bundle_module(&self, tree: &[R], scope: &Scope) -> Result<bool> {
+        for r in tree {
+            match r {
+                R::Call(_, call) => {
+                    let (id, kind) = self.defs.resolve(scope.file, &call.callee, &call.loc)?;
+                    if kind == Kind::Module {
+                        let (_, _, sh) = self.module_chain_end_shape(&id, call)?;
+                        if self.defs.shape_stride(&sh) > 1 {
+                            return Ok(true);
+                        }
+                    }
+                }
+                R::Branch(b, _) => {
+                    if self.tree_has_bundle_module(b, scope)? {
+                        return Ok(true);
+                    }
+                }
+                R::Repeat(_, inner, _) => {
+                    if self.tree_has_bundle_module(std::slice::from_ref(inner), scope)? {
+                        return Ok(true);
+                    }
+                }
+                R::Conn(..) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_module_chain_step(
+        &mut self,
+        id: &DefId,
+        call: &Call,
+        name: Option<&str>,
+        (li, ri, lbind, rbind): (usize, usize, Bind, Bind),
+        left_anchors: Vec<PinAnchor>,
+        (c_idx, copies): (usize, usize),
+        scope: &mut Scope,
+    ) -> Result<Bind> {
+        let def = self.defs.modules[id];
+        let non_ends: Vec<usize> = (0..def.ports.len()).filter(|&i| i != li && i != ri).collect();
+        let mut raw_args: Vec<Option<(&Value, &Loc)>> = vec![None; def.ports.len()];
+        let mut pos = 0;
+        for a in &call.args {
+            let (idx, v, loc) = match a {
+                Arg::Pos(v) => {
+                    if pos >= non_ends.len() {
+                        return Err(Error::at(
+                            &call.loc,
+                            format!(
+                                "`{}` takes {} non-end argument(s) in a chain (its two ends are connected by `--`)",
+                                def.name,
+                                non_ends.len()
+                            ),
+                        ));
+                    }
+                    let idx = non_ends[pos];
+                    pos += 1;
+                    (idx, v, &call.loc)
+                }
+                Arg::Named(k, v, l) => match def.ports.iter().position(|p| p.name == *k) {
+                    Some(i) if i == li || i == ri => {
+                        return Err(Error::at(l, format!("port `{k}` of `{}` is connected by the chain (`ends`)", def.name)));
+                    }
+                    Some(i) => (i, v, l),
+                    None => return Err(Error::at(l, format!("`{}` has no port `{k}`", def.name))),
+                },
+            };
+            if raw_args[idx].replace((v, loc)).is_some() {
+                return Err(Error::at(&call.loc, format!("port `{}` connected twice", def.ports[idx].name)));
+            }
+        }
+
+        let mut ports: Vec<Option<Bind>> = vec![None; def.ports.len()];
+        ports[li] = Some(lbind);
+        ports[ri] = Some(rbind);
+        let mut const_scope = Scope::new(0, id.0, String::new(), 0);
+        for &i in &non_ends {
+            let pd = &def.ports[i];
+            if let PortKind::Const { default } = &pd.kind {
+                let val = match raw_args[i] {
+                    Some((Value::Array(vs, aloc), _)) if copies > 1 => {
+                        if vs.len() != copies {
+                            return Err(Error::at(aloc, format!("array argument has {} values, expected {copies}", vs.len())));
+                        }
+                        Some(self.eval_scalar_arg(&vs[c_idx], aloc, scope)?)
+                    }
+                    Some((v, vloc)) => Some(self.eval_scalar_arg(v, vloc, scope)?),
+                    None => default.clone(),
+                };
+                if let Some(s) = val {
+                    const_scope.binds.insert(pd.name.to_string(), Bind::Val(s.clone()));
+                    ports[i] = Some(Bind::Val(s));
+                }
+            }
+        }
+
+        let missing: Vec<&str> =
+            non_ends.iter().filter(|&&i| ports[i].is_none() && raw_args[i].is_none()).map(|&i| def.ports[i].name.as_str()).collect();
+        if !missing.is_empty() {
+            return Err(Error::at(&call.loc, format!("`{}`: unconnected ports: {}", def.name, missing.join(", "))));
+        }
+
+        for &i in &non_ends {
+            if ports[i].is_some() {
+                continue;
+            }
+            let pd = &def.ports[i];
+            let pname = &pd.name;
+            let PortKind::Port { len, ty, ty_len, .. } = &pd.kind else { unreachable!() };
+            let (v, loc) = raw_args[i].unwrap();
+            match self.resolve_port_spec(id.0, pname, len.as_ref(), ty.as_ref(), ty_len.as_ref(), Some(&const_scope))? {
+                Err(pid) => match self.resolve_comp_arg(v, loc, pname, &pid, scope)? {
+                    Ok(ci) => ports[i] = Some(Bind::Comp(ci)),
+                    Err((cis, aloc)) if copies > 1 => {
+                        if cis.len() != copies {
+                            return Err(Error::at(&aloc, format!("component array has {} elements, expected {copies}", cis.len())));
+                        }
+                        ports[i] = Some(Bind::Comp(cis[c_idx]));
+                    }
+                    Err((_, aloc)) => return Err(Error::at(&aloc, format!("port `{pname}` takes a single component"))),
+                },
+                Ok(Shape::Net) => {
+                    let conn = self.value_conn(v, loc, pname, "a single net", scope)?;
+                    match conn {
+                        Conn::Net(nid) => ports[i] = Some(Bind::Net(nid)),
+                        Conn::Bundle(Shape::Array(n, inner), nets) if *inner == Shape::Net && copies > 1 => {
+                            if n != copies {
+                                return Err(Error::at(loc, format!("port `{pname}` array has {n} nets, expected {copies}")));
+                            }
+                            ports[i] = Some(Bind::Net(nets[c_idx]));
+                        }
+                        Conn::Bundle(sh, _) => {
+                            return Err(Error::at(loc, format!("port `{pname}` is a single net, got `{}`", self.defs.shape_name(&sh))));
+                        }
+                    }
+                }
+                Ok(want_shape) => {
+                    let want_width = self.defs.shape_stride(&want_shape);
+                    let want_name = self.defs.shape_name(&want_shape);
+                    let conn = self.value_conn(v, loc, pname, &format!("a `{want_name}`"), scope)?;
+                    match conn {
+                        Conn::Net(_) => return Err(Error::at(loc, format!("port `{pname}` is a `{want_name}`, got a single net"))),
+                        Conn::Bundle(got_shape, nets) => {
+                            if self.shapes_compatible(&want_shape, &got_shape).is_ok() {
+                                ports[i] = Some(Bind::Bundle(want_shape, nets));
+                            } else if let Shape::Array(n, inner_got) = &got_shape
+                                && self.shapes_compatible(&want_shape, inner_got).is_ok()
+                                && copies > 1
+                            {
+                                if *n != copies {
+                                    return Err(Error::at(loc, format!("port `{pname}` array has {n} elements, expected {copies}")));
+                                }
+                                ports[i] = Some(Bind::Bundle(want_shape, nets[c_idx * want_width..(c_idx + 1) * want_width].to_vec()));
+                            } else {
+                                let got_name = self.defs.shape_name(&got_shape);
+                                return Err(Error::at(loc, format!("port `{pname}` is a `{want_name}`, got a `{got_name}`")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let ports: Vec<Bind> = ports.into_iter().map(Option::unwrap).collect();
+        let (inst, si) = match name {
+            Some(n) => (n.to_string(), Inst::Named(n.to_string())),
+            None => {
+                let c = scope.anon.entry(def.name.to_string()).or_insert(0);
+                *c += 1;
+                (
+                    format!("{}#{}", def.name, c),
+                    Inst::Anon(
+                        def.name.to_string(),
+                        ports
+                            .iter()
+                            .filter_map(|b| match b {
+                                Bind::Net(n) => Some(Arg0::Net(*n)),
+                                Bind::Bundle(_, nets) => nets.first().map(|n| Arg0::Net(*n)),
+                                Bind::Comp(ci) => Some(Arg0::Comp(*ci)),
+                                Bind::Val(v) => Some(Arg0::Val(v.clone())),
+                                Bind::CompArray(..) | Bind::Mod(..) | Bind::ModArray(..) => None,
+                            })
+                            .collect(),
+                    ),
+                )
+            }
+        };
+        let sid = self.new_scope(Some(scope.id), id.0, si);
+        let mut sub = Scope::new(sid, id.0, format!("{}{inst}.", scope.prefix), scope.depth + 1);
+        if left_anchors.iter().any(Option::is_some) {
+            sub.port_anchors.insert(def.ports[li].name.to_string(), left_anchors);
+        }
+        self.instantiate(def, &mut sub, ports, Some(&call.loc))?;
+        let port_map = def
+            .ports
+            .iter()
+            .filter_map(|pd| match &sub.binds[pd.name.as_str()] {
+                b @ (Bind::Net(_) | Bind::Bundle(..)) => Some((pd.name.to_string(), b.clone())),
+                _ => None,
+            })
+            .collect();
+        Ok(Bind::Mod(sid, def.name.to_string(), port_map))
+    }
+
+    fn connect_chain_conn(&mut self, prev: Option<&ChainHead>, new_net: usize, new_anchor: PinAnchor) -> ChainHead {
+        if let Some(ch) = prev {
+            self.nets.union(ch.net, new_net);
+            if let (Some((p_ci, right_pad)), Some((t_ci, t_pads, from_pins))) = (&ch.pending_part, &new_anchor)
+                && *p_ci != *t_ci
+            {
+                if *from_pins {
+                    self.layout.from_pins_expansion.insert(*p_ci);
+                }
+                if let Some((mm, _)) = self.comps[*p_ci].pending_near.take() {
+                    self.layout.proximity.push(layout::RawProximity {
+                        comp: *p_ci,
+                        comp_pads: vec![right_pad.clone()],
+                        target: *t_ci,
+                        target_pads: t_pads.clone(),
+                        max_mm: mm,
+                    });
+                }
+            }
+        }
+        ChainHead { net: new_net, pin_anchor: new_anchor, pending_part: None }
+    }
+
+    fn emit_part_step(
+        &mut self,
+        name: Option<&str>,
+        call: &Call,
+        left_in: Option<&ChainHead>,
+        width: usize,
+        scope: &mut Scope,
+    ) -> Result<ChainHead> {
+        if name.is_some() && width > 1 {
+            return Err(Error::at(&call.loc, "a named part in a bundle chain would be created once per signal"));
+        }
+        let b = self.call(call, name.map(|n| (n, n)), scope)?;
+        let Bind::Comp(ci) = b else { unreachable!() };
+        if let Some(n) = name {
+            if scope.binds.contains_key(n) {
+                return Err(Error::at(&call.loc, format!("`{n}` is already defined in this module")));
+            }
+            scope.binds.insert(n.to_string(), Bind::Comp(ci));
+        }
+        let nums: Vec<String> = self.comps[ci].part.pins.iter().map(|p| p.number.clone()).collect();
+        if nums.len() != 2 {
+            return Err(Error::at(
+                &call.loc,
+                format!("`{}` has {} pins: a chain needs a two-terminal part", show(&call.callee), nums.len()),
+            ));
+        }
+        let ends = match &call.ends {
+            Some(e) => {
+                let left = one_pin(&self.comps[ci].part, &e.left)?;
+                let right = one_pin(&self.comps[ci].part, &e.right)?;
+                if left == right {
+                    return Err(Error::at(&e.loc, format!("both ends of `{}` are pin `{}`", show(&call.callee), e.left)));
+                }
+                (left, right)
+            }
+            None => {
+                let part = &self.comps[ci].part;
+                let forward = part.ends_or_pins().unwrap_or_default();
+                if part.polarized {
                     return Err(Error::at(
                         &call.loc,
-                        format!("`{}` has {} pins: a chain needs a two-terminal part", show(&call.callee), nums.len()),
+                        format!(
+                            "`{}` is polarised: name its ends, `{}[{}, {}]`",
+                            show(&call.callee),
+                            show(&call.callee),
+                            part.pin_label(&forward.0),
+                            part.pin_label(&forward.1)
+                        ),
                     ));
                 }
-                // The ends: named in the chain, or the part's forward
-                // direction. A polarised part has to say.
-                let ends = match &call.ends {
-                    Some(e) => {
-                        let left = one_pin(&self.comps[ci].part, &e.left)?;
-                        let right = one_pin(&self.comps[ci].part, &e.right)?;
-                        if left == right {
-                            return Err(Error::at(&e.loc, format!("both ends of `{}` are pin `{}`", show(&call.callee), e.left)));
-                        }
-                        (left, right)
-                    }
-                    None => {
-                        let part = &self.comps[ci].part;
-                        let forward = part.ends_or_pins().unwrap_or_default();
-                        if part.polarized {
-                            return Err(Error::at(
-                                &call.loc,
-                                format!(
-                                    "`{}` is polarised: name its ends, `{}[{}, {}]`",
-                                    show(&call.callee),
-                                    show(&call.callee),
-                                    part.pin_label(&forward.0),
-                                    part.pin_label(&forward.1)
-                                ),
-                            ));
-                        }
-                        forward
-                    }
-                };
-                let a = self.pin_net(ci, &ends.0);
-                let b = self.pin_net(ci, &ends.1);
-                if let Some(c) = *cur {
-                    self.nets.union(c, a);
+                forward
+            }
+        };
+        let a = self.pin_net(ci, &ends.0);
+        let b = self.pin_net(ci, &ends.1);
+        if let Some(ch) = left_in {
+            self.nets.union(ch.net, a);
+            if let Some((t_ci, t_pads, from_pins)) = &ch.pin_anchor
+                && *t_ci != ci
+            {
+                if *from_pins {
+                    self.layout.from_pins_expansion.insert(ci);
                 }
-                *cur = Some(b);
+                if let Some((mm, _)) = self.comps[ci].pending_near.take() {
+                    self.layout.proximity.push(layout::RawProximity {
+                        comp: ci,
+                        comp_pads: vec![ends.0],
+                        target: *t_ci,
+                        target_pads: t_pads.clone(),
+                        max_mm: mm,
+                    });
+                }
+            }
+        }
+        Ok(ChainHead { net: b, pin_anchor: Some((ci, vec![ends.1.clone()], false)), pending_part: Some((ci, ends.1)) })
+    }
+
+    fn emit_one(&mut self, r: &R<'_>, cur: &mut Option<ChainHead>, k: usize, width: usize, scope: &mut Scope) -> Result<()> {
+        match r {
+            R::Conn(c, anchors, _) => {
+                let (id, anchor) = match c {
+                    Conn::Net(n) => (*n, anchors[0].clone()),
+                    Conn::Bundle(_, nets) => (nets[k], anchors[k].clone()),
+                };
+                *cur = Some(self.connect_chain_conn(cur.as_ref(), id, anchor));
+            }
+            R::Call(name, call) => {
+                let (id, kind) = self.defs.resolve(scope.file, &call.callee, &call.loc)?;
+                if kind == Kind::Module {
+                    if name.is_some() && width > 1 {
+                        return Err(Error::at(&call.loc, "a named module in a bundle chain would be created once per signal"));
+                    }
+                    let (li, ri, _) = self.module_chain_end_shape(&id, call)?;
+                    let left_net = cur.as_ref().map_or_else(|| self.nets.new_net(), |ch| ch.net);
+                    let left_anc = vec![cur.as_ref().and_then(|ch| ch.pin_anchor.clone())];
+                    let right_net = self.nets.new_net();
+                    let b = self.call_module_chain_step(
+                        &id,
+                        call,
+                        name.as_deref(),
+                        (li, ri, Bind::Net(left_net), Bind::Net(right_net)),
+                        left_anc,
+                        (k, width),
+                        scope,
+                    )?;
+                    if let Some(n) = name {
+                        if scope.binds.contains_key(n.as_str()) {
+                            return Err(Error::at(&call.loc, format!("`{n}` is already defined in this module")));
+                        }
+                        scope.binds.insert(n.clone(), b);
+                    }
+                    *cur = Some(ChainHead { net: right_net, pin_anchor: None, pending_part: None });
+                } else {
+                    *cur = Some(self.emit_part_step(name.as_deref(), call, cur.as_ref(), width, scope)?);
+                }
             }
             R::Branch(sub, l) => {
                 if cur.is_none() {
                     return Err(Error::at(l, "a branch `[...]` must start from a node"));
                 }
-                self.emit(sub, *cur, k, width, scope)?;
+                self.emit(sub, cur.clone(), k, width, scope)?;
             }
             R::Repeat(count, inner, l) => {
                 if inner.is_branch() && cur.is_none() {
@@ -1715,9 +2349,174 @@ impl<'a> Elab<'a> {
         Ok(())
     }
 
+    fn emit_vec_one(&mut self, r: &R<'_>, cur: &mut Option<(bool, Vec<ChainHead>)>, width: usize, scope: &mut Scope) -> Result<()> {
+        match r {
+            R::Conn(c, anchors, loc) => match c {
+                Conn::Net(id) => {
+                    if let Some((is_bundle, _)) = cur
+                        && *is_bundle
+                    {
+                        return Err(Error::at(
+                            loc,
+                            "cannot join a single net directly to a bundle: use a part or select a signal (or `.join` to tie an array together)",
+                        ));
+                    }
+                    let mut next = Vec::with_capacity(width);
+                    for k in 0..width {
+                        let prev_k = cur.as_ref().map(|(_, v)| &v[k]);
+                        next.push(self.connect_chain_conn(prev_k, *id, anchors[0].clone()));
+                    }
+                    *cur = Some((false, next));
+                }
+                Conn::Bundle(_, nets) => {
+                    if let Some((is_bundle, _)) = cur
+                        && !*is_bundle
+                    {
+                        return Err(Error::at(
+                            loc,
+                            "cannot join a single net directly to a bundle: use a part or select a signal (or `.join` to tie an array together)",
+                        ));
+                    }
+                    let mut next = Vec::with_capacity(width);
+                    for (k, &nid) in nets.iter().enumerate() {
+                        let prev_k = cur.as_ref().map(|(_, v)| &v[k]);
+                        next.push(self.connect_chain_conn(prev_k, nid, anchors[k].clone()));
+                    }
+                    *cur = Some((true, next));
+                }
+            },
+            R::Call(name, call) => {
+                let (id, kind) = self.defs.resolve(scope.file, &call.callee, &call.loc)?;
+                let (prev_is_bundle, prev) = cur.clone().unwrap_or_else(|| {
+                    (false, (0..width).map(|_| ChainHead { net: self.nets.new_net(), pin_anchor: None, pending_part: None }).collect())
+                });
+                if kind == Kind::Module {
+                    let (li, ri, end_shape) = self.module_chain_end_shape(&id, call)?;
+                    let stride = self.defs.shape_stride(&end_shape);
+                    if stride > 1 {
+                        if !prev_is_bundle {
+                            return Err(Error::at(
+                                &call.loc,
+                                format!(
+                                    "cannot connect a single net directly to bundle end `{}` of `{}`",
+                                    self.defs.shape_name(&end_shape),
+                                    show(&call.callee)
+                                ),
+                            ));
+                        }
+                        if !width.is_multiple_of(stride) {
+                            return Err(Error::at(
+                                &call.loc,
+                                format!("chain width {width} is not divisible by `{}` end width {stride}", show(&call.callee)),
+                            ));
+                        }
+                        let copies = width / stride;
+                        if name.is_some() && copies > 1 {
+                            return Err(Error::at(&call.loc, "a named module in a bundle chain would be created once per bundle"));
+                        }
+                        let mut next = Vec::with_capacity(width);
+                        let mut rep_sids = Vec::with_capacity(copies);
+                        for c_idx in 0..copies {
+                            let left_slice = &prev[c_idx * stride..(c_idx + 1) * stride];
+                            let left_nets: Vec<usize> = left_slice.iter().map(|ch| ch.net).collect();
+                            let left_ancs: Vec<PinAnchor> = left_slice.iter().map(|ch| ch.pin_anchor.clone()).collect();
+                            let right_nets: Vec<usize> = (0..stride).map(|_| self.nets.new_net()).collect();
+                            for &rn in &right_nets {
+                                next.push(ChainHead { net: rn, pin_anchor: None, pending_part: None });
+                            }
+                            let b = self.call_module_chain_step(
+                                &id,
+                                call,
+                                name.as_deref(),
+                                (li, ri, Bind::Bundle(end_shape.clone(), left_nets), Bind::Bundle(end_shape.clone(), right_nets)),
+                                left_ancs,
+                                (c_idx, copies),
+                                scope,
+                            )?;
+                            if let Bind::Mod(sid, _, _) = &b {
+                                rep_sids.push(*sid);
+                            }
+                            if let Some(n) = name {
+                                if scope.binds.contains_key(n.as_str()) {
+                                    return Err(Error::at(&call.loc, format!("`{n}` is already defined in this module")));
+                                }
+                                scope.binds.insert(n.clone(), b);
+                            }
+                        }
+                        if rep_sids.len() >= 2 {
+                            self.layout.replicate_scopes.push((self.defs.modules[&id].name.to_string(), rep_sids));
+                        }
+                        *cur = Some((true, next));
+                        return Ok(());
+                    }
+                    if name.is_some() && width > 1 {
+                        return Err(Error::at(&call.loc, "a named module in a bundle chain would be created once per signal"));
+                    }
+                    let mut next = Vec::with_capacity(width);
+                    let mut rep_sids = Vec::with_capacity(width);
+                    for (k, left_ch) in prev.iter().enumerate() {
+                        let right_net = self.nets.new_net();
+                        next.push(ChainHead { net: right_net, pin_anchor: None, pending_part: None });
+                        let b = self.call_module_chain_step(
+                            &id,
+                            call,
+                            name.as_deref(),
+                            (li, ri, Bind::Net(left_ch.net), Bind::Net(right_net)),
+                            vec![left_ch.pin_anchor.clone()],
+                            (k, width),
+                            scope,
+                        )?;
+                        if let Bind::Mod(sid, _, _) = &b {
+                            rep_sids.push(*sid);
+                        }
+                        if let Some(n) = name {
+                            if scope.binds.contains_key(n.as_str()) {
+                                return Err(Error::at(&call.loc, format!("`{n}` is already defined in this module")));
+                            }
+                            scope.binds.insert(n.clone(), b);
+                        }
+                    }
+                    if rep_sids.len() >= 2 {
+                        self.layout.replicate_scopes.push((self.defs.modules[&id].name.to_string(), rep_sids));
+                    }
+                    *cur = Some((prev_is_bundle, next));
+                } else {
+                    let mut next = Vec::with_capacity(width);
+                    for left_ch in &prev {
+                        next.push(self.emit_part_step(name.as_deref(), call, Some(left_ch), width, scope)?);
+                    }
+                    *cur = Some((prev_is_bundle, next));
+                }
+            }
+            R::Branch(sub, l) => {
+                if cur.is_none() {
+                    return Err(Error::at(l, "a branch `[...]` must start from a node"));
+                }
+                self.emit_vec(sub, cur.clone(), width, scope)?;
+            }
+            R::Repeat(count, inner, l) => {
+                if inner.is_branch() && cur.is_none() {
+                    return Err(Error::at(l, "a branch `[...]` must start from a node"));
+                }
+                for _ in 0..*count {
+                    self.emit_vec_one(inner, cur, width, scope)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_vec(&mut self, tree: &[R], start: Option<(bool, Vec<ChainHead>)>, width: usize, scope: &mut Scope) -> Result<()> {
+        let mut cur = start;
+        for r in tree {
+            self.emit_vec_one(r, &mut cur, width, scope)?;
+        }
+        Ok(())
+    }
+
     /// Emits copy `k` of a chain: bundles contribute their k-th signal, single
     /// nets are shared by every copy, parts are instantiated once per copy.
-    fn emit(&mut self, tree: &[R], start: Option<usize>, k: usize, width: usize, scope: &mut Scope) -> Result<()> {
+    fn emit(&mut self, tree: &[R], start: Option<ChainHead>, k: usize, width: usize, scope: &mut Scope) -> Result<()> {
         let mut cur = start;
         for r in tree {
             self.emit_one(r, &mut cur, k, width, scope)?;
@@ -1764,6 +2563,15 @@ impl<'a> Elab<'a> {
             {
                 errs.push(Error::at(&c.loc, format!("duplicate designator `{r}`")));
             }
+            if let Some((_, ref nloc)) = c.pending_near {
+                errs.push(Error::at(
+                    nloc,
+                    format!(
+                        "`near` distance on `{}` has no adjacent component pin in its chain; wire directly from a pin (`u.VDD -- {}(..., near = 2.5mm) -- gnd`) or name the target (`near = u`)",
+                        c.part.name, c.part.name
+                    ),
+                ));
+            }
         }
         // names
         let mut names: HashMap<usize, String> = HashMap::new();
@@ -1795,6 +2603,24 @@ impl<'a> Elab<'a> {
             errs.push(e);
             errs.extend(also);
         }
+        let rail_map = match self.check_voltages(&roots, &members, &names, &refs, &single_roots) {
+            Ok(m) => m,
+            Err(mut e) => {
+                let also = std::mem::take(&mut e.also);
+                errs.push(e);
+                errs.extend(also);
+                HashMap::new()
+            }
+        };
+        let layout_ir = match layout::build_layout_ir(&mut self, &roots, &members, &names, &refs, &rail_map) {
+            Ok(ir) => ir,
+            Err(mut e) => {
+                let also = std::mem::take(&mut e.also);
+                errs.push(e);
+                errs.extend(also);
+                layout::LayoutIr::default()
+            }
+        };
         if !errs.is_empty() {
             return Err(Error::many(errs));
         }
@@ -1840,12 +2666,15 @@ impl<'a> Elab<'a> {
                 in_bom: c.part.in_bom.unwrap_or(true),
                 source_fitted: c.part.fitted,
                 source_in_bom: c.part.in_bom,
+                near_exempt: c.near_exempt,
+                from_pins: self.layout.from_pins_expansion.contains(&i),
                 file_chain,
                 lib_id: c.part.lib_id.clone(),
                 fields: c.part.fields.iter().filter(|(k, v)| k != "prefix" && !v.is_empty()).cloned().collect(),
                 symbol_pins: c.part.pins.iter().map(|p| (p.number.clone(), p.name.clone().unwrap_or_default(), p.dir.clone())).collect(),
                 pins,
                 nc: c.nc.iter().cloned().collect(),
+                loc: c.loc.clone(),
                 end: c.end.clone(),
             });
         }
@@ -1859,11 +2688,19 @@ impl<'a> Elab<'a> {
                 ((*name).clone(), nodes)
             })
             .collect();
+        let mut net_voltages = BTreeMap::new();
+        for (r, vr) in rail_map {
+            if let Some(name) = names.get(&r) {
+                net_voltages.insert(name.clone(), vr);
+            }
+        }
         Ok(Design {
             top: top.to_string(),
             ports,
             comps,
             nets,
+            net_voltages,
+            layout: layout_ir,
             lock,
             lock_notes,
             warnings: Vec::new(),
@@ -2258,5 +3095,340 @@ module Root(VIN, GND) {
 
         // Duplicate export net names in the same module are rejected
         assert!(err("module Root() { net a \"+3V3\", b \"+3V3\"; }").contains("declared twice"));
+    }
+
+    #[test]
+    fn two_terminal_modules_in_chains_and_interface_exports() {
+        let d = run(r#"
+part C = kicad "Device:C" { prefix = "C"; pins 1, 2 : Passive; }
+part L = kicad "Device:L" { prefix = "L"; pins 1, 2 : Passive; }
+interface DiffPair { p; n; }
+interface PowerRails {
+  v3v3 "+3.3V";
+  v1v5 "1V5";
+}
+
+module PiFilter(a, b, gnd, const l = 1uH, const c = 1uF) ends(a, b) {
+  a -- [C(c) -- gnd] -- L(l) -- [C(c) -- gnd] -- b;
+}
+
+module AcCouple(a, b, const c = 100nF) ends(a, b) {
+  a -- C(c) -- b;
+}
+
+module DiffTerm(a: DiffPair, b: DiffPair) ends(a, b) {
+  a -- R(33R) -- b;
+  b.p -- R(100R) -- b.n;
+}
+
+module Root(TX_IN[2]: DiffPair, TX_OUT[2]: DiffPair, GND) {
+  net rails : PowerRails;
+  rails.v3v3 -- 2 * PiFilter(GND, l = 2.2uH) -- rails.v1v5;
+  TX_IN -- DiffTerm() -- AcCouple() -- TX_OUT;
+}
+"#)
+        .unwrap();
+
+        let net_names: BTreeSet<&str> = d.nets.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(net_names.contains("+3.3V") && net_names.contains("1V5"), "got: {net_names:?}");
+
+        let count = |part: &str, val: &str| d.comps.iter().filter(|c| c.part == part && c.field("value") == Some(val)).count();
+        assert_eq!(count("L", "2.2uH"), 2);
+        assert_eq!(count("C", "1uF"), 4);
+        assert_eq!(count("R", "33R"), 4);
+        assert_eq!(count("R", "100R"), 2);
+        assert_eq!(count("C", "100nF"), 4);
+
+        // Reject scalar net directly into bundle-ended module
+        assert!(
+            err(r#"
+interface DiffPair { p; n; }
+module D(a: DiffPair, b: DiffPair) ends(a, b) { a -- R(10R) -- b; }
+module Root(V, OUT: DiffPair) { V -- D() -- OUT; }
+"#)
+            .contains("cannot connect a single net directly to bundle end")
+        );
+        // Reject module without `ends` placed in chain without `[a, b]`
+        assert!(err("module M(a, b) { a -- R(1k) -- b; } module Root(A, B) { A -- M() -- B; }").contains("has no `ends(...)`"));
+    }
+
+    #[test]
+    fn voltage_rails_ports_pins_and_supply_domains_erc() {
+        use crate::ast::parse_volts;
+        assert_eq!(parse_volts("0V"), Some(0.0));
+        assert_eq!(parse_volts("3.3V"), Some(3.3));
+        assert_eq!(parse_volts("3V3"), Some(3.3));
+        assert_eq!(parse_volts("750mV"), Some(0.75));
+        assert_eq!(parse_volts("-12V"), Some(-12.0));
+        assert_eq!(parse_volts("1.2kV"), Some(1200.0));
+        assert_eq!(parse_volts("100nF"), None);
+        assert_eq!(parse_volts("50"), None);
+
+        // Valid multi-domain board: 1.8V UHSIF domain + 3.3V UART domain + 0V/3.3V CMOS straps
+        let ok_src = r#"
+interface PowerRails {
+  v3v3 "+3.3V" @ 3.3V;
+  v1v8 "1V8"   @ 1.8V;
+}
+part Buck1A = kicad "Lib:Buck" {
+  prefix = "U";
+  pin VIN = 1 @ 2.5V..5.5V : PowerIn;
+  pin VOUT = 2 : PowerOut;
+  pin GND = 3 @ 0V : PowerIn;
+}
+part Chip = kicad "Lib:Chip" {
+  prefix = "U";
+  pin VDD33 = 1 : PowerIn;
+  pin VIO18 = 2 : PowerIn;
+  pin GND   = 3 @ 0V : PowerIn;
+  pin D0    = 4 : Io;
+  pin TX    = 5 : Out;
+  pin RX    = 6 : In;
+  pin STRAP = 7 : In;
+  pin LOW18 = 8 : In;
+  domain VIO18 : D0, LOW18;
+  domain VDD33 : TX, RX, STRAP;
+}
+module SubBuck(vin @ 2.5V..5.5V, vout, gnd @ 0V) {
+  b = Buck1A();
+  b.VIN ~ vin; b.VOUT ~ vout; b.GND ~ gnd;
+}
+module Root() {
+  net GND @ 0V;
+  net rails : PowerRails;
+  rails.v3v3 -- R(10k) -- GND;
+  SubBuck(rails.v3v3, rails.v1v8, GND);
+  a = Chip(); b = Chip();
+  rails.v3v3 ~ a.VDD33 ~ b.VDD33;
+  rails.v1v8 ~ a.VIO18 ~ b.VIO18;
+  GND ~ a.GND ~ b.GND ~ a.LOW18 ~ b.LOW18;
+  a.D0 ~ b.D0;
+  a.TX ~ b.RX; b.TX ~ a.RX;
+  a.STRAP ~ GND;
+  b.STRAP ~ rails.v3v3;
+}
+"#;
+        let d = run(ok_src).unwrap();
+        assert_eq!(d.net_voltages.get("+3.3V").map(|v| v.min), Some(3.3));
+        assert_eq!(d.net_voltages.get("1V8").map(|v| v.min), Some(1.8));
+        assert_eq!(d.net_voltages.get("GND").map(|v| v.min), Some(0.0));
+
+        // 1. Shorted conflicting rails
+        assert!(err("module Root() { net a @ 3.3V, b @ 1.8V; a ~ b; }").contains("shorts conflicting voltages"));
+
+        // 2. Submodule port `@` window exceeded
+        let port_bad = r#"
+module Buck(vin @ 2.5V..5.5V, gnd @ 0V) { vin -- R(10k) -- gnd; }
+module Root() { net vsys @ 5V..9V, gnd @ 0V; Buck(vsys, gnd); }
+"#;
+        assert!(err(port_bad).contains("port `vin` of `Buck` allows `2.5V..5.5V`, but net vsys is `5V..9V`"));
+
+        // 3. Explicit part pin `@` window exceeded
+        let pin_bad = r#"
+part Ldo = kicad "Lib:Ldo" { prefix = "U"; pin VIN = 1 @ 2.5V..5.5V : PowerIn; pin GND = 2 @ 0V : PowerIn; }
+module Root() { net vsys @ 9V, gnd @ 0V; u = Ldo(); u.VIN ~ vsys; u.GND ~ gnd; }
+"#;
+        assert!(err(pin_bad).contains("allows `2.5V..5.5V`, but net vsys is `9V`"));
+
+        // 4. Cross-chip I/O domain mismatch (3.3V driver into 1.8V bank)
+        let dom_bad = r#"
+part Mcu = kicad "Lib:M" {
+  prefix = "U";
+  pin VDD = 1 : PowerIn; pin IO = 2 : Out;
+  domain VDD : IO;
+}
+part Fpga = kicad "Lib:F" {
+  prefix = "U";
+  pin VCCIO = 1 : PowerIn; pin IO = 2 : In;
+  domain VCCIO : IO;
+}
+module Root() {
+  net v3v3 @ 3.3V, v1v8 @ 1.8V;
+  m = Mcu();  m.VDD ~ v3v3;
+  f = Fpga(); f.VCCIO ~ v1v8;
+  m.IO ~ f.IO;
+}
+"#;
+        assert!(err(dom_bad).contains("connects incompatible voltage domains"));
+
+        // 5. 5V-tolerant input override in a 3.3V domain accepts a 5V driver
+        let ft_ok = r#"
+part Driver5V = kicad "Lib:D" { prefix = "U"; pin VDD = 1 : PowerIn; pin TX = 2 : Out; domain VDD : TX; }
+part Mcu3V3   = kicad "Lib:M" {
+  prefix = "U";
+  pin VDD = 1 : PowerIn; pin RX = 2 : In;
+  dir RX @ 0V..5.5V;
+  domain VDD : RX;
+}
+module Root() {
+  net v5 @ 5V, v3v3 @ 3.3V, gnd @ 0V;
+  v5 -- R(10k) -- gnd;
+  v3v3 -- R(10k) -- gnd;
+  d = Driver5V(); d.VDD ~ v5;
+  m = Mcu3V3();   m.VDD ~ v3v3;
+  d.TX ~ m.RX;
+}
+"#;
+        assert!(run(ft_ok).is_ok());
+
+        // 6. Strapping a 1.8V domain pin directly to a 3.3V rail fails
+        let strap_bad = r#"
+part Fpga = kicad "Lib:F" { prefix = "U"; pin VCCIO = 1 : PowerIn; pin CFG = 2 : In; domain VCCIO : CFG; }
+module Root() {
+  net v3v3 @ 3.3V, v1v8 @ 1.8V;
+  f = Fpga(); f.VCCIO ~ v1v8; f.CFG ~ v3v3;
+}
+"#;
+        assert!(err(strap_bad).contains("is in `VCCIO` domain (`1.8V`), cannot connect directly to net v3v3 (`3.3V`)"));
+    }
+
+    #[test]
+    fn layout_netclass_near_match_xnet_swappable_and_hint_warnings() {
+        use crate::ast::{parse_farads, parse_mm, parse_ohms, parse_ps};
+        use crate::manifest::HintLevel;
+
+        assert_eq!(parse_ohms("90ohm", false), Some(90.0));
+        assert_eq!(parse_ohms("50Ω", false), Some(50.0));
+        assert_eq!(parse_ohms("49R9", true), Some(49.9));
+        assert_eq!(parse_ohms("100nF", true), None);
+        assert_eq!(parse_mm("2.5mm"), Some(2.5));
+        assert_eq!(parse_mm("150um"), Some(0.15));
+        assert_eq!(parse_ps("10ps"), Some(10.0));
+        assert_eq!(parse_ps("0.5ns"), Some(500.0));
+        assert!((parse_farads("100nF").unwrap() - 1e-7).abs() < 1e-18);
+        assert!((parse_farads("4u7").unwrap() - 4.7e-6).abs() < 1e-15);
+
+        let src = r#"
+interface DiffPair { p; n; }
+part C = kicad "Device:C" { prefix = "C"; pins 1, 2 : Passive; }
+
+netclass PowerPlane {
+  route     = plane;
+  clearance = 0.2mm;
+}
+
+netclass UsbSs {
+  diff_impedance = 90ohm;
+  skew           = 0.15mm;
+  max_vias       = 2;
+  return_vias    = true;
+}
+
+part RPack4 = kicad "Device:R_Pack04" {
+  prefix = "R";
+  pins 1, 2, 3, 4, 5, 6, 7, 8 : Passive;
+  iface a[4] = (1, 2, 3, 4);
+  iface b[4] = (8, 7, 6, 5);
+  swappable(a, b);
+}
+
+part Fpga = kicad "Lib:Fpga" {
+  prefix = "U";
+  pin VDD  = 1, 2 : PowerIn;
+  pin VIO  = 3    : PowerIn;
+  pin GND  = 4    : PowerIn;
+  pin SENSE = 5   : In;
+  pin SW    = 6   : Out;
+  pin DQ0  = 10 : Io; pin DQ1 = 11 : Io; pin DQ2 = 12 : Io; pin DQ3 = 13 : Io;
+  pin DQ4  = 14 : Io; pin DQ5 = 15 : Io; pin DQ6 = 16 : Io; pin DQ7 = 17 : Io;
+  pin TXP  = 20 : Out; pin TXN = 21 : Out;
+  pin RXP  = 22 : In;  pin RXN = 23 : In;
+  iface dq[8] = (DQ0, DQ1, DQ2, DQ3, DQ4, DQ5, DQ6, DQ7);
+  iface tx @ UsbSs : DiffPair = (TXP, TXN);
+  iface rx @ UsbSs : DiffPair = (RXP, RXN);
+  domain VIO : dq, SENSE;
+}
+
+module Root(EXT_TX: DiffPair, EXT_RX: DiffPair, DIMM_DQ[8]) {
+  net v3v3 "+3.3V" @ 3.3V @ PowerPlane, v1v8 "1V8" @ 1.8V @ PowerPlane, gnd "GND" @ 0V @ PowerPlane;
+  net clk @ 50ohm;
+
+  u = Fpga();
+  u.VDD ~ v3v3;
+  u.VIO ~ v1v8;
+  u.GND ~ gnd;
+  u.VDD.pins -- C(100nF, near = 2.0mm) -- gnd;
+  v1v8 -- C(100nF, near = u.VIO) -- gnd;
+  v3v3 -- C(100nF, near = false) -- gnd;
+
+  // AC-coupled SuperSpeed TX -> discovers `pair_series` & XNets
+  u.tx -- C(100nF, near = 2.5mm) -- EXT_TX;
+  u.rx ~ EXT_RX;
+  swappable(EXT_TX, EXT_RX);
+
+  // 2x 4-channel resistor packs + 2D `.chunks(4)` broadcasted `match` & `swappable`
+  rn0 = RPack4(15R);
+  rn1 = RPack4(15R);
+  u.dq[0..4] ~ rn0.a;  rn0.b ~ DIMM_DQ[0..4];
+  u.dq[4..8] ~ rn1.a;  rn1.b ~ DIMM_DQ[4..8];
+  match(u.dq.chunks(4), tol = 1.2mm, name = "lane");
+  swappable(u.dq.chunks(4), name = "dq_swap");
+
+  u.SW -- R(33R, near = 2.0mm) -- clk -- R(10k) -- gnd;
+  u.SENSE -- R(10k) -- v1v8;
+  keep_away(u.SW, u.SENSE, 2.0mm);
+  kelvin(u.SENSE, v1v8);
+  flow(u, rn0);
+}
+"#;
+        let mut d = run(src).unwrap();
+        erc::check_layout_hints(&mut d, HintLevel::Error).expect("zero missing layout hints");
+
+        // Pad-exact `.pins` proximity: two caps paired with physical pads `"1"` and `"2"` of `U1`
+        let vdd_prox: Vec<_> = d.layout.proximity.iter().filter(|p| p.ref_.starts_with('C') && p.near == "U1" && p.max_mm == 2.0).collect();
+        assert_eq!(vdd_prox.len(), 2);
+        assert_eq!(vdd_prox[0].near_pads, vec!["1"]);
+        assert_eq!(vdd_prox[1].near_pads, vec!["2"]);
+
+        // Paired AC-coupling caps on `DiffPair`
+        assert_eq!(d.layout.pair_series.len(), 1);
+        // 2x broadcasted 4-wire XNet match groups (`[u.dq_k, DIMM_DQ_k]`)
+        assert_eq!(d.layout.match_groups.len(), 2);
+        assert_eq!(d.layout.match_groups[0].name, "lane_0");
+        assert_eq!(d.layout.match_groups[0].members.len(), 4);
+        assert!(d.layout.match_groups[0].members.iter().all(|m| m.len() == 2 && m[0].starts_with("u.dq_")));
+        // 2x 4-pin intra-nibble swap groups + 2x RPack4 pack channel swap entries + 2x DiffPair polarity swaps
+        assert_eq!(d.layout.swappable_pins.len(), 2);
+        assert_eq!(d.layout.swappable_packs.len(), 2);
+        assert_eq!(d.layout.swappable_polarity.len(), 2);
+        assert_eq!(d.layout.keep_away.len(), 1);
+        assert_eq!(d.layout.kelvin.len(), 1);
+        assert_eq!(d.layout.flows.len(), 1);
+
+        // Reject `swappable` across incompatible voltage domains (1.8V vs 3.3V)
+        let bad_swap = r#"
+part Chip = kicad "Lib:C" {
+  prefix = "U";
+  pin V18 = 1 : PowerIn; pin V33 = 2 : PowerIn;
+  pin A = 3 : Io; pin B = 4 : Io;
+  domain V18 : A;
+  domain V33 : B;
+}
+module Root(X, Y) {
+  net v18 @ 1.8V, v33 @ 3.3V;
+  u = Chip(); u.V18 ~ v18; u.V33 ~ v33;
+  u.A ~ X; u.B ~ Y;
+  swappable(u.A, u.B);
+}
+"#;
+        assert!(err(bad_swap).contains("mixes incompatible voltage domains"));
+
+        // Reject `keep_away` on shorted nets
+        assert!(err("module Root(A, B) { A ~ B; A -- R(1k) -- B; keep_away(A, B, 2mm); }").contains("share the same net"));
+
+        // Missing-hint detection (DiffPair without impedance + bypass cap without `near`)
+        let mut missing_d = run(r#"
+interface DiffPair { p; n; }
+part C = kicad "Device:C" { prefix = "C"; pins 1, 2 : Passive; }
+module Root(DP: DiffPair) {
+  net v3 @ 3.3V, gnd @ 0V;
+  v3 -- C(100nF) -- gnd;
+  DP.p -- R(100R) -- DP.n;
+}
+"#)
+        .unwrap();
+        let hint_err = erc::check_layout_hints(&mut missing_d, HintLevel::Error).unwrap_err().to_string();
+        assert!(hint_err.contains("differential pair `DP`") && hint_err.contains("no target impedance"), "got: {hint_err}");
+        assert!(hint_err.contains("bypass capacitor has no `near` placement hint"), "got: {hint_err}");
     }
 }

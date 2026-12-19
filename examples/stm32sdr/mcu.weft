@@ -13,11 +13,14 @@ use kicad::easyeda2kicad::CH32H417MEU6_C54973456;
 use std::iface::{DiffPair, I2c, Uart};
 
 part Ch32h417 = CH32H417MEU6_C54973456 {
-  iface usb2   : DiffPair = (USB2DP, USB2DM);   // PB8/PB9, also the SDI debug port
-  iface ss_tx  : DiffPair = (SSTXA, SSTXB);
-  iface ss_rx  : DiffPair = (SSRXA, SSRXB);
+  dir VDD33, VDD33A, VDDIO @ 3.0V..3.6V : PowerIn;
+  dir EP @ 0V : PowerIn;
+  iface usb2   @ 90ohm : DiffPair = (USB2DP, USB2DM);   // PB8/PB9, also the SDI debug port
+  iface ss_tx  @ 90ohm : DiffPair = (SSTXA, SSTXB);
+  iface ss_rx  @ 90ohm : DiffPair = (SSRXA, SSRXB);
   iface i2c2   : I2c      = (scl = PC1, sda = PC0);
   iface usart1 : Uart     = (tx = PA9, rx = PA10);
+  domain VDDIO : usb2, i2c2, usart1, PA0, PB0, PB13, PB14, PA5, PF3, PC2;
 }
 
 // 100 nF per physical supply pad, each next to its pin; bulk 10 uF on VDD33
@@ -25,16 +28,16 @@ part Ch32h417 = CH32H417MEU6_C54973456 {
 module McuSupply(u: Ch32h417, v3v3, gnd) {
   v3v3 ~ u.VDD33 ~ u.VDD33A ~ u.VDDIO ~ u.VIO18;
   gnd ~ u.EP;
-  (u.VDD33.pins, u.VDDIO.pins, u.VDD33A.pins) -- C(100nF) -- gnd;
-  v3v3 -- 2 * [C(10uF) -- gnd];
-  u.VDDK   -- C(2.2uF) -- gnd;  u.VDDK.pins   -- C(100nF) -- gnd;
-  u.VIO18  -- C(2.2uF) -- gnd;  u.VIO18.pins  -- C(100nF) -- gnd;
-  u.VDD12A -- C(2.2uF) -- gnd;  u.VDD12A.pins -- C(100nF) -- gnd;
+  (u.VDD33.pins, u.VDDIO.pins, u.VDD33A.pins) -- C(100nF, near = 2.5mm) -- gnd;
+  v3v3 -- 2 * [C(10uF, near = u) -- gnd];
+  u.VDDK   -- C(2.2uF, near = 2.5mm) -- gnd;  u.VDDK.pins   -- C(100nF, near = 2.0mm) -- gnd;
+  u.VIO18  -- C(2.2uF, near = 2.5mm) -- gnd;  u.VIO18.pins  -- C(100nF, near = 2.0mm) -- gnd;
+  u.VDD12A -- C(2.2uF, near = 2.5mm) -- gnd;  u.VDD12A.pins -- C(100nF, near = 2.0mm) -- gnd;
 }
 
 // HSE: 25 MHz, ESR <= 80R, +-30 ppm, CL ~12 pF -> 18 pF load capacitors.
 module Hse(u: Ch32h417, gnd) {
-  y = Crystal_GND24(25MHz);
+  y = Crystal_GND24(25MHz, near = u);
   y.G ~ gnd;
   u.XI ~ y.1 -- C(18pF) -- gnd;
   u.XO ~ y.3 -- C(18pF) -- gnd;

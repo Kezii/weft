@@ -567,6 +567,66 @@ check('rename component array updates declaration and projected uses',
       'result' in rh and len(next(iter(rh['result']['changes'].values()))) == 2, rh)
 send('textDocument/didClose', {'textDocument': {'uri': alc.as_uri()}})
 
+# ---- layout hints: missing-impedance warning, live clear, netclass hover/completion/rename ----
+lay_dir = proj / 'lay_sub'
+lay_dir.mkdir(exist_ok=True)
+(lay_dir / 'Weft.toml').write_text('[package]\nname = "lay"\nsource = "layout_lsp.weft"\n[bom]\nrequired = []\n')
+lay = lay_dir / 'layout_lsp.weft'
+lay_warn = (
+    'use std::iface::DiffPair;\n'
+    'part R = kicad "Device:R" { pins 1, 2 : Passive; }\n'
+    'netclass UsbSs { diff_impedance = 90ohm; skew = 0.15mm; }\n'
+    'module Root(dp: DiffPair, bus[4]) {\n'
+    '  dp.p -- R(100R) -- dp.n;\n'
+    '  bus -- R(1k) -- dp.p;\n'
+    '  match(bus, tol = 1.5mm);\n'
+    '}\n'
+)
+lay.write_text(lay_warn)
+send('textDocument/didOpen', {'textDocument': {
+    'uri': lay.as_uri(), 'languageId': 'weft', 'version': 1, 'text': lay_warn,
+}})
+ds_lay = diagnostics(lay)
+check('layout warning: DiffPair without target impedance flagged in LSP',
+      any('no target impedance' in m for _, m in ds_lay), ds_lay)
+
+lay_fixed = lay_warn.replace('dp: DiffPair', 'dp @ UsbSs: DiffPair')
+send('textDocument/didChange', {
+    'textDocument': {'uri': lay.as_uri(), 'version': 2},
+    'contentChanges': [{'text': lay_fixed}],
+})
+ds_lay2 = diagnostics(lay)
+check('layout warning clears once `@ UsbSs` is attached',
+      not any('no target impedance' in m for _, m in ds_lay2), ds_lay2)
+
+# Hover on `@ UsbSs` and on `match(...)`
+send('textDocument/hover', {
+    'textDocument': {'uri': lay.as_uri()},
+    'position': {'line': 3, 'character': lay_fixed.splitlines()[3].index('UsbSs') + 1},
+}, request=True)
+h_nc = response()
+check('hover on `@ UsbSs` shows netclass properties',
+      h_nc and 'diff_impedance = 90ohm;' in h_nc['contents']['value'], h_nc)
+
+send('textDocument/hover', {
+    'textDocument': {'uri': lay.as_uri()},
+    'position': {'line': 6, 'character': 3},
+}, request=True)
+h_mt = response()
+check('hover on `match` layout directive shows documentation',
+      h_mt and 'Length/delay matching' in h_mt['contents']['value'], h_mt)
+
+# Rename `UsbSs` updates both `netclass UsbSs` and `dp @ UsbSs`
+send('textDocument/rename', {
+    'textDocument': {'uri': lay.as_uri()},
+    'position': {'line': 2, 'character': lay_fixed.splitlines()[2].index('UsbSs') + 1},
+    'newName': 'UsbSuperSpeed',
+}, request=True)
+r_nc = recv()
+check('rename netclass updates definition and `@` reference',
+      'result' in r_nc and len(next(iter(r_nc['result']['changes'].values()))) == 2, r_nc)
+send('textDocument/didClose', {'textDocument': {'uri': lay.as_uri()}})
+
 send('shutdown', None, request=True)
 recv()
 send('exit', None)

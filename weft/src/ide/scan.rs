@@ -88,7 +88,7 @@ pub(crate) fn enclosing(ctx: &Ctx) -> (usize, Option<(String, String)>) {
     for l in clean.lines() {
         if depth == 0 {
             let t = l.trim_start();
-            for kw in ["module", "part", "interface", "bom"] {
+            for kw in ["module", "part", "interface", "netclass", "bom"] {
                 if let Some(rest) = t.strip_prefix(kw).filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('{')) {
                     let name: String = rest.trim_start().chars().take_while(|c| is_word(*c)).collect();
                     item = Some((kw.to_string(), name));
@@ -414,7 +414,7 @@ pub(crate) fn file_items(path: &Path) -> Vec<(String, String)> {
             }
         }
         let trimmed = active.trim_start();
-        for kw in ["part", "interface", "module"] {
+        for kw in ["part", "interface", "module", "netclass"] {
             if let Some(r) = trimmed.strip_prefix(kw).filter(|r| r.starts_with(char::is_whitespace)) {
                 let n: String = r.trim_start().chars().take_while(|c| is_word(*c)).collect();
                 if !n.is_empty() {

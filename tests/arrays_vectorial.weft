@@ -8,19 +8,30 @@ use kicad::Device::{C, L, LED, R, R_Pack04};
 use kicad::Mechanical::MountingHole_Pad;
 use std::iface::DiffPair;
 
+netclass UsbSs {
+  diff_impedance = 90ohm;
+  skew           = 0.15mm;
+}
+
+interface PowerRails {
+  vfilt "+VFILT" @ 5V..20V;
+}
+
 interface UsbHsGroup {
-  tx[2] : DiffPair;
-  rx[2] : DiffPair;
+  tx[2] @ UsbSs : DiffPair;
+  rx[2] @ UsbSs : DiffPair;
   sbu[2] : Io;
 }
 
 part UsbC = USB_C_Receptacle {
   alias sbu1 = SBU1 : Io;
-  dir VBUS, GND : PowerIn;
-  iface usb2 : DiffPair = ("D+", "D-");
+  dir VBUS @ 4.5V..20V : PowerIn;
+  dir GND  @ 0V        : PowerIn;
+  domain VBUS : sbu1, SBU2;
+  iface usb2 @ 90ohm : DiffPair = (D_P, D_N);
   iface hs : UsbHsGroup = (
-    tx = (("TX1+", "TX1-"), (p = "TX2+", n = "TX2-")),
-    rx = ((p = "RX1+", n = "RX1-"), ("RX2+", "RX2-")),
+    tx = ((TX1_P, TX1_N), (p = TX2_P, n = TX2_N)),
+    rx = ((p = RX1_P, n = RX1_N), (RX2_P, RX2_N)),
     sbu = (sbu1, SBU2),
   );
   iface cc[2] = (CC1, CC2);
@@ -29,6 +40,7 @@ part UsbC = USB_C_Receptacle {
 part Pack4 = R_Pack04 {
   iface a[4] = (1, 2, 3, 4);
   iface b[4] = (8, 7, 6, 5);
+  swappable(a, b);
 }
 
 module Divider(top, mid, gnd, const r_top, const r_bot = 10k) {
@@ -43,13 +55,17 @@ module PullBus(bus[n], rail, const n, const r = 4.7k) {
   bus -- R(r) -- rail;
 }
 
-module NibblePack(src[4], dst[4]) {
+module PiFilter(a, b, gnd, const l = 100nH) ends(a, b) {
+  a -- [C(10uF, voltage = 25V) -- gnd] -- 2 * L(l) -- [C(10uF) -- gnd] -- b;
+}
+
+module NibblePack(src[4], dst[4]) ends(src, dst) {
   rn = Pack4(22R);
   rn.a ~ src;
   rn.b ~ dst;
 }
 
-module Root(VBUS, GND, OUT[8], RX_OUT[2]: DiffPair) {
+module Root(VBUS @ 5V..20V, GND @ 0V, OUT[8], RX_OUT[2]: DiffPair) {
   j = UsbC();
   j.GND ~ GND;
   j.SHIELD ~ GND;
@@ -57,33 +73,38 @@ module Root(VBUS, GND, OUT[8], RX_OUT[2]: DiffPair) {
 
   // `.pins` physical-pad expansion: VBUS has 4 physical pads (A4, A9, B4, B9) -> 4 caps
   j.VBUS ~ VBUS;
-  j.VBUS.pins -- C(100nF) -- GND;
+  j.VBUS.pins -- C(100nF, near = 2.0mm) -- GND;
 
   // Component array + `.join`
   holes[4] = MountingHole_Pad();
   holes.1.join ~ GND;
 
-  // Shunt repeat multiplier + series repeat multiplier + vectorized `const` module call
-  net vfilt "+VFILT";
-  VBUS -- 3 * [C(10uF) -- GND] -- 2 * L(100nH) -- vfilt;
-  StatusLed(vfilt, GND, r = [1k, 2.2k], color = ["GREEN", "YELLOW"]);
+  // Two-terminal `ends(a, b)` module inline in a chain + interface signal export + vectorized `const` call
+  net rails : PowerRails;
+  VBUS -- PiFilter(GND) -- rails.vfilt;
+  StatusLed(rails.vfilt, GND, r = [1k, 2.2k], color = ["GREEN", "YELLOW"]);
 
   net sense;
-  Divider(vfilt, sense, GND, r_top = 47k);
+  Divider(rails.vfilt, sense, GND, r_top = 47k);
   sense -- C(10nF) -- GND;
 
   // Array `iface` + field projection over `DiffPair[2]` + slice
   j.cc -- R(5.1k) -- GND;
-  PullBus(j.hs.sbu, vfilt, n = 2);
-  j.hs.tx.p -- C(100nF) -- j.hs.tx.n;
+  PullBus(j.hs.sbu, rails.vfilt, n = 2);
+  j.hs.tx.p -- C(100nF, near = 2.0mm) -- j.hs.tx.n;
   j.hs.rx[0..=1] ~ RX_OUT[0..2];
 
-  // `.chunks(4)[.., ...]` + module-call broadcasting (2 nibble packs = 8 wires)
+  // `.chunks(4)[.., ...]` + two-terminal bundle module in a chain (2 nibble packs = 8 wires)
   net raw[8];
-  vfilt -- R(10k) -- raw;
-  NibblePack(raw.chunks(4)[.., 0, 2, 1, 3], OUT.chunks(4)[.., 0..4]);
+  rails.vfilt -- R(10k) -- raw;
+  raw.chunks(4)[.., 0, 2, 1, 3] -- NibblePack() -- OUT.chunks(4)[.., 0..4];
+  match(OUT.chunks(4), tol = 1.5mm);
 }
 
 bom {
-  MountingHole_Pad { footprint = "MountingHole:MountingHole_2.2mm_M2_Pad"; bom = false; }
+  C                       { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
+  C(100nF)                { voltage = 25V; }
+  C(10uF)                 { LCSC = "C15525"; }
+  C(10uF, voltage = 25V)  { LCSC = "C15850"; }
+  MountingHole_Pad        { footprint = "MountingHole:MountingHole_2.2mm_M2_Pad"; bom = false; }
 }

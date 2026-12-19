@@ -209,7 +209,7 @@ fn find_bom_entry<'a>(items: &'a [Item], part_name: &str, value: Option<&str>) -
         for e in &b.entries {
             let entry_part = show(&e.part.segs);
             let entry_val = e.value.as_deref().map(crate::bom::value_key);
-            if entry_part == part_name && entry_val == want_val {
+            if entry_part == part_name && entry_val == want_val && e.selectors.is_empty() {
                 return Some(e);
             }
         }

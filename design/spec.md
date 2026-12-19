@@ -209,10 +209,12 @@ every symbol pin exists in the die. Die pins missing from the package are
   wire array (`net[N]`): `u.VCC ~ v1v1; u.VCC.pins -- C(100nF) -- gnd;` or
   `(u.VDD33.pins, u.VDDIO.pins) -- C(100nF) -- gnd;`.
 - `alias` and `dir` in `part` bodies (implemented): `kicad2weft` unpacks
-  unambiguous `/`-separated multifunction pin names into explicit `alias`
-  declarations (documenting collisions in comments), and `part` refinements can
-  declare semantic aliases (`alias vsense = PA5 : In;`) or override `Unspecified`
-  pin directions (`dir PG, INT_N : Od;`).
+  unambiguous `/`-separated multifunction pin names, active-low (`~{CS}`, `RAS#`
+  → `CS_N`, `RAS_N`), subscript (`IO_{0}` → `IO0`), and differential (`TX1+`/`TX1-`
+  → `TX1_P`/`TX1_N`) pins into explicit `alias` declarations (documenting
+  collisions in comments), and `part` refinements can declare semantic aliases
+  (`alias vsense = PA5 : In;`) or override `Unspecified` pin directions
+  (`dir PG, INT_N : Od;`).
 
 ## 5. Manufacturing data: `bom.weft` and module `bom` blocks (implemented)
 
@@ -236,11 +238,10 @@ bom {
 }
 ```
 
-- The source states what a component **must be**; an entry describes a
-  part **you can buy**. An entry names a part as the BOM file sees it
-  (resolved like any name: go to definition, rename, completion) and
-  optionally a value. `"LCSC Part #" = "..."` for a field name that is not an
-  identifier.
+- An entry names a part, an optional value, and optional source-field selectors
+  (`C(100nF, voltage = 50V) { LCSC = "C307331"; }`, `R(100R, tol = "0.1%") { ... }`):
+  an entry with head selectors applies only to components that set those fields
+  with matching values in the circuit source, and outranks plain `C(100nF)`.
 - An entry describes its own fields plus those of the **less specific
   entries that cover it**, except fields its part's definition sets:
   `C(100nF) { LCSC = "C1525"; }` under `C { footprint = "...0402"; }` is a
@@ -466,7 +467,8 @@ u.VCC33 ~ v3v3 -- C(100nF) -- gnd;
   part on at least one side, `~` a node on both (`a -- b` and `a ~ R(1k)` are
   errors). Next to a branch either is accepted.
 - An element is a **node** (net, pin, pad, port, single-signal interface) or a
-  **two-terminal** (a two-pin part; a module with `ends`, not implemented).
+  **two-terminal** (a two-pin part, or a module declaring `ends(a, b)` / called
+  with `M(...)[a, b]`; implemented).
 - A pin is `u.NAME`, `u.3` by pad number, or `u["D+"]` when its name is not
   an identifier (`u["SCL/OUT2"]`).
 - Consecutive two-terminals: an anonymous net between them. Consecutive nodes:
@@ -556,12 +558,17 @@ All local, no search:
   `Nc` or `Free` in the symbol are exempt; pins sharing a name count once;
 - interfaces: type, roles, `require`, `unique`;
 - pinmux: pins used twice, non-bonded, `reset_on`, `exclusive`;
-- pin voltages: a pin on a `power` net checks `v`/`v_abs`; a signal driven by
-  a pin with a `domain` checks the receiver's `v_abs` and `vih_min` (direct
-  connections only);
-- two-terminal voltages: if both ends are on `power` nets, the difference is
-  checked against the part's limit (`voltage` for C, etc.; the part names the
-  field with `v_rating = voltage;`);
+- pin voltages (implemented): rails declare operating voltages on `net`,
+  `interface` signals, or top-module ports (`@ 3.3V`, `@ 5V..9V`); submodule
+  ports and part pins (`pin`, `alias`, `dir`) declare allowed windows
+  (`@ 2.5V..5.5V`); `domain <supply> : <pin_or_iface>, ...;` binds IC pins or
+  interfaces to a supply pin on the same part and verifies direct rail straps
+  (`[0V, V_dom]`) and cross-component I/O domain agreement (with per-pin `@`
+  overrides for tolerant inputs);
+- two-terminal voltages (implemented): after `bom` resolution merges `voltage`
+  fields from source and `bom` entries, any fitted two-terminal component across
+  two nets with known operating voltages checks worst-case `|Va - Vb| <= voltage`
+  (error) and optional `[erc] voltage_derating` in `Weft.toml` (warning);
 
 ## 10. Identity and designators: `weft.lock` (implemented)
 
@@ -597,21 +604,29 @@ it lives in. Each is reported.
 
 Undeclared nets are named as in §8 (net names).
 
-## 11. Project and board
+## 11. Project, layout hints, and board
 
 Project settings live in `Weft.toml` (see `weft/src/manifest.rs`): source (the
 top module is the one called `Root`: named, never guessed), output path,
 designator base, modules written as sheets for a KiCad project (`[sheets]`:
-unannotated, KiCad numbers them, no `weft.lock`), local libraries, tests against
-reference schematics.
+unannotated, KiCad numbers them, no `weft.lock`), local libraries, `[erc]`
+(`voltage_derating`, `layout_hints`), and tests against reference schematics.
 
-Board-level settings (not implemented):
+First-class physical, EM, timing, placement, and autorouter hints (implemented in v0):
+
+- `netclass Name { impedance = 50ohm; diff_impedance = 90ohm; skew = 0.15mm; width = ...; min_width = ...; diff_gap = ...; clearance = ...; via_diameter = ...; via_drill = ...; max_vias = 2; route = trace | plane; return_vias = true; layers = "outer"; }`
+- Repeatable `@` specs on `net`, `interface` signals, `module` ports, and `part` `iface`: `@ 3.3V @ PowerPlane`, `@ 90ohm`, `@ 50Ω`, `@ UsbSs`.
+- Placement proximity: inline `C(100nF, near = 2.5mm)` (pad-exact in chains, incl. `.pins`), `near = u` / `near = u.VIN`, `near = false` (distributed plane cap exemption), and module directive `near(subject, target, [max_mm]);`.
+- Module EM/topology directives: `match(sigs..., tol = 1.2mm | 10ps, name = "...");` (with 2D `.chunks(K)` outer-dimension broadcasting and automatic XNet tracing across inline series passives), `keep_away(aggressor, victim, gap_mm);`, `flow(stage1, stage2, ...);`, `kelvin(sense_pin, target);`.
+- Autorouter swappability: `swappable(a, b);` / `swappable(p1, p2, ...);` in `part` (coupled multi-element packs and pin swap groups), and `swappable(fpga.dq.chunks(8));` / `swappable(ss_tx);` in `module` (checked against `PowerIn`/`PowerOut` and `domain` voltage compatibility).
+- Exported in `weft ir` (`"layout"`), to `<name>.kicad_dru` during `weft build` / `weft layout --format dru`, and to `KiCadRoutingTools` JSON (`weft layout --format krt`).
+
+Stackup-level board settings (not implemented):
 
 ```
 board Demo {
   top    = Root();
   layers = 4;
-  netclass rf50 { impedance = 50Ω; interfaces = [Rf50]; }
 }
 ```
 

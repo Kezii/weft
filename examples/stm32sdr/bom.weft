@@ -22,12 +22,12 @@ bom {
   R(910k)     { LCSC = "C25800"; }
 
   C           { footprint = "Capacitor_SMD:C_0402_1005Metric"; }
-  C(18pF)     { LCSC = "C1549"; }
-  C(100nF)    { LCSC = "C1525"; }
-  C(1uF)      { LCSC = "C52923"; }
-  C(2.2uF)    { footprint = "Capacitor_SMD:C_0603_1608Metric"; LCSC = "C23630"; }
-  C(10uF)     { footprint = "Capacitor_SMD:C_0805_2012Metric"; LCSC = "C15850"; }
-  C(22uF)     { footprint = "Capacitor_SMD:C_0603_1608Metric"; LCSC = "C59461"; }
+  C(18pF)     { voltage = 50V; LCSC = "C1549"; }
+  C(100nF)    { voltage = 16V; LCSC = "C1525"; }
+  C(1uF)      { voltage = 25V; LCSC = "C52923"; }
+  C(2.2uF)    { footprint = "Capacitor_SMD:C_0603_1608Metric"; voltage = 16V; LCSC = "C23630"; }
+  C(10uF)     { footprint = "Capacitor_SMD:C_0805_2012Metric"; voltage = 25V; LCSC = "C15850"; }
+  C(22uF)     { footprint = "Capacitor_SMD:C_0603_1608Metric"; voltage = 10V; LCSC = "C59461"; }
 
   LED         { footprint = "LED_SMD:LED_0805_2012Metric"; }
   LED("GREEN")  { LCSC = "C2297"; }

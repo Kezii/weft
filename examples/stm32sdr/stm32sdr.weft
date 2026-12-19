@@ -8,12 +8,12 @@ use mcu::{Ch32h417, McuCore};
 use rf::{Stm32wl33, RadioCore, UflPort};
 
 module Root() {
-  net VBUS, V3V3, GND;
+  net VBUS @ 5V, V3V3 @ 3.3V, GND @ 0V;
 
   // power: LDO from VBUS, an LED on each rail
   ldo = AMS1117_3_3();
-  ldo.VI ~ VBUS -- C(1uF) -- GND;
-  ldo.VO ~ V3V3 -- C(22uF) -- GND;
+  ldo.VI ~ VBUS -- C(1uF, near = ldo) -- GND;
+  ldo.VO ~ V3V3 -- C(22uF, near = ldo) -- GND;
   ldo.GND ~ GND;
 
   vbus_led = LED("GREEN");

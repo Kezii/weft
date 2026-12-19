@@ -1,6 +1,8 @@
 //! Disjoint-set union-find for electrical nets and deterministic net naming.
 
+use crate::ast::VRange;
 use crate::diag::Loc;
+use crate::elab::resolve::DefId;
 
 #[derive(Clone)]
 /// A candidate name for a net; the smallest `(depth, weak, order)` wins:
@@ -24,11 +26,28 @@ pub(crate) struct Nets {
     pub(crate) cand: Vec<Option<NameCand>>,
     pub(crate) explicit: Vec<bool>,
     pub(crate) implicit_loc: Vec<Option<(String, Loc)>>,
+    /// Declared rail operating voltages `(vrange, origin_label)` per net root.
+    pub(crate) rail_v: Vec<Vec<(VRange, String)>>,
+    /// Assigned `netclass` definitions per net root.
+    pub(crate) netclass: Vec<Vec<(DefId, Loc)>>,
+    /// Single-ended target impedances (Ohms) per net root.
+    pub(crate) se_ohm: Vec<Vec<(f64, Loc)>>,
+    /// Differential target impedances (Ohms) per net root.
+    pub(crate) diff_ohm: Vec<Vec<(f64, Loc)>>,
 }
 
 impl Nets {
     pub(crate) fn new() -> Self {
-        Nets { parent: Vec::new(), cand: Vec::new(), explicit: Vec::new(), implicit_loc: Vec::new() }
+        Nets {
+            parent: Vec::new(),
+            cand: Vec::new(),
+            explicit: Vec::new(),
+            implicit_loc: Vec::new(),
+            rail_v: Vec::new(),
+            netclass: Vec::new(),
+            se_ohm: Vec::new(),
+            diff_ohm: Vec::new(),
+        }
     }
 
     pub(crate) fn new_net(&mut self) -> usize {
@@ -36,6 +55,10 @@ impl Nets {
         self.cand.push(None);
         self.explicit.push(false);
         self.implicit_loc.push(None);
+        self.rail_v.push(Vec::new());
+        self.netclass.push(Vec::new());
+        self.se_ohm.push(Vec::new());
+        self.diff_ohm.push(Vec::new());
         self.parent.len() - 1
     }
 
@@ -62,6 +85,40 @@ impl Nets {
         if self.implicit_loc[ra].is_none() {
             self.implicit_loc[ra] = self.implicit_loc[rb].take();
         }
+        let extra = std::mem::take(&mut self.rail_v[rb]);
+        self.rail_v[ra].extend(extra);
+        let extra_nc = std::mem::take(&mut self.netclass[rb]);
+        for item in extra_nc {
+            if !self.netclass[ra].iter().any(|(id, _)| *id == item.0) {
+                self.netclass[ra].push(item);
+            }
+        }
+        let extra_se = std::mem::take(&mut self.se_ohm[rb]);
+        self.se_ohm[ra].extend(extra_se);
+        let extra_df = std::mem::take(&mut self.diff_ohm[rb]);
+        self.diff_ohm[ra].extend(extra_df);
+    }
+
+    pub(crate) fn set_rail_voltage(&mut self, a: usize, vr: VRange, origin: String) {
+        let r = self.find(a);
+        self.rail_v[r].push((vr, origin));
+    }
+
+    pub(crate) fn set_netclass(&mut self, a: usize, cid: DefId, loc: Loc) {
+        let r = self.find(a);
+        if !self.netclass[r].iter().any(|(id, _)| *id == cid) {
+            self.netclass[r].push((cid, loc));
+        }
+    }
+
+    pub(crate) fn set_se_impedance(&mut self, a: usize, ohms: f64, loc: Loc) {
+        let r = self.find(a);
+        self.se_ohm[r].push((ohms, loc));
+    }
+
+    pub(crate) fn set_diff_impedance(&mut self, a: usize, ohms: f64, loc: Loc) {
+        let r = self.find(a);
+        self.diff_ohm[r].push((ohms, loc));
     }
 
     pub(crate) fn name(&mut self, a: usize, depth: usize, order: usize, name: String) {

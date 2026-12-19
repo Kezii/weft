@@ -686,12 +686,31 @@ module Root() { net a, b; a -- X() -- b; }' \
 
 # ---- 3c-bis. arrays, nested interfaces, const params, multipliers, and vectorial combinators ----
 if "$weft" build "$root/tests/arrays_vectorial.weft" -o "$tmp/alc.kicad_sch" > "$tmp/log" 2>&1 \
+   && [ -f "$tmp/alc.kicad_dru" ] \
+   && grep -q '(rule "diff_skew_' "$tmp/alc.kicad_dru" \
+   && "$weft" layout --format krt -o "$tmp/alc_krt" "$root/tests/arrays_vectorial.weft" >> "$tmp/log" 2>&1 \
+   && [ -f "$tmp/alc_krt/floorplan.json" ] && [ -f "$tmp/alc_krt/routing.krt.json" ] \
    && kicad-cli sch export netlist --format kicadsexpr -o "$tmp/alc.net" "$tmp/alc.kicad_sch" >> "$tmp/log" 2>&1 \
    && "$root/tools/rustlex.sh" "$root/tests/arrays_vectorial.weft" >> "$tmp/log" 2>&1; then
-  ok "arrays/const/vectorial: builds valid KiCad schematic and passes rustlex"
+  ok "arrays/const/vectorial/layout: builds schematic, .kicad_dru, KRT bundle, and passes rustlex"
 else
-  bad "arrays/const/vectorial: build or rustlex failed" "$tmp/log"
+  bad "arrays/const/vectorial/layout: build, layout export, or rustlex failed" "$tmp/log"
 fi
+checkfail layout_swappable_domain_mismatch 'part Chip = kicad "L:C" {
+  prefix = "U"; pin V18 = 1 : PowerIn; pin V33 = 2 : PowerIn; pin A = 3 : Io; pin B = 4 : Io;
+  domain V18 : A; domain V33 : B;
+}
+module Root(X, Y) { net v18 @ 1.8V, v33 @ 3.3V; u = Chip(); u.V18 ~ v18; u.V33 ~ v33; u.A ~ X; u.B ~ Y; swappable(u.A, u.B); }' \
+  'mixes incompatible voltage domains'
+checkfail layout_keep_away_shorted 'use kicad::Device::R;
+module Root(A, B) { A ~ B; A -- R(1k) -- B; keep_away(A, B, 2mm); }' \
+  '`keep_away`: aggressor and victim share the same net'
+checkfail layout_conflicting_impedance 'use kicad::Device::R;
+module Root() { net a @ 50ohm, b @ 75ohm, g; a ~ b; a -- R(50R) -- g; }' \
+  'conflicting impedances: `50ohm` and `75ohm`'
+checkfail layout_near_no_adjacent_pin 'use kicad::Device::C;
+module Root() { net v, g; v -- C(100nF, near = 2.0mm) -- g; }' \
+  'has no adjacent component pin in its chain'
 checkfail circular_iface 'interface A { b: B; } interface B { a: A; } module Root() {}' \
   'circular interface definition involving `A`'
 checkfail slice_oob 'use kicad::Device::R; module Root(A[4], B[4]) { A[1..5] -- R(1k) -- B; }' \
@@ -708,6 +727,24 @@ checkfail dup_export_net 'module Root() { net a "+3.3V", b "+3.3V"; }' \
   'net export name `"+3.3V"` declared twice in this module'
 checkfail bad_dir_override 'use kicad::Device::R; part R2 = R { dir 1 : Bogus; } module Root() {}' \
   'unknown direction `Bogus`'
+checkfail chain_mod_no_ends 'use kicad::Device::R; module M(a, b) { a -- R(1k) -- b; } module Root(A, B) { A -- M() -- B; }' \
+  'module `M` has no `ends(...)`'
+checkfail dup_iface_export 'interface P { a "+3V3"; b "+3V3"; } module Root() {}' \
+  'signal export name `"+3V3"` declared twice in interface `P`'
+checkfail erc_short_rails 'module Root() { net v3 @ 3.3V, v1 @ 1.8V; v3 ~ v1; }' \
+  'shorts conflicting voltages: `3.3V` (v3) and `1.8V` (v1)'
+checkfail erc_pin_overvolt 'use kicad::Regulator_Switching::TLV62568DBV;
+part Buck = TLV62568DBV { dir VIN @ 2.5V..5.5V : PowerIn; }
+module Root() { net vsys @ 5V..9V, gnd @ 0V; u = Buck(); u.VIN ~ vsys; u.GND ~ gnd; nc u.EN, u.SW, u.FB; }' \
+  'U1.VIN allows `2.5V..5.5V`, but net vsys is `5V..9V`'
+checkfail erc_domain_mismatch 'part A = kicad "L:A" { prefix = "U"; pin VDD = 1 : PowerIn; pin TX = 2 : Out; domain VDD : TX; }
+part B = kicad "L:B" { prefix = "U"; pin VDD = 1 : PowerIn; pin RX = 2 : In; domain VDD : RX; }
+module Root() { net v3 @ 3.3V, v1 @ 1.8V; a = A(); b = B(); a.VDD ~ v3; b.VDD ~ v1; a.TX ~ b.RX; }' \
+  'connects incompatible voltage domains'
+checkfail erc_cap_overvolt 'use kicad::Device::C;
+module Root() { net vsys @ 5V..20V, gnd @ 0V; vsys -- C(100nF) -- gnd; }
+bom { C(100nF) { footprint = "C_0402"; voltage = 16V; } }' \
+  'up to `20V` across pins (vsys `5V..20V` and gnd `0V`), exceeds rated `voltage = 16V`'
 
 # ---- 3d. every pin is used ----
 f="$root/tests/unconnected.weft"

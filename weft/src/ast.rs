@@ -128,7 +128,17 @@ pub enum Item {
     Part(PartDef),
     Interface(InterfaceDef),
     Module(ModuleDef),
+    Netclass(NetclassDef),
     Bom(BomDef),
+}
+
+/// `netclass UsbSs { diff_impedance = 90ohm; skew = 0.15mm; return_vias = true; }`
+#[derive(Debug, Clone)]
+pub struct NetclassDef {
+    pub name: Name,
+    pub fields: Vec<(Name, String, Loc)>,
+    pub loc: Loc,
+    pub end: Loc,
 }
 
 /// `bom { ... }`: manufacturing data of the project (spec §5).
@@ -140,11 +150,13 @@ pub struct BomDef {
     pub end: Loc,
 }
 
-/// `C(100nF) { LCSC = "C1525"; }`, or `R { ... }` for every value of `R`.
+/// `C(100nF) { LCSC = "C1525"; }`, `C(100nF, voltage = 50V) { ... }`, or `R { ... }`.
 #[derive(Debug)]
 pub struct BomEntry {
     pub part: Path,
     pub value: Option<String>,
+    /// Required source-field selectors in the entry head: `C(100nF, voltage = 50V)`.
+    pub selectors: Vec<(Name, String)>,
     /// (field, value, where the field is written).
     pub fields: Vec<(Name, String)>,
     /// `fitted = false`: the part is not assembled (DNP). A boolean, not a
@@ -168,27 +180,347 @@ pub enum PartBase {
     Part(Path),
 }
 
+pub const V_EPS: f64 = 1e-6;
+
+/// A voltage or closed voltage interval in volts (`@ 3.3V`, `@ 5V..9V`).
+#[derive(Clone, Debug)]
+pub struct VRange {
+    pub min: f64,
+    pub max: f64,
+    pub text: String,
+    pub loc: Loc,
+}
+
+impl VRange {
+    pub fn approx_eq(&self, other: &Self) -> bool {
+        (self.min - other.min).abs() <= V_EPS && (self.max - other.max).abs() <= V_EPS
+    }
+
+    pub fn contains(&self, inner: &Self) -> bool {
+        inner.min >= self.min - V_EPS && inner.max <= self.max + V_EPS
+    }
+}
+
+/// Parses a voltage string with an explicit `V` unit (`0V`, `3.3V`, `3V3`,
+/// `750mV`, `-5V`, `1.2kV`) into volts.
+pub fn parse_volts(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let c: Vec<char> = t.chars().collect();
+    let mut i = 0;
+    let sign = if c.get(i) == Some(&'-') {
+        i += 1;
+        -1.0
+    } else if c.get(i) == Some(&'+') {
+        i += 1;
+        1.0
+    } else {
+        1.0
+    };
+    let digits = |i: &mut usize| {
+        let s = *i;
+        while *i < c.len() && c[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        c[s..*i].iter().collect::<String>()
+    };
+    let int = digits(&mut i);
+    if int.is_empty() {
+        return None;
+    }
+    // Infixed `3V3`, `1V8`, `0V75`
+    if i < c.len() && matches!(c[i], 'V' | 'v') && i + 1 < c.len() {
+        i += 1;
+        let frac = digits(&mut i);
+        if !frac.is_empty() && i == c.len() {
+            let v: f64 = format!("{int}.{frac}").parse().ok()?;
+            let res = sign * v;
+            return res.is_finite().then_some(res);
+        }
+        return None;
+    }
+    let mut frac = String::new();
+    let mut had_dot = false;
+    if i < c.len() && c[i] == '.' {
+        had_dot = true;
+        i += 1;
+        frac = digits(&mut i);
+        if frac.is_empty() {
+            return None;
+        }
+    }
+    let mut scale = 1.0_f64;
+    if i < c.len() {
+        let p_scale = match c[i] {
+            'p' => Some(1e-12),
+            'n' => Some(1e-9),
+            'u' | 'µ' | 'μ' => Some(1e-6),
+            'm' => Some(1e-3),
+            'k' | 'K' => Some(1e3),
+            'M' => Some(1e6),
+            'G' => Some(1e9),
+            _ => None,
+        };
+        if let Some(sc) = p_scale {
+            scale = sc;
+            i += 1;
+            let extra = digits(&mut i);
+            if !extra.is_empty() {
+                if had_dot {
+                    return None;
+                }
+                frac = extra;
+            }
+        }
+    }
+    if i + 1 != c.len() || !matches!(c[i], 'V' | 'v') {
+        return None;
+    }
+    let num_str = if frac.is_empty() { int } else { format!("{int}.{frac}") };
+    let v: f64 = num_str.parse().ok()?;
+    let res = sign * v * scale;
+    res.is_finite().then_some(res)
+}
+
+/// Formats volts cleanly for diagnostics (`3.3V`, `9V`, `0.75V`, `50mV`).
+pub fn format_volts(v: f64) -> String {
+    if v.abs() < 1e-12 {
+        return "0V".into();
+    }
+    let (scaled, unit) = if v.abs() < 0.1 { (v * 1000.0, "mV") } else { (v, "V") };
+    let s = format!("{scaled:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}{unit}")
+}
+
+/// Parses an impedance string (`50ohm`, `90Ω`, `100Ohm`, and `50R`/`49R9` when `allow_r` is true) into Ohms.
+pub fn parse_ohms(s: &str, allow_r: bool) -> Option<f64> {
+    let t = s.trim();
+    let c: Vec<char> = t.chars().collect();
+    let mut i = 0;
+    let digits = |i: &mut usize| {
+        let s = *i;
+        while *i < c.len() && c[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        c[s..*i].iter().collect::<String>()
+    };
+    let int = digits(&mut i);
+    if int.is_empty() {
+        return None;
+    }
+    if allow_r && i < c.len() && matches!(c[i], 'R' | 'r') && i + 1 < c.len() {
+        i += 1;
+        let frac = digits(&mut i);
+        if !frac.is_empty() && i == c.len() {
+            let v: f64 = format!("{int}.{frac}").parse().ok()?;
+            return (v.is_finite() && v > 0.0).then_some(v);
+        }
+        return None;
+    }
+    let mut frac = String::new();
+    if i < c.len() && c[i] == '.' {
+        i += 1;
+        frac = digits(&mut i);
+        if frac.is_empty() {
+            return None;
+        }
+    }
+    let mut scale = 1.0_f64;
+    if i < c.len() {
+        let sc = match c[i] {
+            'm' => Some(1e-3),
+            'k' | 'K' => Some(1e3),
+            'M' => Some(1e6),
+            'G' => Some(1e9),
+            _ => None,
+        };
+        if let Some(sv) = sc {
+            let tail: String = c[i + 1..].iter().collect();
+            if matches!(tail.as_str(), "ohm" | "Ohm" | "OHM" | "Ω" | "\u{2126}") || (allow_r && tail.is_empty()) {
+                scale = sv;
+                i += 1;
+            }
+        }
+    }
+    let unit: String = c[i..].iter().collect();
+    let ok_unit = matches!(unit.as_str(), "ohm" | "Ohm" | "OHM" | "Ω" | "\u{2126}")
+        || (allow_r && (matches!(unit.as_str(), "R" | "r") || (scale != 1.0 && unit.is_empty())));
+    if !ok_unit {
+        return None;
+    }
+    let num = if frac.is_empty() { int } else { format!("{int}.{frac}") };
+    let v: f64 = num.parse().ok()?;
+    let res = v * scale;
+    (res.is_finite() && res > 0.0).then_some(res)
+}
+
+/// Parses a length string (`2.5mm`, `150um`, `5mil`, `1cm`) into millimeters.
+pub fn parse_mm(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let c: Vec<char> = t.chars().collect();
+    let mut i = 0;
+    while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.') {
+        i += 1;
+    }
+    if i == 0 || c[..i].iter().filter(|&&ch| ch == '.').count() > 1 || c[..i].ends_with(&['.']) || c[..i].starts_with(&['.']) {
+        return None;
+    }
+    let num: f64 = c[..i].iter().collect::<String>().parse().ok()?;
+    let unit: String = c[i..].iter().collect();
+    let scale = match unit.as_str() {
+        "nm" => 1e-6,
+        "um" | "µm" | "μm" => 1e-3,
+        "mm" => 1.0,
+        "cm" => 10.0,
+        "m" => 1000.0,
+        "mil" => 0.0254,
+        _ => return None,
+    };
+    let res = num * scale;
+    (res.is_finite() && res > 0.0).then_some(res)
+}
+
+/// Parses a propagation time string (`10ps`, `0.5ns`, `500fs`) into picoseconds.
+pub fn parse_ps(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let c: Vec<char> = t.chars().collect();
+    let mut i = 0;
+    while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.') {
+        i += 1;
+    }
+    if i == 0 || c[..i].iter().filter(|&&ch| ch == '.').count() > 1 || c[..i].ends_with(&['.']) || c[..i].starts_with(&['.']) {
+        return None;
+    }
+    let num: f64 = c[..i].iter().collect::<String>().parse().ok()?;
+    let unit: String = c[i..].iter().collect();
+    let scale = match unit.as_str() {
+        "fs" => 1e-3,
+        "ps" => 1.0,
+        "ns" => 1e3,
+        "us" | "µs" | "μs" => 1e6,
+        _ => return None,
+    };
+    let res = num * scale;
+    (res.is_finite() && res > 0.0).then_some(res)
+}
+
+/// Parses a capacitance value (`100nF`, `100n`, `1uF`, `4.7uF`, `4u7`, `33pF`) into Farads.
+pub fn parse_farads(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let c: Vec<char> = t.chars().collect();
+    let mut i = 0;
+    let digits = |i: &mut usize| {
+        let s = *i;
+        while *i < c.len() && c[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        c[s..*i].iter().collect::<String>()
+    };
+    let int = digits(&mut i);
+    if int.is_empty() {
+        return None;
+    }
+    let mut frac = String::new();
+    let mut had_dot = false;
+    if i < c.len() && c[i] == '.' {
+        had_dot = true;
+        i += 1;
+        frac = digits(&mut i);
+        if frac.is_empty() {
+            return None;
+        }
+    }
+    let mut scale = None;
+    if i < c.len() {
+        scale = match c[i] {
+            'p' => Some(1e-12),
+            'n' => Some(1e-9),
+            'u' | 'µ' | 'μ' => Some(1e-6),
+            'm' => Some(1e-3),
+            _ => None,
+        };
+        if scale.is_some() {
+            i += 1;
+            let extra = digits(&mut i);
+            if !extra.is_empty() {
+                if had_dot {
+                    return None;
+                }
+                frac = extra;
+            }
+        }
+    }
+    let tail: String = c[i..].iter().collect();
+    let ok = (tail == "F") || (scale.is_some() && tail.is_empty());
+    if !ok {
+        return None;
+    }
+    let num = if frac.is_empty() { int } else { format!("{int}.{frac}") };
+    let v: f64 = num.parse().ok()?;
+    let res = v * scale.unwrap_or(1.0);
+    (res.is_finite() && res > 0.0).then_some(res)
+}
+
+/// Physical & EM annotations attached via repeatable `@` (`@ 3.3V @ PowerPlane`, `@ 90ohm`, `@ UsbSs`).
+#[derive(Clone, Debug, Default)]
+pub struct NetSpec {
+    pub voltage: Option<VRange>,
+    pub impedance: Option<(f64, String, Loc)>,
+    pub class: Option<(Path, Loc)>,
+}
+
+impl NetSpec {
+    pub fn is_empty(&self) -> bool {
+        self.voltage.is_none() && self.impedance.is_none() && self.class.is_none()
+    }
+
+    pub fn display_suffix(&self) -> String {
+        let mut s = String::new();
+        if let Some(vr) = &self.voltage {
+            s.push_str(&format!(" @ {}", vr.text));
+        }
+        if let Some((_, txt, _)) = &self.impedance {
+            s.push_str(&format!(" @ {txt}"));
+        }
+        if let Some((p, _)) = &self.class {
+            s.push_str(&format!(" @ {}", p.join("::")));
+        }
+        s
+    }
+}
+
 #[derive(Debug)]
 pub struct PinDecl {
     pub name: Option<Name>,
     pub numbers: Vec<Name>,
+    pub voltage: Option<VRange>,
     pub dir: String,
 }
 
-/// `alias PA5, ADC5 = "PA5/ADC5" [: In];`
+/// `alias PA5, ADC5 = "PA5/ADC5" [@ 0V..3.6V] [: In];`
 #[derive(Debug)]
 pub struct AliasDecl {
     pub names: Vec<Name>,
     pub target: Name,
+    pub voltage: Option<VRange>,
     pub dir: Option<(String, Loc)>,
     pub loc: Loc,
 }
 
-/// `dir PG, INT_N : Od;`
+/// `dir PG, INT_N [@ 0V..5.5V] [: Od];`
 #[derive(Debug)]
 pub struct DirDecl {
     pub pins: Vec<Name>,
-    pub dir: String,
+    pub voltage: Option<VRange>,
+    pub dir: Option<String>,
+    pub loc: Loc,
+}
+
+/// `domain VCCIO8 : jtag, uart, spd, CFG_0;`
+#[derive(Debug)]
+pub struct DomainDecl {
+    pub supply: Name,
+    pub members: Vec<Name>,
     pub loc: Loc,
 }
 
@@ -229,10 +561,18 @@ pub enum IfaceMap {
     Named(Vec<(SigTarget, IfaceVal)>),
 }
 
+/// `swappable(a, b);` or `swappable(p1, p2, p3, p4);` inside `part`.
+#[derive(Debug)]
+pub struct PartSwapDecl {
+    pub items: Vec<Name>,
+    pub loc: Loc,
+}
+
 #[derive(Debug)]
 pub struct IfaceDecl {
     pub name: Name,
     pub len: Option<IntExpr>,
+    pub spec: NetSpec,
     pub ty: Option<Path>,
     pub map: IfaceMap,
     pub loc: Loc,
@@ -246,6 +586,8 @@ pub struct PartDef {
     pub pins: Vec<PinDecl>,
     pub aliases: Vec<AliasDecl>,
     pub dirs: Vec<DirDecl>,
+    pub domains: Vec<DomainDecl>,
+    pub swappables: Vec<PartSwapDecl>,
     pub ifaces: Vec<IfaceDecl>,
     /// `ends = (A, K)`: the two ends of a two-terminal, in its forward
     /// direction. `None`: the order the pins are declared in.
@@ -265,6 +607,10 @@ pub struct PartDef {
 pub struct SignalDecl {
     pub name: Name,
     pub len: Option<IntExpr>,
+    /// Optional KiCad export net label (`v3v3 "+3.3V";`).
+    pub export: Option<(String, Loc)>,
+    /// Optional physical/EM spec (`@ 3.3V @ PowerPlane`, `@ 90ohm`, `@ UsbSs`).
+    pub spec: NetSpec,
     /// Either a pin direction (`Out`, `Od`, ...) or a sub-interface path (`DiffPair`, `ns::Bus`).
     pub ty: Option<Path>,
     pub loc: Loc,
@@ -342,7 +688,7 @@ impl IntExpr {
 #[derive(Debug, Clone)]
 pub enum PortKind {
     /// Electrical port: net, bundle, array, or component port.
-    Port { len: Option<IntExpr>, ty: Option<Path>, ty_len: Option<IntExpr> },
+    Port { len: Option<IntExpr>, spec: Option<Box<NetSpec>>, ty: Option<Path>, ty_len: Option<IntExpr> },
     /// Compile-time value parameter: `const r_top` or `const color = "YELLOW"`.
     Const { default: Option<String> },
 }
@@ -366,10 +712,13 @@ impl PortDef {
                     || (d.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '-') && !d.chars().any(char::is_whitespace));
                 if bare { format!("const {} = {d}", self.name) } else { format!("const {} = {d:?}", self.name) }
             }
-            PortKind::Port { len, ty, ty_len } => {
+            PortKind::Port { len, spec, ty, ty_len } => {
                 let mut s = self.name.to_string();
                 if let Some(n) = len {
                     s.push_str(&format!("[{}]", n.show()));
+                }
+                if let Some(sp) = spec {
+                    s.push_str(&sp.display_suffix());
                 }
                 if let Some(t) = ty {
                     s.push_str(": ");
@@ -387,12 +736,16 @@ impl PortDef {
         match &self.kind {
             PortKind::Const { default: None } => "const".into(),
             PortKind::Const { default: Some(d) } => format!("const = {d}"),
-            PortKind::Port { len, ty, ty_len } => {
+            PortKind::Port { len, spec, ty, ty_len } => {
                 let base = ty.as_ref().map_or_else(|| "net".to_string(), |t| t.join("::"));
-                match len.as_ref().or(ty_len.as_ref()) {
+                let mut s = match len.as_ref().or(ty_len.as_ref()) {
                     Some(n) => format!("{base}[{}]", n.show()),
                     None => base,
+                };
+                if let Some(sp) = spec {
+                    s.push_str(&sp.display_suffix());
                 }
+                s
             }
         }
     }
@@ -403,6 +756,8 @@ pub struct ModuleDef {
     pub name: Name,
     /// Electrical ports and `const` value parameters, in header order.
     pub ports: Vec<PortDef>,
+    /// Optional two-terminal chain ports: `module Filter(a, b, gnd) ends(a, b) { ... }`.
+    pub ends: Option<Box<Ends>>,
     pub body: Vec<Stmt>,
     pub loc: Loc,
     pub end: Loc,
@@ -414,6 +769,8 @@ pub struct NetDecl {
     pub len: Option<IntExpr>,
     /// Optional explicit KiCad net label (`net v3v3 "+3.3V";`).
     pub export: Option<(String, Loc)>,
+    /// Optional physical/EM spec (`@ 0V @ PowerPlane`, `@ 90ohm`, `@ UsbSs`).
+    pub spec: NetSpec,
 }
 
 #[derive(Debug)]

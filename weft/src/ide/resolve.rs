@@ -3,8 +3,8 @@
 
 use super::Place;
 use crate::ast::{
-    self, Arg, Call, Elem, IfaceMap, IfaceVal, IntExpr, InterfaceDef, Item, ModuleDef, Name, Node, PartBase, PartDef, PortKind, SigStep,
-    SigTarget, SliceItem, Stmt, Sub, UseKind,
+    self, Arg, Call, Elem, IfaceMap, IfaceVal, IntExpr, InterfaceDef, Item, ModuleDef, Name, NetclassDef, Node, PartBase, PartDef,
+    PortKind, SigStep, SigTarget, SliceItem, Stmt, Sub, UseKind,
 };
 use crate::diag::LineIndex;
 use crate::elab::{DIRS, DefId, Defs, Kind, Shape, SourceFile};
@@ -142,7 +142,7 @@ fn mod_step_shape(defs: &Defs, files: &[SourceFile], mid: &DefId, arr_len: Optio
     let first = segs.first()?;
     let m = module_def(files, mid.0, &mid.1)?;
     let pd = m.ports.iter().find(|p| p.name == *first)?;
-    let PortKind::Port { len, ty, ty_len } = &pd.kind else { return None };
+    let PortKind::Port { len, ty, ty_len, .. } = &pd.kind else { return None };
     let base = match port_local(defs, mid.0, len.as_ref(), ty.as_ref(), ty_len.as_ref())? {
         Local::Net => Shape::Net,
         Local::Bundle(sh) => sh,
@@ -192,7 +192,7 @@ pub(crate) fn module_locals(defs: &Defs, fi: usize, m: &ModuleDef) -> BTreeMap<S
     for pd in &m.ports {
         let l = match &pd.kind {
             PortKind::Const { default } => Some(Local::Val(default.clone())),
-            PortKind::Port { len, ty, ty_len } => port_local(defs, fi, len.as_ref(), ty.as_ref(), ty_len.as_ref()),
+            PortKind::Port { len, ty, ty_len, .. } => port_local(defs, fi, len.as_ref(), ty.as_ref(), ty_len.as_ref()),
         };
         if let Some(l) = l {
             out.insert(pd.name.to_string(), l);
@@ -363,8 +363,22 @@ pub(crate) fn names(items: &[Item]) -> Vec<Occ<'_>> {
                         out.push(Occ { name: n, role: member });
                     }
                 }
+                for dom in &d.domains {
+                    out.push(Occ { name: &dom.supply, role: member });
+                    for n in &dom.members {
+                        out.push(Occ { name: n, role: member });
+                    }
+                }
+                for sw in &d.swappables {
+                    for n in &sw.items {
+                        out.push(Occ { name: n, role: member });
+                    }
+                }
                 for i in &d.ifaces {
                     out.push(Occ { name: &i.name, role: member });
+                    if let Some((cp, _)) = &i.spec.class {
+                        path_names(&mut out, cp, None);
+                    }
                     if let Some(ty) = &i.ty {
                         path_names(&mut out, ty, None);
                     }
@@ -379,6 +393,9 @@ pub(crate) fn names(items: &[Item]) -> Vec<Occ<'_>> {
                 out.push(Occ { name: &d.name, role: Role::Item(Kind::Interface) });
                 for sig in &d.signals {
                     out.push(Occ { name: &sig.name, role: Role::Signal(d) });
+                    if let Some((cp, _)) = &sig.spec.class {
+                        path_names(&mut out, cp, None);
+                    }
                     if let Some(p) = &sig.ty
                         && !(p.segs.len() == 1 && !p.names[0].quoted && DIRS.contains(&p.segs[0].as_str()))
                     {
@@ -389,6 +406,9 @@ pub(crate) fn names(items: &[Item]) -> Vec<Occ<'_>> {
             Item::Module(m) => {
                 out.push(Occ { name: &m.name, role: Role::Item(Kind::Module) });
                 out.extend(module_names(m));
+            }
+            Item::Netclass(nc) => {
+                out.push(Occ { name: &nc.name, role: Role::Item(Kind::Netclass) });
             }
             Item::Bom(b) => {
                 for e in &b.entries {
@@ -484,17 +504,26 @@ pub(crate) fn module_names<'a>(m: &'a ModuleDef) -> Vec<Occ<'a>> {
     };
     for pd in &m.ports {
         push_local(&mut out, &pd.name);
-        if let PortKind::Port { ty: Some(t), len, ty_len } = &pd.kind {
+        if let PortKind::Port { len, spec, ty, ty_len } = &pd.kind {
             if let Some(e) = len {
                 e.for_each_var(&mut |n| push_local(&mut out, n));
             }
-            path_names(&mut out, t, None);
+            if let Some(sp) = spec
+                && let Some((cp, _)) = &sp.class
+            {
+                path_names(&mut out, cp, None);
+            }
+            if let Some(t) = ty {
+                path_names(&mut out, t, None);
+            }
             if let Some(e) = ty_len {
                 e.for_each_var(&mut |n| push_local(&mut out, n));
             }
-        } else if let PortKind::Port { len: Some(e), .. } = &pd.kind {
-            e.for_each_var(&mut |n| push_local(&mut out, n));
         }
+    }
+    if let Some(e) = &m.ends {
+        push_local(&mut out, &e.left);
+        push_local(&mut out, &e.right);
     }
     for st in &m.body {
         match st {
@@ -503,6 +532,9 @@ pub(crate) fn module_names<'a>(m: &'a ModuleDef) -> Vec<Occ<'a>> {
                     push_local(&mut out, &d.name);
                     if let Some(e) = &d.len {
                         e.for_each_var(&mut |n| push_local(&mut out, n));
+                    }
+                    if let Some((cp, _)) = &d.spec.class {
+                        path_names(&mut out, cp, None);
                     }
                 }
                 if let Some(t) = ty {
@@ -617,6 +649,7 @@ pub(crate) fn resolve<'d>(o: &Occ<'d>, defs: &Defs, files: &[SourceFile], fi: us
         },
         Role::CallEnd(call) => match defs.lookup(fi, &call.callee)? {
             (id, Kind::Part) => member(Local::Comp(id)),
+            (id, Kind::Module) => member(Local::Mod(id)),
             _ => None,
         },
         Role::Signal(d) => member(Local::Bundle(Shape::Iface((fi, d.name.text.clone())))),
@@ -684,6 +717,7 @@ pub(crate) fn declaration(t: &Target, defs: &Defs, files: &[SourceFile], fi: usi
             Item::Part(p) if p.name == id.1 => Some(Def::Part(p)),
             Item::Interface(x) if x.name == id.1 => Some(Def::Interface(x)),
             Item::Module(m) if m.name == id.1 => Some(Def::Module(m)),
+            Item::Netclass(nc) if nc.name == id.1 => Some(Def::Netclass(nc)),
             _ => None,
         })
     };
@@ -763,6 +797,7 @@ enum Def<'a> {
     Part(&'a PartDef),
     Interface(&'a InterfaceDef),
     Module(&'a ModuleDef),
+    Netclass(&'a NetclassDef),
 }
 
 impl Def<'_> {
@@ -771,6 +806,7 @@ impl Def<'_> {
             Def::Part(p) => &p.name,
             Def::Interface(i) => &i.name,
             Def::Module(m) => &m.name,
+            Def::Netclass(nc) => &nc.name,
         }
     }
 }

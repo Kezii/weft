@@ -23,7 +23,7 @@ is a different job: the `weft-dev` skill.
 1. `weft new NAME` creates `NAME/Weft.toml` + `NAME/main.weft` (or write them by hand).
 2. Find the parts (see "Finding parts"), write modules, run `weft check`.
 3. Footprints and part numbers go in `bom.weft`, never in the circuit.
-4. `weft build` writes `.kicad_sch` + `.net`; `weft bom [--format jlcpcb]` the BOM table.
+4. `weft build` writes `.kicad_sch` + `.net` (+ `.kicad_dru` when DRC rules exist); `weft bom [--format jlcpcb]` the BOM table; `weft layout [--format dru|krt]` exports `.kicad_dru` or `KiCadRoutingTools` JSON.
 5. Iterate on `weft check` output: errors are precise (file:line:col) and
    usually say the fix. Fix all errors, then read the warnings.
 
@@ -42,23 +42,22 @@ part Led = LED { value = "GREEN"; }      // refine a part: set fields (one base 
 part UsbC = USB_C_Receptacle {
   alias sbu1 = SBU1 : Io;                                  // alias (+ optional direction)
   dir VBUS, GND : PowerIn;                                 // refine pin direction for ERC
-  iface tx1 : DiffPair = ("TX1+", "TX1-");                 // group pins, by order
-  iface i2c : I2c = (scl = SCL, sda = SDA);                // `/` pin segments unpacked as aliases
+  iface tx1 : DiffPair = (TX1_P, TX1_N);                   // `TX1+`/`TX1-`, `~{CS}`, `RAS#`, `/` unpacked as aliases
+  iface i2c : I2c = (scl = SCL, sda = SDA);
 }
 
-module Divider(top, mid, gnd, const r_top = 33k, const r_bot = 10k) {
-  top -- R(r_top) -- mid -- R(r_bot) -- gnd; // `const` value params + chain
+module AcCouple(a, b, const c = 100nF) ends(a, b) {
+  a -- C(c) -- b;                                          // `ends(a, b)`: two-terminal module usable in `--` chains
 }
 
 module Root(VBUS, GND, bus: I2c, dq[8]) { // top module: ports become sheet pins
   net v3v3 "+3.3V", mid[8];               // declare nets (optional KiCad export label) and arrays
   u = Ch32h417();                         // named instance: u.PA5, u.3, u["D+"]
   v3v3 ~ u.VDD33 ~ u.VDDIO;
-  (u.VDD33.pins, u.VDDIO.pins) -- C(100nF) -- GND; // `.pins`: one wire per physical pad
+  (u.VDD33.pins, u.VDDIO.pins) -- C(100nF, near = 2.5mm) -- GND; // `.pins` + pad-exact `near`
   v3v3 -- 4 * [C(10uF) -- GND];           // repeat multiplier on a shunt branch
   v3v3 -- R(4.7k) -- bus;                 // chain with a bundle: one R per signal
-  dq -- R(22) -- mid;                     // vectorized chain across 8-wire array
-  Divider(VBUS, u.PA0, GND, r_top = 68k); // module call; ports/params by position or name
+  dq -- AcCouple() -- mid;                // two-terminal module broadcast across 8-wire array
   d[2] = LED(["GREEN", "YELLOW"]);        // component array + `.join`
   [VBUS, v3v3] -- R(1k) -- d.A;  d.K.join ~ GND;
   nc u.tx1, u.PA1;                        // `nc` accepts pins, interfaces, sub-signals, and slices
@@ -80,8 +79,8 @@ Rules that matter (each is enforced by the compiler):
 - Part arguments: **one positional (the value) + fields by name**:
   `R(10k)`, `LED("GREEN")`, `R(1k, ref = "R50")`, `R(100R, tol = "0.1%")`,
   `R(10k, fitted = false)`. A named field must exist on the part or be one of
-  `value`/`footprint`/`datasheet`/`ref`/`fitted`/`bom`/`tol`/`voltage`/`current`/`power`.
-  Values are text: `4.7k`, `100nF`, `3.3V`, `1k5`, `"GREEN"`. There is no `R(10k 1%)`, no unit checking.
+  `value`/`footprint`/`datasheet`/`ref`/`fitted`/`bom`/`tol`/`voltage`/`current`/`power`/`near`.
+  Values are text: `4.7k`, `100nF`, `3.3V`, `1k5`, `"GREEN"`. (`near` takes a distance like `2.5mm`, a component/pin target like `u` / `u.VIN`, or `false`.)
 - A polarised two-terminal (LED, diode) names its ends in a chain:
   `VCC -- R(1k) -- LED("YELLOW")[A, K] -- GND;` — the pin on the left first. Bare
   `LED(...)` in a chain is an error (*is polarised: name its ends*); without
@@ -91,9 +90,11 @@ Rules that matter (each is enforced by the compiler):
 - The module compiled is `Root`, by name: a file without it does not compile (`weft build
   FILE.weft -o OUT.kicad_sch --top MODULE` builds another one). A module that no entry point
   reaches is dead code: `weft check` and the LSP warn, with its definition line.
-- Modules cannot sit in a chain: call them as statements, `Sub(a, b);`, `s = Sub(a, b);`, or
-  `N * Sub(a, b);`. Ports accept a net, a pin (`u.EN`), a tuple, a component (typed `u: Part`),
-  a bundle/array (`dq[64]`, `dqs[8]: DiffPair`), or a compile-time value (`const r_top`, `const n = 4`).
+- Modules can be called standalone (`Sub(a, b);`, `s = Sub(a, b);`, `N * Sub(a, b);`) or placed
+  inline in `--` chains when they declare `module Sub(a, b, gnd) ends(a, b)` (called as
+  `x -- Sub(gnd) -- y;`, or `x -- Sub(gnd)[b, a] -- y;`; both scalar and bundle ends work).
+  Ports accept a net, a pin (`u.EN`), a tuple, a component (typed `u: Part`), a bundle/array
+  (`dq[64]`, `dqs[8]: DiffPair`), or a compile-time value (`const r_top`, `const n = 4`).
   Passing an outer array `T[N]` (or `[v0, v1, ...]`) to a port expecting `T` (or `const`) broadcasts
   the module call across `N` instances.
 - Loop-free vectorial primitives (there is no `for` or `if` in `.weft`):
@@ -107,6 +108,23 @@ Rules that matter (each is enforced by the compiler):
     slices (`led[0..2].DO ~ d; nc led[2].DO;`).
   - Repeat multipliers `N * [C(100nF) -- gnd]`, `N * L(10nH)`, and `N * Sub(...)`.
   - Top-module interface/array ports become `<port>_<signal>` (`dq_0`, `ck_0_p`).
+- Declarative voltage, domain, and passive rating ERC:
+  - Tag operating voltages on `net` (`net GND @ 0V, vsys @ 5V..9V;`), `interface` signals
+    (`v3v3 "+3.3V" @ 3.3V;`), or top-module ports; shorted conflicting rails fail `weft check`.
+  - Tag allowed voltage windows on submodule ports (`vin @ 2.5V..5.5V`) and part pins
+    (`dir VIN @ 2.5V..5.5V : PowerIn;`, `dir SCL, SDA @ 0V..5.5V;`).
+  - Bind IC pins or part interfaces to a supply pin with `domain VCCIO0 : uhsif;` inside `part`;
+    `weft check` rejects direct connections between mismatched domains or strapping above `V_dom`.
+  - Two-terminal fitted passives with `voltage` (set in source or `bom.weft`, e.g. `voltage = 16V`)
+    across two tagged rails are checked for `|Va - Vb| <= voltage` (plus optional `[erc] voltage_derating`
+    warnings in `Weft.toml`).
+- First-class layout, EM, timing, placement, and autorouter hints:
+  - Top-level `netclass Name { impedance = 50ohm; diff_impedance = 90ohm; skew = 0.15mm; width = ...; clearance = ...; max_vias = 2; route = trace|plane; return_vias = true; layers = "outer"; }`
+  - Repeatable `@` on `net`, `interface` signals, `module` ports, and `part` `iface`: `@ 3.3V @ PowerPlane`, `@ 90ohm`, `@ UsbSs`.
+  - Proximity: `C(100nF, near = 2.5mm)` (binds pad-to-pad in chains, incl. `.pins`), `near = u`, `near = false` (exempt distributed cap), or `near(subject, target, 2.5mm);`.
+  - Module directives: `match(fpga.dq.chunks(8), dqs, tol = 1.2mm);` (broadcasts across 2D `.chunks(K)` and traces XNets across series passives), `keep_away(sw, fb, 2.0mm);`, `flow(j, esd, mux);`, `kelvin(u.VOSNS, vout);`.
+  - Swappability: `swappable(a, b);` / `swappable(p1, p2);` in `part`, and `swappable(fpga.dq.chunks(8));` / `swappable(ss_tx);` in `module` (checked against `domain` voltages).
+  - `[erc] layout_hints` (`"warn"` default, `"off"`, `"error"`) warns on active `DiffPair`s without impedance and fitted bypass caps, crystals, or controlled-impedance series passives without `near`.
 - Lexer limits (it must stay valid Rust tokens): identifiers cannot start with a digit
   (`V3V3`, not `3V3`); no suffix starting with `o`/`b`/`x`/`e` after a lone `0` (`0R`, `0Ω`);
   a string needs a space before it (`mpn "X"`); strings do not span lines.
@@ -132,9 +150,9 @@ Never guess part or pin names; read them:
 ```weft
 use kicad::Device::{R, C};
 bom {
-  R         { footprint = "Resistor_SMD:R_0402_1005Metric"; }   // default for every R
-  C(100nF)  { LCSC = "C1525"; }                                  // one value
-  C0805(10uF) { footprint = "..."; MPN = "..."; LCSC = "C15850"; }
+  R                       { footprint = "Resistor_SMD:R_0402_1005Metric"; }   // default for every R
+  C(100nF)                { LCSC = "C1525"; }                                 // one value
+  C(100nF, voltage = 50V) { LCSC = "C307331"; }                               // value + source attribute selector
 }
 ```
 

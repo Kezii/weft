@@ -9,7 +9,7 @@
 use crate::diag::{Error, Loc};
 use crate::elab::{self, Import, SourceFile};
 use crate::home;
-use crate::parse::{self, InterfaceDef, Item, ModuleDef, PartDef, UseKind, show};
+use crate::parse::{self, InterfaceDef, Item, ModuleDef, NetclassDef, PartDef, UseKind, show};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -82,6 +82,10 @@ pub struct Options {
     /// Entry targets for multi-target project checks in the language server:
     /// `None` means `Root`, `Some(m)` means a `[sheets]` module.
     pub tops: Vec<Option<String>>,
+    /// Passive voltage derating factor from `[erc] voltage_derating` (default 1.0).
+    pub voltage_derating: f64,
+    /// Missing layout-hint diagnostic level from `[erc] layout_hints` (default `Warn`).
+    pub layout_hints: crate::manifest::HintLevel,
 }
 
 impl Default for Options {
@@ -95,6 +99,8 @@ impl Default for Options {
             cache: ParseCache::default(),
             entries: Some(Vec::new()),
             tops: vec![None],
+            voltage_derating: 1.0,
+            layout_hints: crate::manifest::HintLevel::Warn,
         }
     }
 }
@@ -358,7 +364,11 @@ fn check_bom_placement(files: &[SourceFile], bom_file: Option<usize>) -> Result<
     }
     let mut errs = Vec::new();
     for it in files[bf].items.iter() {
-        if let Item::Part(PartDef { loc, .. }) | Item::Interface(InterfaceDef { loc, .. }) | Item::Module(ModuleDef { loc, .. }) = it {
+        if let Item::Part(PartDef { loc, .. })
+        | Item::Interface(InterfaceDef { loc, .. })
+        | Item::Module(ModuleDef { loc, .. })
+        | Item::Netclass(NetclassDef { loc, .. }) = it
+        {
             errs.push(Error::at(loc, "the BOM file holds only `use` and `bom`: define this in a source file"));
         }
     }
@@ -413,5 +423,7 @@ fn elaborate_with_defs(
         let default_cfg = crate::bom::Config { path: PathBuf::new(), required: Vec::new() };
         crate::bom::apply(&mut d, defs, files, None, &default_cfg)?;
     }
+    elab::erc::check_component_ratings(&mut d, opts.voltage_derating)?;
+    elab::erc::check_layout_hints(&mut d, opts.layout_hints)?;
     Ok(d)
 }

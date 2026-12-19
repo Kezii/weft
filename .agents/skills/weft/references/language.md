@@ -8,25 +8,30 @@ Verified against `weft/src/parse.rs` (the grammar) and `weft/src/elab.rs`
 
 ```text
 file    := item*
-item    := use | part | interface | module | bom
+item    := use | part | interface | netclass | module | bom
 use     := "use" seg ("::" seg)* ("::" "*" | "::" "{" name ("," name)* "}")? ("as" IDENT)? ";"
            // name := seg ("as" IDENT)?     seg := IDENT | STRING
 part    := "part" IDENT "=" ("kicad" STRING | path) "{" pbody* "}"
-pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ":" Dir ";"     // PTOK: ident, number or string
-         | "pins" PTOK ("," PTOK)* ":" Dir ";"
-         | "alias" PTOK ("," PTOK)* "=" PTOK (":" Dir)? ";"
-         | "dir" PTOK ("," PTOK)* ":" Dir ";"
-         | "iface" IDENT ("[" expr "]")? (":" path)? "=" igroup ";"
+pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ("@" vrange)? ":" Dir ";"   // PTOK: ident, number or string
+         | "pins" PTOK ("," PTOK)* ("@" vrange)? ":" Dir ";"
+         | "alias" PTOK ("," PTOK)* "=" PTOK ("@" vrange)? (":" Dir)? ";"
+         | "dir" PTOK ("," PTOK)* ("@" vrange (":" Dir)? | ":" Dir) ";"
+         | "domain" PTOK ":" PTOK ("," PTOK)* ";"
+         | "swappable" "(" PTOK ("," PTOK)* ")" ";"
+         | "iface" IDENT ("[" expr "]")? spec* (":" path)? "=" igroup ";"
          | "ends" "=" "(" PTOK "," PTOK ")" ";"              // forward direction
          | ("polarized" | "fitted" | "bom") "=" ("true" | "false") ";"
          | IDENT "=" value ";"                              // a field
+vrange  := VOLTS (".." VOLTS)?                              // 0V, 3.3V, 3V3, 750mV, 5V..9V
+spec    := "@" (vrange | OHMS | path)                       // @ 3.3V, @ 90ohm, @ 50Ω, @ UsbSs (repeatable)
 igroup  := "(" ((PTOK | igroup) ,* | starget "=" (PTOK | igroup) ,*) ")"
 starget := IDENT ("." IDENT | "[" expr "]")*
-interface := "interface" IDENT "{" (IDENT ("[" expr "]")? (":" (Dir | path))? ";")* "}"
-module  := "module" IDENT "(" (port ",")* ")" "{" stmt* "}"
+interface := "interface" IDENT "{" (IDENT ("[" expr "]")? STRING? spec* (":" (Dir | path))? ";")* "}"
+netclass := "netclass" IDENT "{" (IDENT "=" value ";")* "}"
+module  := "module" IDENT "(" (port ",")* ")" ("ends" "(" IDENT "," IDENT ")")? "{" stmt* "}"
 port    := "const" IDENT ("=" scalar)?
-         | IDENT ("[" expr "]")? (":" path ("[" expr "]")?)?
-stmt    := "net" (IDENT ("[" expr "]")? STRING?) ,+ (":" path ("[" expr "]")?)? ";"
+         | IDENT ("[" expr "]")? spec* (":" path ("[" expr "]")?)?
+stmt    := "net" (IDENT ("[" expr "]")? STRING? spec*) ,+ (":" path ("[" expr "]")?)? ";"
          | "nc" node ("," node)* ";"
          | IDENT ("[" expr "]")? "=" call ";"               // instance or component/module array
          | chain ";"
@@ -42,10 +47,11 @@ expr    := expr ("+" | "-" | "*" | "/" | "%") expr | "-" expr | atom
 atom    := INT | IDENT | "(" expr ")"
 ```
 
-`bom { Part(value)? { field = value; ...; fitted = true|false; bom = true|false; } ... }` is accepted
+`bom { Part(value?, field = val, ...)? { field = value; ...; fitted = true|false; bom = true|false; } ... }` is accepted
 both in the dedicated BOM file (`bom.weft`, which holds only `use` and `bom`) and inside `.weft`
 source files (scoped to components instantiated by modules in that file and its callees; outer
-`bom.weft` > caller `.weft` > callee `.weft` overrides field by field).
+`bom.weft` > caller `.weft` > callee `.weft` overrides field by field). Head selectors (`field = val`
+inside `Part(...)`) match only components setting that field in source and outrank plain `Part(value)`.
 Fields are text; `fitted` (`fitted = false`: DNP, `dnp yes` + `in_bom no`) and `bom` (`bom = false`:
 bare PCB copper features, `dnp no` + `in_bom no`, omitted from BOM exports) are booleans; both
 exempt from `[bom] required` except `footprint`.
@@ -67,8 +73,9 @@ the same name are an error only when that name is used (qualify or import explic
 - `part Y = X { field = v; alias ...; dir ...; iface ...; }` — refinement of **one** base. May
   set/add fields, declare `alias` names (with optional `: Dir`), override existing pin directions
   with `dir P1, P2 : Dir;`, set `fitted`/`bom` defaults, and add `iface` groupings.
-  (`kicad2weft` automatically unpacks unambiguous `/`-separated multifunction pin names into
-  `alias` lines in converted libraries, documenting collisions in comments.) **Cannot add physical
+  (`kicad2weft` automatically unpacks unambiguous `/`-separated multifunction pin names, active-low
+  `~{CS}`/`RAS#` → `CS_N`/`RAS_N`, subscript `IO_{0}` → `IO0`, and diff `TX1+`/`TX1-` → `TX1_P`/`TX1_N`
+  into `alias` lines in converted libraries, documenting collisions in comments.) **Cannot add physical
   pins** ("a composition cannot add pins") and **`A + B` is not implemented**.
 - Fields are free-form text (`prefix`, `value`, `footprint`, `datasheet`, any name).
   A refinement may introduce a new field; instances can then set it by name.
@@ -94,10 +101,23 @@ the same name are an error only when that name is used (qualify or import explic
   `.n` across `DiffPair[N]` to `net[N]`.
 
 ### interface
-A named ordered group of signals, signal arrays, and nested sub-interfaces:
-`interface Lane { dq[8]: Io; dqs[2]: DiffPair; }`. Circular nesting is rejected.
-Directions are documentation only (not checked). `std::iface` provides `DiffPair, I2c(scl,sda),
-Uart(tx,rx), Spi(sck,mosi,miso,cs), Swd(swdio,swclk), Usb2(dp,dm)`.
+A named ordered group of signals, signal arrays, and nested sub-interfaces, with optional KiCad
+export labels per signal: `interface Rails { v3v3 "+3.3V"; dq[8]: Io; dqs[2]: DiffPair; }`.
+Circular nesting is rejected. Directions are documentation only (not checked). `std::iface` provides
+`DiffPair, I2c(scl,sda), Uart(tx,rx), Spi(sck,mosi,miso,cs), Swd(swdio,swclk), Usb2(dp,dm)`.
+
+### netclass & layout directives
+- `netclass Name { ... }`: physical routing class with fields `impedance`, `diff_impedance` (Ohms: `50ohm`, `90Ω`),
+  `skew` (`0.15mm` or `5ps`), `width`, `min_width`, `diff_gap`, `clearance`, `via_diameter`, `via_drill` (`mm`/`um`/`mil`),
+  `max_vias` (int), `route` (`trace` or `plane`), `return_vias` (`true`/`false`), `layers` (`"outer"`, `"inner"`, `"F.Cu"`).
+- Attach physical specs with repeatable `@`: `net v3v3 "+3.3V" @ 3.3V @ PowerPlane;`, `net usb2 @ 90ohm : DiffPair;`, `ss_tx @ UsbSs : DiffPair;`.
+- Built-in module directives:
+  - `near(subject, target, [max_mm]);` (plus inline `C(100nF, near = 2.5mm)` pad-exact in chains, `near = u`, `near = false`).
+  - `match(signals..., [tol = 1.2mm | 10ps], [name = "..."]);`: length/delay match group; 2D `Array(N, Array(..))` arguments (such as `dq.chunks(8)`) broadcast into `N` groups, and inline 2-pin series passives form XNets automatically.
+  - `keep_away(aggressor, victim, gap_mm);`: pairwise clearance / crosstalk repulsion (rejects shorted aggressor/victim).
+  - `flow(stage1, stage2, ..., [name = "..."]);`: ordered flow-through component chain.
+  - `kelvin(sense_pin, target);`: separate sense branch.
+  - `swappable(pins_or_diffpairs..., [name = "..."]);` (and `swappable(a, b);` / `swappable(p1, p2);` in `part`): autorouter pin/pack/polarity swap groups, checked against `PowerIn`/`PowerOut` and `domain` voltage compatibility.
 
 ### module
 `module M(a, bus[8], ck[2]: DiffPair, u: Part, const r_top, const r_bot = 10k) { ... }`.
@@ -110,9 +130,10 @@ The top module is the one called `Root`, in the source file only (`Root` cannot 
 parameters without defaults): its ports become hierarchical labels (`<port>_<signal>`, e.g.
 `dq_0`, `ck_0_p`). A module no entry point reaches is dead code: warned, with the line of its definition.
 
-Instantiation: `M(a, b)` or `inst = M(port = a, ...)`; positional or by port name, every port
-must be connected exactly once. A module instantiated several times is fine; its components
-are reported once in diagnostics. Modules cannot appear inside a chain.
+Instantiation: standalone (`M(a, b)`, `inst = M(port = a, ...)`, `N * M(a, b)`) or inline in a `--`
+chain when the module declares `ends(a, b)` (or the call writes `M(...)[a, b]`): the chain supplies
+the two end ports (scalar or matched-type bundles), and the remaining ports/`const` params are passed
+in `M(...)`. Every port must be connected exactly once.
 
 ## Statements and chains
 
@@ -169,10 +190,16 @@ Errors:
 - pin-direction rules per net: two push-pull outputs (`Out`, `PowerOut`), or one against an
   open-drain/emitter (`Od`, `Oe`); a pin typed `Nc` that is connected; a net with only inputs
   (`In`, `PowerIn`) that does not reach a port of the top module. `Unspecified`/`Free` unchecked.
+- voltage, domain, and passive rating rules:
+  - shorted rails with conflicting `@` operating voltages (`net`, `interface` signal, or top port);
+  - rail voltage outside a submodule port's `@ min..max` or a part pin's `@ min..max`;
+  - IC `domain <supply> : <pins/ifaces>;` mismatch across connected pins or direct rail strap outside `[0V, V_dom]`
+    (input/open-drain pins with an explicit `@ min..max` override accept drivers inside that window);
+  - fitted 2-pin components whose `voltage` field (from source or `bom`) is below worst-case `|Va - Vb|` across two tagged rails.
 - bom.weft: unknown name, not a part, `value` as a field, two equally specific entries.
 
 Warnings: component missing a `[bom] required` field (an unfitted one, `fitted = false`, only
-needs `footprint`); BOM entry applying to nothing; `weft.lock`
+needs `footprint`); 2-pin `voltage` exceeding `[erc] voltage_derating` (when `< 1.0`); BOM entry applying to nothing; `weft.lock`
 additions/removals (designator changes).
 
 If a check is wrong for a real design, do not hack the netlist: fix the symbol's pin type via a
@@ -202,6 +229,9 @@ Buck = "../board/dcdc.kicad_sch"
 file = "bom.weft"
 required = ["footprint", "LCSC"]
 out = "x.bom.csv"
+[erc]
+voltage_derating = 0.8                   # optional (0.0 < d <= 1.0, default 1.0)
+layout_hints = "warn"                    # "off" | "warn" (default) | "error"
 [[test]]                                 # `weft test`
 name = "matches-reference"
 reference = "ref.kicad_sch"
@@ -213,6 +243,7 @@ reference = "ref.kicad_sch"
 ```
 weft new NAME | build [FILE -o OUT [-s SYM]... [--top M]] | check [FILE] | ir [FILE]
 weft bom [-o OUT.csv] [--format generic|jlcpcb]      # error if a required field is missing
+weft layout [-o OUT] [--format dru|krt] [FILE]       # .kicad_dru or KiCadRoutingTools JSON
 weft test | diff A B [--names] [--strict-pins] [--strict-lib] [--no-footprint]
 weft import SCH.kicad_sch | LIB:SYM... [-s LIB.kicad_sym] [-o FILE.weft]
 weft lib sync [LIB...] | lib path | lsp
@@ -223,7 +254,7 @@ scripts and build outputs (`target/<name>-<fingerprint>/`).
 ## Not implemented (in the draft spec only)
 
 `A + B` composition, field types / `?` optional / ranges / tolerances, `||` parallel,
-modules or 3+-pin parts in chains, `for`/`if` control flow (use vectorial combinators and module broadcasting instead), `pub`, `net N "name" : power(..)`, `die/package`,
+3+-pin parts in chains, `for`/`if` control flow (use vectorial combinators and module broadcasting instead), `pub`, `net N "name" : power(..)`, `die/package`,
 `periph` / pinmux / `@` maps, `~?` and `.bonded`, interface roles/topologies/`require`,
-voltage and rating checks, `board { }`, `weft!` Rust macro, per-instance DNP (variants). If a design needs one
+`board { }`, `weft!` Rust macro. If a design needs one
 of these, say so and propose the language change instead of working around it.

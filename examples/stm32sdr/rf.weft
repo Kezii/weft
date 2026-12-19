@@ -13,8 +13,11 @@ use std::iface::Uart;
 
 
 part Stm32wl33 = STM32WL33CCV6 {
+  dir VDD_1, VDD2, VDDRF, VDDSD @ 1.7V..3.6V : PowerIn;
+  dir EXTGND, VSSSD, EP @ 0V : PowerIn;
   iface swd : Swd = (swdio = PB1, swclk = PB2);
   iface uart : Uart = (tx = PA9, rx = PA8);
+  domain VDD_1 : swd, uart, PA2, PA11, PA13, PA15;
 }
 
 // U.FL receptacle: pin 1 signal, 2 and 3 ground.
@@ -39,11 +42,11 @@ module SwdPads(swd: Swd, v3v3, gnd) {
 // RX path to the SMA (J2, not fitted in the reference; U.FL on the RX pin
 // is the fitted path).
 module RxMatch(rx, gnd) {
-  net RX_NA, RX_NB, ANT;
-  rx -- L15n(15nH) -- 2 * L10n(10nH) -- RX_NA;
-  RX_NA -- 2 * L15n(15nH) -- L68n(68nH) -- gnd;
-  RX_NA -- C6p8() -- RX_NB -- [C3p() -- gnd] -- L15n(15nH) -- ANT;
+  net RX_NA, RX_NB, ANT @ 50ohm;
   sma = Conn_Coaxial();
+  rx -- L15n(15nH, near = 2.0mm) -- 2 * L10n(10nH, near = sma) -- RX_NA;
+  RX_NA -- 2 * L15n(15nH, near = sma) -- L68n(68nH, near = sma) -- gnd;
+  RX_NA -- C6p8(near = sma) -- RX_NB -- [C3p(near = sma) -- gnd] -- L15n(15nH, near = sma) -- ANT;
   sma.In ~ ANT;
   sma.Ext ~ gnd;
 }
@@ -52,8 +55,8 @@ module RadioCore(u: Stm32wl33, v3v3, gnd, clk_in) {
   v3v3 ~ u.VDD_1 ~ u.VDD2 ~ u.VDDRF ~ u.VDDSD ~ u.VFBSD;
   gnd ~ u.EXTGND ~ u.VSSSD ~ u.EP;
   nc u.VLXSD;                          // SMPS not used
-  v3v3 -- 4 * [C(100nF) -- gnd] -- C(10uF) -- gnd;
-  u.VCAP -- [C(100nF) -- gnd] -- C(10uF) -- gnd;
+  v3v3 -- 4 * [C(100nF, near = u) -- gnd] -- C(10uF, near = u) -- gnd;
+  u.VCAP -- [C(100nF, near = 2.0mm) -- gnd] -- C(10uF, near = 3.0mm) -- gnd;
 
   // 48 MHz from the MCU into OSCIN (bypass), through a 330/200 divider.
   clk_in -- R330() -- u.OSCIN -- R200() -- gnd;

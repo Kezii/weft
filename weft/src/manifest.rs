@@ -56,7 +56,37 @@ pub struct Manifest {
     #[serde(default)]
     pub bom: Bom,
     #[serde(default)]
+    pub erc: Erc,
+    #[serde(default)]
     pub test: Vec<Test>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HintLevel {
+    Off,
+    #[default]
+    Warn,
+    Error,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Erc {
+    #[serde(default = "default_voltage_derating")]
+    pub voltage_derating: f64,
+    #[serde(default)]
+    pub layout_hints: HintLevel,
+}
+
+impl Default for Erc {
+    fn default() -> Self {
+        Erc { voltage_derating: default_voltage_derating(), layout_hints: HintLevel::Warn }
+    }
+}
+
+fn default_voltage_derating() -> f64 {
+    1.0
 }
 
 #[derive(Deserialize)]
@@ -143,6 +173,13 @@ impl Project {
         };
         let text = std::fs::read_to_string(&path).map_err(|e| Error::bare(format!("{}: {e}", path.display())))?;
         let m: Manifest = toml::from_str(&text).map_err(|e| Error::bare(format!("{}: {e}", path.display())))?;
+        if !(0.0 < m.erc.voltage_derating && m.erc.voltage_derating <= 1.0) {
+            return Err(Error::bare(format!(
+                "{}: `[erc] voltage_derating` must be in (0.0, 1.0], got {}",
+                path.display(),
+                m.erc.voltage_derating
+            )));
+        }
         let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
         Ok(Project { root, m })
     }

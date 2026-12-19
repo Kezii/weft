@@ -10,55 +10,62 @@ use kicad::Power_Protection::TPD4E05U06DQA;
 use kicad::easyeda2kicad::HD3SS3220RNHR;
 use std::iface::{DiffPair, I2c};
 
+netclass UsbSs {
+  diff_impedance = 90ohm;
+  skew           = 0.15mm;
+  max_vias       = 2;
+  return_vias    = true;
+}
+
 part Smf5v0a = D_TVS { value = "SMF5.0A"; }
 
 part UsbC = USB_C_Receptacle {
-  iface usb2 : DiffPair = ("D+", "D-");
-  iface tx1  : DiffPair = ("TX1+", "TX1-");
-  iface rx1  : DiffPair = ("RX1+", "RX1-");
-  iface tx2  : DiffPair = ("TX2+", "TX2-");
-  iface rx2  : DiffPair = ("RX2+", "RX2-");
+  iface usb2 @ 90ohm : DiffPair = (D_P, D_N);
+  iface tx1  @ UsbSs : DiffPair = (TX1_P, TX1_N);
+  iface rx1  @ UsbSs : DiffPair = (RX1_P, RX1_N);
+  iface tx2  @ UsbSs : DiffPair = (TX2_P, TX2_N);
+  iface rx2  @ UsbSs : DiffPair = (RX2_P, RX2_N);
 }
 
 // Two protected lines per pair, flow-through.
 part Tpd4e05 = TPD4E05U06DQA {
   value = "TPD4E05U06";
-  iface ch1 : DiffPair = ("D1+", "D1-");
-  iface ch2 : DiffPair = ("D2+", "D2-");
+  iface ch1[2] = (D1_P, D1_N);
+  iface ch2[2] = (D2_P, D2_N);
 }
 
 part Hd3ss3220 = HD3SS3220RNHR {
-  iface tx1     : DiffPair = (TX1p, TX1n);
-  iface rx1     : DiffPair = (RX1p, RX1n);
-  iface tx2     : DiffPair = (TX2p, TX2n);
-  iface rx2     : DiffPair = (RX2p, RX2n);
-  iface host_tx : DiffPair = (TXp, TXn);
-  iface host_rx : DiffPair = (RXp, RXn);
-  iface i2c     : I2c      = (scl = SCL, sda = SDA);
+  iface tx1     @ UsbSs : DiffPair = (TX1p, TX1n);
+  iface rx1     @ UsbSs : DiffPair = (RX1p, RX1n);
+  iface tx2     @ UsbSs : DiffPair = (TX2p, TX2n);
+  iface rx2     @ UsbSs : DiffPair = (RX2p, RX2n);
+  iface host_tx @ UsbSs : DiffPair = (TXp, TXn);
+  iface host_rx @ UsbSs : DiffPair = (RXp, RXn);
+  iface i2c             : I2c      = (scl = SCL, sda = SDA);
 }
 
-module Esd2Pairs(x: DiffPair, y: DiffPair, gnd) {
+module Esd2Pairs(x[2], y[2], gnd) {
   u = Tpd4e05();
   u.ch1 ~ x;
   u.ch2 ~ y;
   u.GND ~ gnd;
   // flow-through: each NC pad across from an IO pad carries its net, so the
   // trace runs under the chip. By pad number: the four pads are all named NC.
-  u["D1+"] ~ u.10;
-  u["D1-"] ~ u.9;
-  u["D2+"] ~ u.7;
-  u["D2-"] ~ u.6;
+  u.D1_P ~ u.10;
+  u.D1_N ~ u.9;
+  u.D2_P ~ u.7;
+  u.D2_N ~ u.6;
 }
 
-module AcCouple(a: DiffPair, b: DiffPair) {
-  a -- C(100nF) -- b;
+module AcCouple(a: DiffPair, b: DiffPair) ends(a, b) {
+  a -- C(100nF, near = 3.0mm) -- b;
 }
 
 // Supplies, straps, pull-ups (I2C at 3.3 V, like the MCU side).
 module Hd3ss3220Config(u: Hd3ss3220, vbus, v3v3, gnd) {
   u.VDD5 ~ vbus;
   u.VCC33 ~ v3v3;
-  v3v3 -- C(100nF) -- gnd;
+  v3v3 -- C(100nF, near = u.VCC33) -- gnd;
 
   gnd ~ u.GND ~ u.EP ~ u.ENn_MUX ~ u.ENn_CC ~ u.PORT;
   gnd -- SolderJumper_2_Bridged() -- u.ADDR;   // bridged: I2C mode; cut: GPIO mode
@@ -81,7 +88,7 @@ module UsbCPort(VBUS, V3V3, GND, usb2: DiffPair, host_tx: DiffPair, host_rx: Dif
 
   j.VBUS ~ VBUS;
   GND ~ j.GND ~ j.SHIELD;
-  VBUS -- [Smf5v0a() -- GND] -- [C(100nF) -- GND] -- R(910k) -- mux.VBUS_DET;
+  VBUS -- [Smf5v0a(near = j) -- GND] -- [C(100nF, near = j.VBUS) -- GND] -- R(910k) -- mux.VBUS_DET;
   nc j.SBU1, j.SBU2;
 
   // CC and USB 2 (straight to the MCU)
@@ -92,13 +99,13 @@ module UsbCPort(VBUS, V3V3, GND, usb2: DiffPair, host_tx: DiffPair, host_rx: Dif
   // SuperSpeed, connector side: ESD, TX AC-coupled. The ESD pads follow the
   // layout: the second chip takes the lane-2 pairs N line first.
   Esd2Pairs(j.rx1, j.tx1, GND);
-  Esd2Pairs((j["RX2-"], j["RX2+"]), (j["TX2-"], j["TX2+"]), GND);
-  AcCouple(mux.tx1, j.tx1);
-  AcCouple(mux.tx2, j.tx2);
+  Esd2Pairs((j.RX2_N, j.RX2_P), (j.TX2_N, j.TX2_P), GND);
+  (mux.tx1, mux.tx2) -- AcCouple() -- (j.tx1, j.tx2);
   j.rx1 ~ mux.rx1;
   j.rx2 ~ mux.rx2;
 
   // SuperSpeed, host side
   mux.host_tx ~ host_tx;
   mux.host_rx ~ host_rx;
+  swappable(host_tx, host_rx);
 }

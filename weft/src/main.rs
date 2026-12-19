@@ -21,6 +21,9 @@ USAGE
                                    field [bom] required asks for is an error.
                                    jlcpcb: Comment,Designator,Footprint,LCSC Part #
                                    (the LCSC field), default <name>.jlcpcb.csv
+  weft layout [-o OUT] [--format dru|krt] [FILE.weft]
+                                   export KiCad DRC rules (.kicad_dru) or
+                                   autorouter/floorplan intent (KiCadRoutingTools JSON)
   weft ir [FILE.weft]              print the intermediate representation (JSON)
   weft test                        project tests: netlist equal to a reference schematic
   weft diff A B [--names] [--strict-pins] [--no-footprint]
@@ -141,9 +144,11 @@ fn compile_and_report(file: &Path, top: Option<&str>, opts: &Options, locked: bo
     Ok(d)
 }
 
-/// .weft -> IR -> .kicad_sch -> .net
-fn build(b: &Build) -> Result<(), Error> {
-    let ir = compile_and_report(&b.src, b.top.as_deref(), &b.opts, b.locked)?.to_json();
+/// .weft -> IR -> .kicad_sch -> .net (+ .kicad_dru when DRC rules are declared)
+fn build(b: &Build) -> Result<Option<PathBuf>, Error> {
+    let d = compile_and_report(&b.src, b.top.as_deref(), &b.opts, b.locked)?;
+    let emit_dru = !b.sheet && d.layout.has_dru_rules();
+    let ir = d.to_json();
     mkdir(b.work)?;
     if let Some(d) = b.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         mkdir(d)?;
@@ -163,9 +168,18 @@ fn build(b: &Build) -> Result<(), Error> {
         return Err(Error::bare("schematic generation failed"));
     }
     if b.sheet {
-        return Ok(()); // unannotated: a netlist means nothing before KiCad numbers it
+        return Ok(None); // unannotated: a netlist means nothing before KiCad numbers it
     }
-    home::export_net(&b.out, &b.work.join(format!("{stem}.net")))
+    home::export_net(&b.out, &b.work.join(format!("{stem}.net")))?;
+    if emit_dru {
+        let dru_out = b.out.with_extension("kicad_dru");
+        let la = vec![ir_path.display().to_string(), "--format".into(), "dru".into(), "-o".into(), dru_out.display().to_string()];
+        if !home::python("ir2layout.py", &la)? {
+            return Err(Error::bare("layout rule generation (.kicad_dru) failed"));
+        }
+        return Ok(Some(dru_out));
+    }
+    Ok(None)
 }
 
 /// .kicad_sch -> .net (exported into `dir`); a .net is returned as is.
@@ -207,6 +221,8 @@ fn project_opts(p: &Project, write: bool) -> Result<Options, Error> {
         bom: Some(bom),
         lock: Some(lock),
         entries: Some(entries),
+        voltage_derating: p.m.erc.voltage_derating,
+        layout_hints: p.m.erc.layout_hints,
         ..Default::default()
     })
 }
@@ -272,7 +288,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                     }
                     let out = PathBuf::from(out.ok_or_else(|| Error::bare("weft build FILE.weft: missing -o OUT.kicad_sch"))?);
                     let work = home::home().join("target").join("standalone");
-                    build(&Build {
+                    let dru = build(&Build {
                         src: PathBuf::from(src),
                         top,
                         opts: Options::default(),
@@ -283,6 +299,9 @@ fn run(mut args: Args) -> Result<bool, Error> {
                         work: &work,
                     })?;
                     println!("   wrote {}", out.display());
+                    if let Some(dp) = dru {
+                        println!("   wrote {}", dp.display());
+                    }
                 }
                 None => {
                     args.done()?;
@@ -299,7 +318,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                     }
                     if built {
                         let out = out.map(PathBuf::from).unwrap_or_else(|| p.out());
-                        build(&Build {
+                        let dru = build(&Build {
                             src: p.path(&p.m.package.source),
                             top: top.clone(),
                             // `--top` builds a single submodule: never overwrite
@@ -312,6 +331,9 @@ fn run(mut args: Args) -> Result<bool, Error> {
                             work: &target,
                         })?;
                         println!("   wrote {}", out.display());
+                        if let Some(dp) = dru {
+                            println!("   wrote {}", dp.display());
+                        }
                     }
                     let sheets = if top.is_none() { p.sheets() } else { Vec::new() };
                     // with [sheets] only, the first sheet reports the dead modules
@@ -384,6 +406,50 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 }
             }
             println!("   ok {}", src.display());
+        }
+
+        "layout" => {
+            let out = args.opt("-o")?;
+            let format = args.opt("--format")?;
+            let top = args.opt("--top")?;
+            let fmt = match format.as_deref() {
+                None | Some("dru") => "dru",
+                Some("krt") => "krt",
+                Some(f) => return Err(Error::bare(format!("unknown layout format `{f}` (dru, krt)"))),
+            };
+            let (src, work, default_out, opts) = match args.pos() {
+                Some(s) => {
+                    let sp = PathBuf::from(&s);
+                    let stem = sp.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                    let w = home::home().join("target").join("standalone");
+                    let def_out = if fmt == "dru" { w.join(format!("{stem}.kicad_dru")) } else { w.join("krt") };
+                    (sp, w, def_out, Options::default())
+                }
+                None => {
+                    let p = Project::find()?;
+                    if !p.builds_top() && top.is_none() {
+                        return Err(Error::bare(
+                            "with [sheets] only, pass `--top MODULE` to export layout rules for a specific sheet module",
+                        ));
+                    }
+                    let opts = project_opts(&p, false)?;
+                    let w = p.target();
+                    let def_out = if fmt == "dru" { w.join(format!("{}.kicad_dru", p.m.package.name)) } else { w.join("krt") };
+                    (p.path(&p.m.package.source), w, def_out, opts)
+                }
+            };
+            args.done()?;
+            let d = compile_and_report(&src, top.as_deref(), &opts, false)?;
+            mkdir(&work)?;
+            let stem = src.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let ir_path = work.join(format!("{stem}.layout.ir.json"));
+            write(&ir_path, &d.to_json())?;
+            let out_path = out.map(PathBuf::from).unwrap_or(default_out);
+            let la = vec![ir_path.display().to_string(), "--format".into(), fmt.into(), "-o".into(), out_path.display().to_string()];
+            if !home::python("ir2layout.py", &la)? {
+                return Err(Error::bare("layout export failed"));
+            }
+            println!("   wrote {}", out_path.display());
         }
 
         "bom" => {

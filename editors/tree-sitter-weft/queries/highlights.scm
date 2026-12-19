@@ -2,9 +2,9 @@
 ; their prefix when a theme lacks them). Patterns do not overlap, so the
 ; result does not depend on the editor's precedence rules.
 
-["use" "as" "part" "kicad" "pin" "pins" "alias" "dir" "iface" "interface" "module" "const" "net" "nc" "bom"] @keyword
+["use" "as" "part" "kicad" "pin" "pins" "alias" "dir" "domain" "swappable" "iface" "interface" "netclass" "module" "const" "ends" "net" "nc" "bom"] @keyword
 
-["--" "~" ".." "..=" "+" "-" "*" "/" "%"] @operator
+["--" "~" "@" ".." "..=" "+" "-" "*" "/" "%"] @operator
 (glob) @operator
 ["=" ":" "::" "."] @punctuation.delimiter
 ["," ";"] @punctuation.delimiter
@@ -25,10 +25,15 @@
 (part_definition name: (identifier) @type)
 (part_definition base: (path (identifier) @type .))
 (interface_definition name: (identifier) @type)
+(netclass_definition name: (identifier) @type)
+(net_spec class: (path (identifier) @type .))
 (module_definition name: (identifier) @function)
 (port name: (identifier) @variable.parameter)
+(module_ends left: (identifier) @variable.parameter)
+(module_ends right: (identifier) @variable.parameter)
 (port type: (path (identifier) @type .))
 (bom_entry part: (path (identifier) @type .))
+(bom_selector name: (identifier) @property)
 
 ; part and interface bodies
 (direction) @constant

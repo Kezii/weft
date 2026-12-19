@@ -20,48 +20,101 @@ pub struct Place {
 
 pub(crate) fn module_signature(m: &ModuleDef) -> String {
     let ports: Vec<String> = m.ports.iter().map(|p| p.display()).collect();
-    format!("module {}({})", m.name, ports.join(", "))
+    match &m.ends {
+        Some(e) => format!("module {}({}) ends({}, {})", m.name, ports.join(", "), e.left, e.right),
+        None => format!("module {}({})", m.name, ports.join(", ")),
+    }
 }
 
 pub fn hover(ctx: &Ctx) -> Option<String> {
     let items = parse(ctx.path, ctx.text);
     let o = name_at(&items, ctx.text, ctx.line, ctx.col)?;
-    with_defs_at(ctx, true, |defs, files, fi| match resolve(&o, defs, files, fi)? {
-        Target::File(f) => Some(format!("namespace `{}`: {} definitions", defs.file_label(f), defs.items_of(f).len())),
-        Target::Member(l, segs, name, base) => {
-            let mut locals = BTreeMap::new();
-            locals.insert(base.clone(), l);
-            let mut all = vec![base];
-            all.extend(segs);
-            describe_member(defs, files, &locals, &all, &name)
+    with_defs_at(ctx, true, |defs, files, fi| {
+        if let Role::Path(p, 0, Some(_)) = o.role
+            && p.len() == 1
+            && !p.names[0].quoted
+            && defs.lookup(fi, p).is_none()
+            && let Some(doc) = layout_builtin_hover(&p[0])
+        {
+            return Some(doc.to_string());
         }
-        Target::Local(word, m, l) => {
-            let port = m.ports.iter().any(|p| p.name == word);
-            let what = match l {
-                Local::Net => "net".to_string(),
-                Local::Bundle(sh) => format!("`{}` bundle", defs.shape_name(&sh)),
-                Local::Comp(p) => return Some(format!("`{word}`: {}", describe(defs, &p, Kind::Part))),
-                Local::CompArray(p, n) => return Some(format!("`{word}[{n}]`: array of {n}× {}", describe(defs, &p, Kind::Part))),
-                Local::Mod(mid) => format!("instance of {}", module_signature(defs.module(&mid)?)),
-                Local::ModArray(mid, n) => format!("{n}× array of {}", module_signature(defs.module(&mid)?)),
-                Local::Val(None) => return Some(format!("`{word}`: `const` parameter")),
-                Local::Val(Some(d)) => return Some(format!("`{word}`: `const` parameter (default `{d}`)")),
-            };
-            Some(format!("`{word}`: {}{what}", if port { "port, " } else { "" }))
-        }
-        Target::Def(id, k) => {
-            let mut text = describe(defs, &id, k);
-            if let Role::Path(p, i, Some(call)) = o.role
-                && k == Kind::Part
-                && i + 1 == p.len()
-                && let Some(row) = bom_fields(ctx, call)
-            {
-                text.push_str(&row);
+        match resolve(&o, defs, files, fi)? {
+            Target::File(f) => Some(format!("namespace `{}`: {} definitions", defs.file_label(f), defs.items_of(f).len())),
+            Target::Member(l, segs, name, base) => {
+                let mut locals = BTreeMap::new();
+                locals.insert(base.clone(), l);
+                let mut all = vec![base];
+                all.extend(segs);
+                describe_member(defs, files, &locals, &all, &name)
             }
-            Some(text)
+            Target::Local(word, m, l) => {
+                let port_def = m.ports.iter().find(|p| p.name == word);
+                let port = port_def.is_some();
+                let spec_note = port_def
+                    .and_then(|p| match &p.kind {
+                        crate::ast::PortKind::Port { spec: Some(sp), .. } if !sp.is_empty() => Some(sp.display_suffix().trim().to_string()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        m.body.iter().find_map(|st| match st {
+                            crate::ast::Stmt::Net { decls, .. } => decls
+                                .iter()
+                                .find(|d| d.name == word && !d.spec.is_empty())
+                                .map(|d| d.spec.display_suffix().trim().to_string()),
+                            _ => None,
+                        })
+                    });
+                let what = match l {
+                    Local::Net => "net".to_string(),
+                    Local::Bundle(sh) => format!("`{}` bundle", defs.shape_name(&sh)),
+                    Local::Comp(p) => return Some(format!("`{word}`: {}", describe(defs, &p, Kind::Part))),
+                    Local::CompArray(p, n) => return Some(format!("`{word}[{n}]`: array of {n}× {}", describe(defs, &p, Kind::Part))),
+                    Local::Mod(mid) => format!("instance of {}", module_signature(defs.module(&mid)?)),
+                    Local::ModArray(mid, n) => format!("{n}× array of {}", module_signature(defs.module(&mid)?)),
+                    Local::Val(None) => return Some(format!("`{word}`: `const` parameter")),
+                    Local::Val(Some(d)) => return Some(format!("`{word}`: `const` parameter (default `{d}`)")),
+                };
+                let vs = spec_note.map_or_else(String::new, |v| format!(" (`{v}`)"));
+                Some(format!("`{word}`: {}{what}{vs}", if port { "port, " } else { "" }))
+            }
+            Target::Def(id, k) => {
+                let mut text = describe(defs, &id, k);
+                if let Role::Path(p, i, Some(call)) = o.role
+                    && k == Kind::Part
+                    && i + 1 == p.len()
+                    && let Some(row) = bom_fields(ctx, call)
+                {
+                    text.push_str(&row);
+                }
+                Some(text)
+            }
         }
     })
     .flatten()
+}
+
+fn layout_builtin_hover(name: &str) -> Option<&'static str> {
+    match name {
+        "near" => Some(
+            "```weft\nnear(subject, target, max = 3.0mm);\n```\nPlacement proximity constraint between components, pins, or module instances.",
+        ),
+        "match" => Some(
+            "```weft\nmatch(signals..., tol = 1.0mm, name = \"...\");\n```\nLength/delay matching across signals or XNets (broadcasts across 2D `.chunks(K)` groups).",
+        ),
+        "keep_away" => Some(
+            "```weft\nkeep_away(aggressor, victim, gap_mm);\n```\nPairwise copper clearance / crosstalk repulsion between nets or bundles.",
+        ),
+        "flow" => Some(
+            "```weft\nflow(stage1, stage2, ..., name = \"...\");\n```\nOrdered flow-through component chain (e.g. connector → ESD → mux).",
+        ),
+        "kelvin" => {
+            Some("```weft\nkelvin(sense_pin, target);\n```\nDedicated Kelvin sense routing from `sense_pin` to a load net or component.")
+        }
+        "swappable" => Some(
+            "```weft\nswappable(pins_or_diffpairs..., name = \"...\");\n```\nDeclares interchangeable IC pins (checked for voltage-domain safety) or `DiffPair` P/N polarity swap.",
+        ),
+        _ => None,
+    }
 }
 
 /// The fields a part call `Part(value, ...)` gets from the BOM file.
@@ -129,6 +182,36 @@ fn describe(defs: &Defs, id: &DefId, k: Kind) -> String {
                     })
                     .collect();
                 format!("```weft\ninterface {} {{ {} }}\n```\nin `{}`", i.name, fields.join(" "), defs.file_label(id.0))
+            })
+            .unwrap_or_default(),
+        Kind::Netclass => defs
+            .netclass(id)
+            .map(|nc| {
+                let mut props = Vec::new();
+                if let Some(z) = nc.impedance_ohm {
+                    props.push(format!("impedance = {z}ohm;"));
+                }
+                if let Some(z) = nc.diff_impedance_ohm {
+                    props.push(format!("diff_impedance = {z}ohm;"));
+                }
+                if let Some(s) = nc.skew_mm {
+                    props.push(format!("skew = {s}mm;"));
+                } else if let Some(s) = nc.skew_ps {
+                    props.push(format!("skew = {s}ps;"));
+                }
+                if let Some(w) = nc.width_mm {
+                    props.push(format!("width = {w}mm;"));
+                }
+                if let Some(c) = nc.clearance_mm {
+                    props.push(format!("clearance = {c}mm;"));
+                }
+                if let Some(r) = &nc.route {
+                    props.push(format!("route = {r};"));
+                }
+                if let Some(rv) = nc.return_vias {
+                    props.push(format!("return_vias = {rv};"));
+                }
+                format!("```weft\nnetclass {} {{ {} }}\n```\nin `{}`", nc.name, props.join(" "), defs.file_label(id.0))
             })
             .unwrap_or_default(),
     }

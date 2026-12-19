@@ -64,6 +64,8 @@ struct Entry<'a> {
     lineage: Vec<DefId>,
     /// `value_key` of the value, if any.
     value: Option<String>,
+    /// Required source-field preconditions `(field, value_key(val))` from `Part(..., field = val)`.
+    selectors: Vec<(String, String)>,
     e: &'a BomEntry,
     /// What it describes: its own fields, then those of the less specific
     /// entries that cover it (`C(100nF) { LCSC }` under `C { footprint }`
@@ -83,10 +85,14 @@ struct Entry<'a> {
 
 impl Entry<'_> {
     fn name(&self) -> String {
-        match &self.e.value {
-            Some(v) => format!("{}({v})", show(&self.e.part)),
-            None => show(&self.e.part),
+        let mut args = Vec::new();
+        if let Some(v) = &self.e.value {
+            args.push(v.clone());
         }
+        for (k, v) in &self.e.selectors {
+            args.push(format!("{k} = {v}"));
+        }
+        if args.is_empty() { show(&self.e.part) } else { format!("{}({})", show(&self.e.part), args.join(", ")) }
     }
 
     /// The first field that disagrees with `fields`.
@@ -98,8 +104,8 @@ impl Entry<'_> {
     }
 
     /// Specificity of the entry for a part whose chain puts its part at `depth`.
-    fn rank(&self, depth: usize) -> (usize, bool) {
-        (depth, self.value.is_some())
+    fn rank(&self, depth: usize) -> (usize, bool, usize) {
+        (depth, self.value.is_some(), self.selectors.len())
     }
 }
 
@@ -196,15 +202,23 @@ fn all_entries<'a>(defs: &Defs, files: &'a [SourceFile]) -> Result<(Vec<Entry<'a
                     Ok(part) => {
                         let def = defs.part(&part);
                         let lineage = def.as_ref().map(|p| p.lineage.clone()).unwrap_or_else(|| vec![part.clone()]);
-                        let fixed = def
-                            .map(|p| p.fields.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| k.clone()).collect())
-                            .unwrap_or_default();
-                        let fields = e.fields.iter().map(|(k, v)| (k.text.clone(), v.clone(), None)).collect();
+                        let fixed_pairs: Vec<(String, String)> =
+                            def.as_ref().map(|p| p.fields.iter().filter(|(_, v)| !v.is_empty()).cloned().collect()).unwrap_or_default();
+                        let fixed: Vec<String> = fixed_pairs.iter().map(|(k, _)| k.clone()).collect();
+                        let selectors: Vec<(String, String)> = e.selectors.iter().map(|(k, v)| (k.text.clone(), value_key(v))).collect();
+                        let mut fields: Vec<(String, String, Option<usize>)> =
+                            e.fields.iter().map(|(k, v)| (k.text.clone(), v.clone(), None)).collect();
+                        for (k, v) in &e.selectors {
+                            if !fields.iter().any(|(fk, ..)| fk == &k.text) && !fixed.contains(&k.text) {
+                                fields.push((k.text.clone(), v.clone(), None));
+                            }
+                        }
                         out.push(Entry {
                             file: fi,
                             part,
                             lineage,
                             value: e.value.as_deref().map(value_key),
+                            selectors,
                             e,
                             fields,
                             fixed,
@@ -221,12 +235,18 @@ fn all_entries<'a>(defs: &Defs, files: &'a [SourceFile]) -> Result<(Vec<Entry<'a
         // inherit from the entries in the SAME file that cover each one, most specific first
         for i in base..end {
             let own = out[i].rank(out[i].lineage.len() - 1);
-            let mut covers: Vec<((usize, bool), usize)> = (base..end)
+            let mut covers: Vec<((usize, bool, usize), usize)> = (base..end)
                 .filter_map(|j| {
                     let depth = out[i].lineage.iter().position(|l| *l == out[j].part)?;
-                    let fits = out[j].value.is_none() || out[j].value == out[i].value;
+                    let fits_val = out[j].value.is_none() || out[j].value == out[i].value;
+                    let fits_sel = out[j].selectors.iter().all(|(sk, sv)| out[i].selectors.iter().any(|(ik, iv)| ik == sk && iv == sv));
+                    let no_body_conflict = !out[j]
+                        .e
+                        .fields
+                        .iter()
+                        .any(|(jk, jv)| out[i].selectors.iter().any(|(ik, iv)| ik == &jk.text && value_key(jv) != *iv));
                     let rank = out[j].rank(depth);
-                    (fits && rank < own).then_some((rank, j))
+                    (fits_val && fits_sel && no_body_conflict && rank < own).then_some((rank, j))
                 })
                 .collect();
             covers.sort_by_key(|c| std::cmp::Reverse(c.0));
@@ -302,11 +322,37 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
                 tier_constraints.push(("footprint".into(), fp.to_string()));
             }
             // candidates in this file with their specificity
-            let mut cands: Vec<((usize, bool, usize), usize)> = Vec::new();
+            let mut cands: Vec<((usize, bool, usize, usize), usize)> = Vec::new();
             for &ei in &by_file[tier_fi] {
                 let e = &entries[ei];
                 let Some(depth) = c.lineage.iter().position(|l| *l == e.part) else { continue };
                 if e.value.as_ref().is_some_and(|v| *v != value) {
+                    continue;
+                }
+                let mut sel_ok = true;
+                for (sk, sv) in &e.selectors {
+                    match source.iter().find(|(fk, _)| fk == sk) {
+                        None => {
+                            sel_ok = false;
+                            break;
+                        }
+                        Some((_, have)) if value_key(have) != *sv => {
+                            let raw_theirs =
+                                e.e.selectors.iter().find(|(k, _)| k.text == *sk).map_or(sv.as_str(), |(_, v)| v.as_str()).to_string();
+                            rejected[ci].push(Rejected {
+                                entry: ei,
+                                field: sk.clone(),
+                                theirs: raw_theirs,
+                                ours: have.clone(),
+                                from: None,
+                            });
+                            sel_ok = false;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if !sel_ok {
                     continue;
                 }
                 if let Some(r) = e.conflict(&source) {
@@ -318,8 +364,8 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
                     continue;
                 }
                 let agree = e.fields.iter().filter(|(k, ..)| source.iter().any(|(f, _)| f == k)).count();
-                let (depth, valued) = e.rank(depth);
-                cands.push(((depth, valued, agree), ei));
+                let (depth, valued, nsel) = e.rank(depth);
+                cands.push(((depth, valued, nsel, agree), ei));
             }
             cands.sort_by_key(|a| std::cmp::Reverse(a.0));
             let mut tier_fields = tier_constraints;
@@ -414,10 +460,15 @@ pub fn apply(d: &mut Design, defs: &Defs, files: &[SourceFile], fi: Option<usize
                 format!("never applies: {} take a more specific entry", refs.join(" "))
             }
             Some((ci, r)) => why(r, &d.comps[ci].ref_),
-            None => match &e.e.value {
-                Some(v) => format!("no component is a `{}` with value `{v}`", show(&e.e.part)),
-                None => format!("no component is a `{}`", show(&e.e.part)),
-            },
+            None => {
+                if e.e.value.is_none() && e.e.selectors.is_empty() {
+                    format!("no component is a `{}`", show(&e.e.part))
+                } else if let (Some(v), true) = (&e.e.value, e.e.selectors.is_empty()) {
+                    format!("no component is a `{}` with value `{v}`", show(&e.e.part))
+                } else {
+                    format!("no component matches `{}`", e.name())
+                }
+            }
         };
         d.warnings.push(Error::at(&e.e.loc, msg));
     }
@@ -640,6 +691,7 @@ part C0805X = C0805 { }
         BomEntry {
             part: Path { segs: vec!["R".into()], names: Vec::new() },
             value: value.map(str::to_string),
+            selectors: Vec::new(),
             fields: Vec::new(),
             fitted: None,
             in_bom: None,
@@ -656,6 +708,7 @@ part C0805X = C0805 { }
             part: id.clone(),
             lineage: vec![id],
             value: e.value.as_deref().map(value_key),
+            selectors: Vec::new(),
             e,
             fields,
             fixed: Vec::new(),
@@ -1316,5 +1369,89 @@ bom {
         assert!(!jlc.contains("Hole") && !jlc.contains("F0603"), "Hole and DNP R(1k) omitted from JLCPCB: {jlc}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_selectors_disambiguate_voltage_and_tolerance() {
+        let d = compile_in(
+            concat!(
+                "  A -- C(100nF) -- B;\n",
+                "  A -- C(100nF, voltage = 50V) -- B;\n",
+                "  A -- R(100R) -- B;\n",
+                "  A -- R(100R, tol = \"0.1%\") -- B;\n",
+            ),
+            concat!(
+                "use t::{C, R};\n",
+                "bom {\n",
+                "  C                         { footprint = \"C_0402\"; }\n",
+                "  C(100nF)                  { LCSC = \"C1525\"; }\n",
+                "  C(100nF, voltage = 50V)   { LCSC = \"C307331\"; }\n",
+                "  R                         { footprint = \"R_0402\"; }\n",
+                "  R(100R)                   { LCSC = \"C_1PCT\"; }\n",
+                "  R(100R, tol = \"0.1%\")     { LCSC = \"C705627\"; }\n",
+                "}\n",
+            ),
+            &["footprint", "LCSC"],
+        )
+        .unwrap();
+        assert!(d.warnings.is_empty() && d.bom_missing.is_empty(), "warnings: {}", warnings(&d));
+        let lcscs: BTreeSet<&str> = d.comps.iter().filter_map(|c| c.field("LCSC")).collect();
+        assert_eq!(lcscs, BTreeSet::from(["C1525", "C307331", "C_1PCT", "C705627"]));
+        // Covering inheritance: C(100nF, voltage = 50V) inherited `C_0402` from `C`
+        assert!(d.comps.iter().filter(|c| c.part == "C").all(|c| c.field("footprint") == Some("C_0402")));
+    }
+
+    #[test]
+    fn post_bom_passive_voltage_rating_and_derating_erc() {
+        let bom_src = concat!(
+            "use t::C;\n",
+            "bom {\n",
+            "  C                         { footprint = \"C_0402\"; }\n",
+            "  C(100nF)                  { voltage = 16V; LCSC = \"C1525\"; }\n",
+            "  C(100nF, voltage = 50V)   { LCSC = \"C307331\"; }\n",
+            "}\n",
+        );
+
+        // 16V BOM capacitor placed across 5V..20V PD rail and 0V GND fails!
+        let bad = match compile_in(
+            "  net vsys @ 5V..20V, gnd @ 0V;\n  vsys -- C(100nF) -- gnd;\n  A -- C(100nF, voltage = 50V) -- B;\n",
+            bom_src,
+            &["footprint", "LCSC"],
+        ) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected passive voltage rating failure"),
+        };
+        assert!(bad.contains("up to `20V` across pins") && bad.contains("exceeds rated `voltage = 16V`"), "got: {bad}");
+
+        // 50V capacitor and unfitted 16V capacitor on 20V rail both pass!
+        let ok_d = compile_in(
+            "  net vsys @ 5V..20V, gnd @ 0V;\n  vsys -- C(100nF, voltage = 50V, near = false) -- gnd;\n  vsys -- C(100nF, fitted = false) -- gnd;\n  A -- C(100nF) -- B;\n",
+            bom_src,
+            &["footprint", "LCSC"],
+        )
+        .unwrap();
+        assert!(ok_d.warnings.is_empty(), "warnings: {}", warnings(&ok_d));
+
+        // Derating warning when `voltage_derating = 0.8` (15V across 16V cap > 12.8V limit)
+        static DERATE_N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("weft-bom-derate-{}-{}", std::process::id(), DERATE_N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("t.weft");
+        let bom_path = dir.join("bom.weft");
+        std::fs::write(
+            &main,
+            format!("{PARTS}module Root() {{\n  net v15 @ 15V, gnd @ 0V;\n  v15 -- C(100nF) -- gnd;\n  v15 -- C(100nF, voltage = 50V) -- gnd;\n}}\n"),
+        )
+        .unwrap();
+        std::fs::write(&bom_path, bom_src).unwrap();
+        let opts = Options {
+            bom: Some(Config { path: bom_path, required: vec!["footprint".into(), "LCSC".into()] }),
+            voltage_derating: 0.8,
+            ..Default::default()
+        };
+        let d_derate = compile::compile(&main, None, &opts).unwrap();
+        let w = warnings(&d_derate);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(w.contains("exceeds 80% derating of `voltage = 16V` (limit `12.8V`)"), "got: {w}");
     }
 }

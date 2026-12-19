@@ -220,6 +220,8 @@ impl Server {
             Some(p) => {
                 opts.libs = p.libs().unwrap_or_default();
                 opts.ref_base = p.m.package.ref_base;
+                opts.voltage_derating = p.m.erc.voltage_derating;
+                opts.layout_hints = p.m.erc.layout_hints;
                 let bom = p.bom();
                 opts.bom = Some(bom.clone());
                 let lock = p.path("weft.lock");

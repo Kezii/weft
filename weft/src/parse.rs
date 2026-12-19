@@ -11,19 +11,24 @@
 //! file    := item*
 //! item    := "use" upath ";"
 //!          | "part" IDENT "=" ("kicad" STRING | path) "{" pbody* "}"
-//!          | "interface" IDENT "{" (IDENT ("[" expr "]")? (":" path)? ";")* "}"
-//!          | "module" IDENT "(" (port ("," port)*)? ")" "{" stmt* "}"
+//!          | "interface" IDENT "{" (IDENT ("[" expr "]")? STRING? ("@" nspec)* (":" path)? ";")* "}"
+//!          | "module" IDENT "(" (port ("," port)*)? ")" ("ends" "(" IDENT "," IDENT ")")? "{" stmt* "}"
+//!          | "netclass" IDENT "{" (IDENT "=" value ";")* "}"
 //!          | "bom" "{" entry* "}"
-//! entry   := path ("(" value ")")? "{" (seg "=" value ";")* "}"
+//! entry   := path ("(" (value ("," seg "=" value)* | seg "=" value ("," seg "=" value)*) ")")? "{" (seg "=" value ";")* "}"
 //! upath   := seg ("::" seg)* ("::" "*" | "::" "{" uname ("," uname)* "}")? ("as" IDENT)?
 //! uname   := seg ("as" IDENT)?
 //! seg     := IDENT | STRING                 // kicad::"74xx"
 //! path    := seg ("::" seg)*                // Device::R
-//! pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ":" IDENT ";"
-//!          | "pins" PTOK ("," PTOK)* ":" IDENT ";"
-//!          | "alias" PTOK ("," PTOK)* "=" PTOK (":" IDENT)? ";"
-//!          | "dir" PTOK ("," PTOK)* ":" IDENT ";"
-//!          | "iface" IDENT ("[" expr "]")? (":" path)? "=" igroup ";"
+//! vrange  := VOLTS (".." VOLTS)?            // 3.3V, 0V, 5V..9V
+//! nspec   := vrange | OHMS | path           // 3.3V, 90ohm, UsbSs
+//! pbody   := "pin" PTOK "=" PTOK ("," PTOK)* ("@" vrange)? ":" IDENT ";"
+//!          | "pins" PTOK ("," PTOK)* ("@" vrange)? ":" IDENT ";"
+//!          | "alias" PTOK ("," PTOK)* "=" PTOK ("@" vrange)? (":" IDENT)? ";"
+//!          | "dir" PTOK ("," PTOK)* ("@" vrange (":" IDENT)? | ":" IDENT) ";"
+//!          | "domain" PTOK ":" PTOK ("," PTOK)* ";"
+//!          | "swappable" "(" PTOK ("," PTOK)* ")" ";"
+//!          | "iface" IDENT ("[" expr "]")? ("@" nspec)* (":" path)? "=" igroup ";"
 //!          | "ends" "=" "(" PTOK "," PTOK ")" ";"
 //!          | ("polarized" | "fitted" | "bom") "=" ("true" | "false") ";"
 //!          | IDENT "=" value ";"
@@ -31,8 +36,8 @@
 //! ival    := PTOK | igroup
 //! starget := IDENT ("." IDENT | "[" expr "]")*
 //! port    := "const" IDENT ("=" scalar)?
-//!          | IDENT ("[" expr "]")? (":" path ("[" expr "]")?)?
-//! stmt    := "net" IDENT ("[" expr "]")? STRING? ("," ...)* (":" path ("[" expr "]")?)? ";"
+//!          | IDENT ("[" expr "]")? ("@" nspec)* (":" path ("[" expr "]")?)?
+//! stmt    := "net" IDENT ("[" expr "]")? STRING? ("@" nspec)* ("," ...)* (":" path ("[" expr "]")?)? ";"
 //!          | "nc" node ("," node)* ";"
 //!          | IDENT ("[" expr "]")? "=" call ";"
 //!          | chain ";"
@@ -279,7 +284,7 @@ pub fn parse_file(src: &str, file: &str) -> Result<Vec<Item>> {
     if errs.is_empty() { Ok(items) } else { Err(Error::many(errs)) }
 }
 
-const ITEM_KWS: [&str; 5] = ["use", "part", "interface", "module", "bom"];
+const ITEM_KWS: [&str; 6] = ["use", "part", "interface", "module", "netclass", "bom"];
 
 /// Parses as much as it can: the items that parsed, and every error
 /// (lexical and syntactic). A broken item is left out; a broken statement or
@@ -394,6 +399,8 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
             pins: Vec::new(),
             aliases: Vec::new(),
             dirs: Vec::new(),
+            domains: Vec::new(),
+            swappables: Vec::new(),
             ifaces: Vec::new(),
             ends: None,
             polarized: None,
@@ -421,6 +428,17 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
                 let sloc = b.loc();
                 let s = b.expect_name()?;
                 let len = parse_opt_bracket_len(&mut b)?;
+                let export = if b.is_string_at(0) {
+                    let eloc = b.loc();
+                    let exp = b.expect_string()?;
+                    if exp.is_empty() {
+                        return Err(Error::at(&eloc, "signal export name cannot be empty"));
+                    }
+                    Some((exp, eloc))
+                } else {
+                    None
+                };
+                let spec = parse_net_spec(&mut b)?;
                 let ty = if b.is_punct(':') {
                     b.next();
                     Some(b.parse_path()?)
@@ -428,7 +446,7 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
                     None
                 };
                 b.expect_punct(';')?;
-                Ok(SignalDecl { name: s, len, ty, loc: sloc })
+                Ok(SignalDecl { name: s, len, export, spec, ty, loc: sloc })
             })();
             match r {
                 Ok(sig) => signals.push(sig),
@@ -460,6 +478,8 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
             } else {
                 let pname = p.expect_name()?;
                 let len = parse_opt_bracket_len(&mut p)?;
+                let spec = parse_net_spec(&mut p)?;
+                let spec = (!spec.is_empty()).then(|| Box::new(spec));
                 let (ty, ty_len) = if p.is_punct(':') {
                     p.next();
                     let t = p.parse_path()?;
@@ -474,17 +494,60 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
                         format!("array length specified twice on port `{pname}`: write `{pname}[N]: T` or `{pname}: T[N]`"),
                     ));
                 }
-                PortDef { name: pname, kind: PortKind::Port { len, ty, ty_len } }
+                PortDef { name: pname, kind: PortKind::Port { len, spec, ty, ty_len } }
             };
             ports.push(port);
             if !p.done() {
                 p.expect_punct(',')?;
             }
         }
+        let ends = if c.is_kw("ends") {
+            let eloc = c.loc();
+            c.next();
+            let (ets, eend) = c.expect_group(Delim::Paren)?;
+            let mut e = c.sub(ets, eend);
+            let left = e.expect_name()?;
+            e.expect_punct(',')?;
+            let right = e.expect_name()?;
+            if !e.done() {
+                return e.err(format!("expected `)` after two end ports, found {}", e.describe()));
+            }
+            Some(Box::new(Ends { left, right, loc: eloc }))
+        } else {
+            None
+        };
         let (body, end) = c.expect_group(Delim::Brace)?;
         let mut b = c.sub(body, end);
         let stmts = parse_stmt_block(&mut b, errs);
-        return Ok(Item::Module(ModuleDef { name, ports, body: stmts, loc, end: b.end }));
+        return Ok(Item::Module(ModuleDef { name, ports, ends, body: stmts, loc, end: b.end }));
+    }
+    if c.is_kw("netclass") {
+        c.next();
+        let name = c.expect_name()?;
+        let (body, end) = c.expect_group(Delim::Brace)?;
+        let mut b = c.sub(body, end);
+        let mut fields: Vec<(Name, String, Loc)> = Vec::new();
+        while !b.done() {
+            let r = (|| {
+                let key = b.expect_name()?;
+                if fields.iter().any(|(k, ..)| *k == key) {
+                    return Err(Error::at(&key.loc, format!("field `{key}` set twice in netclass `{name}`")));
+                }
+                b.expect_punct('=')?;
+                let vloc = b.loc();
+                let v = parse_scalar_value(&mut b)?;
+                b.expect_punct(';')?;
+                Ok((key, v, vloc))
+            })();
+            match r {
+                Ok(f) => fields.push(f),
+                Err(e) => {
+                    errs.push(e);
+                    b.skip_stmt();
+                }
+            }
+        }
+        return Ok(Item::Netclass(NetclassDef { name, fields, loc, end: b.end }));
     }
     if c.is_kw("bom") {
         // The keyword is consumed before anything can fail, as every other
@@ -513,10 +576,10 @@ fn parse_item(c: &mut Cursor, errs: &mut Vec<Error>) -> Result<Item> {
         }
         return Ok(Item::Bom(BomDef { entries, loc, end: b.end }));
     }
-    c.err(format!("expected a definition (`use`, `part`, `interface`, `module`, `bom`), found {}", c.describe()))
+    c.err(format!("expected a definition (`use`, `part`, `interface`, `module`, `netclass`, `bom`), found {}", c.describe()))
 }
 
-/// `Part(value) { field = value; ... }` or `Part { ... }`.
+/// `Part(value, field = val, ...) { field = value; ... }` or `Part { ... }`.
 fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
     let loc = b.loc();
     let part = b.parse_path()?;
@@ -525,21 +588,46 @@ fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
         Loc { col: n.loc.col + len - 1, ..n.loc.clone() }
     });
     let mut value = None;
+    let mut selectors: Vec<(Name, String)> = Vec::new();
+    let bom_scalar = |a: &mut Cursor| -> Result<String> {
+        match parse_value(a)? {
+            Value::Text(t) => Ok(t),
+            Value::Node(n) if n.subs.is_empty() => Ok(n.base.text),
+            Value::Node(n) => Err(Error::at(&n.loc, "expected a value, found a pin reference")),
+            Value::Tuple(_, l) | Value::Array(_, l) => Err(Error::at(&l, "expected a single value, not a tuple or array")),
+            Value::Expr(e) => Err(Error::at(e.loc(), "expected a single value, not an expression")),
+        }
+    };
     if b.is_group_at(0, Delim::Paren) {
         let (ts, end) = b.expect_group(Delim::Paren)?;
         let mut a = b.sub(ts, end);
         if a.done() {
             return a.err(format!("expected a value: `{} {{ ... }}` applies to every value", show(&part)));
         }
-        value = Some(match parse_value(&mut a)? {
-            Value::Text(t) => t,
-            Value::Node(n) if n.subs.is_empty() => n.base.text,
-            Value::Node(n) => return Err(Error::at(&n.loc, "expected a value, found a pin reference")),
-            Value::Tuple(_, l) | Value::Array(_, l) => return Err(Error::at(&l, "expected a single value, not a tuple or array")),
-            Value::Expr(e) => return Err(Error::at(e.loc(), "expected a single value, not an expression")),
-        });
-        if !a.done() {
-            return a.err("a BOM entry takes a single value");
+        let mut comma_loc: Option<Loc> = None;
+        while !a.done() {
+            if (a.is_ident_at(0) || a.is_string_at(0)) && a.is_assign_at(1) {
+                let key = a.expect_seg()?;
+                a.next();
+                if key.text == "value" {
+                    return Err(Error::at(&key.loc, "the value goes first without `value =`: `Part(value, ...)`"));
+                }
+                if selectors.iter().any(|(k, _)| *k == key) {
+                    return Err(Error::at(&key.loc, format!("selector `{key}` set twice")));
+                }
+                let v = bom_scalar(&mut a)?;
+                selectors.push((key, v));
+            } else {
+                if value.is_some() || !selectors.is_empty() {
+                    let loc = comma_loc.unwrap_or_else(|| a.loc());
+                    return Err(Error::at(&loc, "a BOM entry takes a single value"));
+                }
+                value = Some(bom_scalar(&mut a)?);
+            }
+            if !a.done() {
+                comma_loc = Some(a.loc());
+                a.expect_punct(',')?;
+            }
         }
         head_end = Some(a.end);
     }
@@ -589,7 +677,7 @@ fn parse_bom_entry(b: &mut Cursor, errs: &mut Vec<Error>) -> Result<BomEntry> {
             }
         }
     }
-    Ok(BomEntry { part, value, fields, fitted, in_bom, head_end: head_end.unwrap_or_else(|| loc.clone()), loc, end: f.end })
+    Ok(BomEntry { part, value, selectors, fields, fitted, in_bom, head_end: head_end.unwrap_or_else(|| loc.clone()), loc, end: f.end })
 }
 
 /// One entry of a part body: `pin`, `pins`, `alias`, `dir`, `iface`, boolean flags, or a field.
@@ -639,23 +727,26 @@ fn parse_part_entry(b: &mut Cursor, pd: &mut PartDef) -> Result<()> {
         let name = parse_pin_tok(b)?;
         b.expect_punct('=')?;
         let numbers = parse_pin_list(b)?;
+        let voltage = parse_opt_vrange(b)?;
         b.expect_punct(':')?;
         let dir = b.expect_ident()?;
         b.expect_punct(';')?;
-        pd.pins.push(PinDecl { name: Some(name), numbers, dir });
+        pd.pins.push(PinDecl { name: Some(name), numbers, voltage, dir });
     } else if b.is_kw("pins") && !b.is_assign_at(1) {
         b.next();
         let numbers = parse_pin_list(b)?;
+        let voltage = parse_opt_vrange(b)?;
         b.expect_punct(':')?;
         let dir = b.expect_ident()?;
         b.expect_punct(';')?;
-        pd.pins.push(PinDecl { name: None, numbers, dir });
+        pd.pins.push(PinDecl { name: None, numbers, voltage, dir });
     } else if b.is_kw("alias") && !b.is_assign_at(1) {
         let aloc = b.loc();
         b.next();
         let names = parse_pin_list(b)?;
         b.expect_punct('=')?;
         let target = parse_pin_tok(b)?;
+        let voltage = parse_opt_vrange(b)?;
         let dir = if b.is_punct(':') {
             b.next();
             let dl = b.loc();
@@ -664,20 +755,51 @@ fn parse_part_entry(b: &mut Cursor, pd: &mut PartDef) -> Result<()> {
             None
         };
         b.expect_punct(';')?;
-        pd.aliases.push(AliasDecl { names, target, dir, loc: aloc });
+        pd.aliases.push(AliasDecl { names, target, voltage, dir, loc: aloc });
     } else if b.is_kw("dir") && !b.is_assign_at(1) {
         let dloc = b.loc();
         b.next();
         let pins = parse_pin_list(b)?;
-        b.expect_punct(':')?;
-        let dir = b.expect_ident()?;
+        let voltage = parse_opt_vrange(b)?;
+        let dir = if b.is_punct(':') {
+            b.next();
+            Some(b.expect_ident()?)
+        } else if voltage.is_some() {
+            None
+        } else {
+            b.expect_punct(':')?;
+            unreachable!()
+        };
         b.expect_punct(';')?;
-        pd.dirs.push(DirDecl { pins, dir, loc: dloc });
+        pd.dirs.push(DirDecl { pins, voltage, dir, loc: dloc });
+    } else if b.is_kw("domain") && !b.is_assign_at(1) {
+        let dloc = b.loc();
+        b.next();
+        let supply = parse_pin_tok(b)?;
+        b.expect_punct(':')?;
+        let members = parse_pin_list(b)?;
+        b.expect_punct(';')?;
+        pd.domains.push(DomainDecl { supply, members, loc: dloc });
+    } else if b.is_kw("swappable") && b.is_group_at(1, Delim::Paren) {
+        let sloc = b.loc();
+        b.next();
+        let (ts, end) = b.expect_group(Delim::Paren)?;
+        let mut sub = b.sub(ts, end);
+        if sub.done() {
+            return Err(Error::at(&sloc, "`swappable(...)` requires pins or array interfaces"));
+        }
+        let items = parse_pin_list(&mut sub)?;
+        if !sub.done() {
+            return sub.err(format!("expected `)`, found {}", sub.describe()));
+        }
+        b.expect_punct(';')?;
+        pd.swappables.push(PartSwapDecl { items, loc: sloc });
     } else if b.is_kw("iface") && b.is_ident_at(1) {
         let iloc = b.loc();
         b.next();
         let name = b.expect_name()?;
         let len = parse_opt_bracket_len(b)?;
+        let spec = parse_net_spec(b)?;
         let ty = if b.is_punct(':') {
             b.next();
             Some(b.parse_path()?)
@@ -692,7 +814,7 @@ fn parse_part_entry(b: &mut Cursor, pd: &mut PartDef) -> Result<()> {
         let mut m = b.sub(ts, end);
         let map = parse_iface_map(&mut m)?;
         b.expect_punct(';')?;
-        pd.ifaces.push(IfaceDecl { name, len, ty, map, loc: iloc });
+        pd.ifaces.push(IfaceDecl { name, len, spec, ty, map, loc: iloc });
     } else {
         let key = b.expect_name()?;
         if pd.fields.iter().any(|(k, _)| k == &key.text) {
@@ -734,6 +856,125 @@ fn parse_pin_list(c: &mut Cursor) -> Result<Vec<Name>> {
         v.push(parse_pin_tok(c)?);
     }
     Ok(v)
+}
+
+fn parse_volt_lit(c: &mut Cursor) -> Result<(f64, String, Loc)> {
+    let start_loc = c.loc();
+    let sign = if c.is_punct('-') {
+        c.next();
+        "-"
+    } else if c.is_punct('+') {
+        c.next();
+        "+"
+    } else {
+        ""
+    };
+    let Some(TT::Literal(lit, _)) = c.peek() else {
+        return Err(Error::at(&start_loc, format!("expected a voltage (e.g. `3.3V`, `0V`, `5V..9V`), found {}", c.describe())));
+    };
+    let lit = lit.clone();
+    if lit.starts_with('"') || lit.starts_with('\'') {
+        return Err(Error::at(&start_loc, format!("expected a voltage (e.g. `3.3V`, `0V`, `5V..9V`), found {}", c.describe())));
+    }
+    c.next();
+    let raw = format!("{sign}{lit}");
+    let Some(v) = parse_volts(&raw) else {
+        return Err(Error::at(&start_loc, format!("expected a voltage with `V` unit (e.g. `3.3V`, `750mV`), found `{raw}`")));
+    };
+    Ok((v, raw, start_loc))
+}
+
+fn parse_opt_vrange(c: &mut Cursor) -> Result<Option<VRange>> {
+    if !c.is_punct('@') {
+        return Ok(None);
+    }
+    c.next();
+    let (lo, lo_str, lo_loc) = parse_volt_lit(c)?;
+    if c.is_dot2_eq() {
+        return Err(Error::at(&c.loc(), "voltage ranges are inclusive: write `min..max` without `=`"));
+    }
+    if c.is_dot2() {
+        c.pos += 2;
+        let (hi, hi_str, _) = parse_volt_lit(c)?;
+        if lo > hi + V_EPS {
+            return Err(Error::at(&lo_loc, format!("invalid voltage range `{lo_str}..{hi_str}`: minimum exceeds maximum")));
+        }
+        Ok(Some(VRange { min: lo, max: hi, text: format!("{lo_str}..{hi_str}"), loc: lo_loc }))
+    } else {
+        Ok(Some(VRange { min: lo, max: lo, text: lo_str, loc: lo_loc }))
+    }
+}
+
+fn parse_net_spec(c: &mut Cursor) -> Result<NetSpec> {
+    let mut spec = NetSpec::default();
+    while c.is_punct('@') {
+        c.next();
+        let start_loc = c.loc();
+        let is_num_lit = c.is_punct('-')
+            || c.is_punct('+')
+            || matches!(c.peek(), Some(TT::Literal(l, _)) if !l.starts_with('"') && !l.starts_with('\''));
+        if is_num_lit {
+            let sign = if c.is_punct('-') {
+                c.next();
+                "-"
+            } else if c.is_punct('+') {
+                c.next();
+                "+"
+            } else {
+                ""
+            };
+            let Some(TT::Literal(lit, _)) = c.peek() else {
+                return Err(Error::at(&start_loc, format!("expected a voltage or impedance after `@`, found {}", c.describe())));
+            };
+            let lit = lit.clone();
+            c.next();
+            let raw = format!("{sign}{lit}");
+            if sign.is_empty()
+                && !c.is_dot2()
+                && !c.is_dot2_eq()
+                && let Some(ohms) = parse_ohms(&raw, false)
+            {
+                if spec.impedance.is_some() {
+                    return Err(Error::at(&start_loc, "impedance specified twice after `@`"));
+                }
+                spec.impedance = Some((ohms, raw, start_loc));
+            } else if let Some(lo) = parse_volts(&raw) {
+                if spec.voltage.is_some() {
+                    return Err(Error::at(&start_loc, "voltage specified twice after `@`"));
+                }
+                let vr = if c.is_dot2_eq() {
+                    return Err(Error::at(&c.loc(), "voltage ranges are inclusive: write `min..max` without `=`"));
+                } else if c.is_dot2() {
+                    c.pos += 2;
+                    let (hi, hi_str, _) = parse_volt_lit(c)?;
+                    if lo > hi + V_EPS {
+                        return Err(Error::at(&start_loc, format!("invalid voltage range `{raw}..{hi_str}`: minimum exceeds maximum")));
+                    }
+                    VRange { min: lo, max: hi, text: format!("{raw}..{hi_str}"), loc: start_loc }
+                } else {
+                    VRange { min: lo, max: lo, text: raw, loc: start_loc }
+                };
+                spec.voltage = Some(vr);
+            } else {
+                return Err(Error::at(
+                    &start_loc,
+                    format!("expected a voltage (`3.3V`, `5V..9V`), impedance (`90ohm`, `50Ω`), or netclass name, found `{raw}`"),
+                ));
+            }
+        } else if c.is_ident_at(0) || c.is_string_at(0) {
+            let path = c.parse_path()?;
+            if spec.class.is_some() {
+                return Err(Error::at(&start_loc, "netclass specified twice after `@`"));
+            }
+            spec.class = Some((path, start_loc));
+        } else {
+            return Err(Error::at(
+                &start_loc,
+                format!("expected a voltage (`3.3V`), impedance (`90ohm`), or netclass after `@`, found {}", c.describe()),
+            ));
+        }
+    }
+    Ok(spec)
 }
 
 fn parse_opt_bracket_len(c: &mut Cursor) -> Result<Option<IntExpr>> {
@@ -856,7 +1097,8 @@ fn parse_stmt(c: &mut Cursor) -> Result<Stmt> {
             } else {
                 None
             };
-            decls.push(NetDecl { name, len, export });
+            let spec = parse_net_spec(c)?;
+            decls.push(NetDecl { name, len, export, spec });
             if c.is_punct(',') {
                 c.next();
             } else {

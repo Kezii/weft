@@ -48,12 +48,12 @@ Two ways to use it:
 | path | what |
 |------|------|
 | `weft/` | Rust crate (`lib.rs` + `main.rs`): the `weft` library and CLI binary |
-| `weft/src/main.rs` | CLI: `new`, `build`, `check`, `bom`, `ir`, `test`, `diff`, `import`, `lib`, `lsp` |
+| `weft/src/main.rs` | CLI: `new`, `build`, `check`, `bom`, `layout`, `ir`, `test`, `diff`, `import`, `lib`, `lsp` |
 | `weft/src/diag.rs` | diagnostics: `Span`, `LineIndex`, `Loc`, `Error`, `Fix`, `Result` |
 | `weft/src/ast.rs` | AST nodes (`Name`, `Path`, `Item`, `ModuleDef`, ...) and shared AST walkers (`Chain::walk`, `ModuleDef::for_each_call`, `for_each_node`) |
 | `weft/src/lex.rs` | lexer: Rust's token rules (`rustc_lexer`) → token trees with exact byte spans, `is_ident`; never gives up, reports every error |
 | `weft/src/parse.rs` | parser → `ast` with error recovery (`parse_partial` for a file being edited) |
-| `weft/src/elab/` | elaboration split into `resolve.rs` (symbol table, composition), `nets.rs` (union-find), `mod.rs` (module/chain flattening), `identity.rs` (lock identities, designators), `erc.rs` (pin checks), `ir.rs` (`serde` IR JSON) |
+| `weft/src/elab/` | elaboration split into `resolve.rs` (symbol table, composition, netclasses, part `swappable`), `nets.rs` (union-find + EM specs), `mod.rs` (module/chain flattening, pad-exact `near`), `layout.rs` (first-class layout directives, XNet discovery, `LayoutIr`), `identity.rs` (lock identities, designators), `erc.rs` (pin/voltage/domain/`swappable`/missing-hint checks), `ir.rs` (`serde` IR JSON) |
 | `weft/src/compile.rs` | file loading, `use` resolution (incl. `use kicad::Lib`), top module choice |
 | `weft/src/manifest.rs` | `Weft.toml`, project sym-lib-table |
 | `weft/src/lock.rs` | `weft.lock`: designators kept stable across builds |
@@ -64,6 +64,7 @@ Two ways to use it:
 | `weft/py/symlib.py` | symbol resolution (`Lib:Sym`), `extends` flattening, pins |
 | `weft/py/kicad2weft.py` | KiCad symbols → `part` definitions; writes `polarized`/`ends` for the symbols whose two pins are `A` and `K` |
 | `weft/py/ir2sch.py` | IR → `.kicad_sch` (labels, hierarchical labels; `--sheet`: unannotated, UUIDs by identity); never overwrites a schematic weft did not generate |
+| `weft/py/ir2layout.py` | IR `"layout"` → KiCad Custom DRC Rules (`.kicad_dru`) and `KiCadRoutingTools` floorplan/routing JSON (`--format dru\|krt`) |
 | `weft/py/netlist.py` | reads a `kicadsexpr` netlist |
 | `weft/py/netdiff.py` | netlist comparison up to designators and net names |
 | `weft/src/lsp.rs` | `weft lsp`: language server protocol (diagnostics on unsaved buffers, requests) |
@@ -137,7 +138,7 @@ rebuilding `weft`.
 
 See the doc comment in `weft/src/manifest.rs`. Keys: `[package]` name,
 source, symbols, out, ref_base; `[sheets]` module = file; `[libs]`; `[bom]` file, required, out;
-`[[test]]` name, reference, source, names, strict_pins, footprints.
+`[erc]` voltage_derating, layout_hints; `[[test]]` name, reference, source, names, strict_pins, footprints.
 
 ## weft.lock
 
@@ -172,14 +173,16 @@ A subset of `design/spec.md`:
 - `part X = kicad "Lib:Sym" { pin NAME = NUM, ... : Dir; pins NUM, ... : Dir; alias A, B = "A/B";
   ends = (A, K); polarized = true; field = value; }` (`kicad2weft.py` unpacks unambiguous `/`
   multifunction pin segments into `alias` declarations and documents collisions in comments)
-- `part Y = X { field = value; alias vsense = PA5 : In; dir PG : Od; fitted = false; bom = false;
+- `part Y = X { field = value; alias vsense = PA5 : In; dir PG : Od; dir VIN @ 2.5V..5.5V;
+  domain VCCIO0 : uhsif; fitted = false; bom = false;
   iface tx : DiffPair = ("TX+", "TX-"); iface a[4] = (1, 2, 3, 4); }`
-  (composition with a single base; it may add aliases, direction overrides, and flat/array/nested interfaces, not physical pins)
-- `interface I { sig; sig : Dir; dq[8] : Io; dqs[2] : DiffPair; }`: signal bundles, arrays, and nested sub-interfaces (spec §6.0); directions are not checked yet
-- `module M(port, bus[n], ck[2]: Iface, u: Part, const n, const r = 10k) { ... }`: typed ports take a
+  (composition with a single base; it may add aliases, direction/voltage overrides, supply domains, and flat/array/nested interfaces, not physical pins)
+- `interface I { sig; v3v3 "+3.3V" @ 3.3V; sig : Dir; dq[8] : Io; dqs[2] : DiffPair; }`: signal bundles, optional KiCad export net labels, rail operating voltages, arrays, and nested sub-interfaces (spec §6.0); directions are not checked yet
+- `module M(port, bus[n], ck[2]: Iface, u: Part, const n, const r = 10k) [ends(a, b)] { ... }`: typed ports take a
   component or a bundle/array; `const` parameters pass compile-time scalar/integer values (with optional
-  `= default`, usable in part/module values and integer expressions `+ - * / %`); interface/array ports
-  of the top module become `<port>_<signal>` hierarchical labels
+  `= default`, usable in part/module values and integer expressions `+ - * / %`); `ends(a, b)` makes the
+  module usable inline as a two-terminal inside `--` chains; interface/array ports of the top module
+  become `<port>_<signal>` hierarchical labels
 - statements: `net a, v3v3 "+3.3V", b[4];`, `net x[2] : Iface;`, `nc x.P, j.tx1, u.cb[0..4];`,
   `name = Call(...);`, `name[N] = Call(...);` (component/module arrays), `N * Module(...);`,
   vectorized module calls (passing `T[N]` or `[v0, v1, ...]` to a `T` / `const` port broadcasts
@@ -194,7 +197,8 @@ A subset of `design/spec.md`:
   arrays), `dq.chunks(8)[.., 0, 1, 4, 5]` (chunking + 2D inner selection), slices `dq[0..4]` / `dq[0..=3]`,
   multi-index gather `dq[0, 1, 4, 5]`; there is no `for` or `if` control flow in `.weft`
 - part arguments: one positional (the value) and fields by name
-- `bom.weft` (spec §5): footprints and other fields per part or (part, value);
+- `bom.weft` and module `bom` blocks (spec §5): value + source-field head selectors (`C(100nF, voltage = 50V)`),
+  footprints and other fields, `fitted = false` (DNP) and `bom = false` (PCB copper features);
   `[bom] required` fields, enforced by `weft bom`
 - checks: unknown names, pins, signals; ambiguous glob imports; implicit net
   with one connection; chain ending on a component; component port type;
@@ -203,7 +207,7 @@ A subset of `design/spec.md`:
   outputs, `Nc` pins connected, inputs nothing drives)
 
 Not yet: interface signal directions/roles/topologies, pinmux, requirements checked against the BOM,
-`+` composition, electrical checks, modules in chains.
+`+` composition, electrical voltage/rating checks, 3+-pin parts in chains.
 
 The embedded standard library lives in `weft/std/` (`std::iface`), included
 with `include_str!` like the Python scripts.
