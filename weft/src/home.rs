@@ -244,9 +244,7 @@ pub fn std_file(name: &str) -> Result<PathBuf, Error> {
 /// `use kicad::Lib;` -> WEFT_HOME/kicad/Lib.weft, converted on first use.
 pub fn kicad_lib(nick: &str, force: bool) -> Result<PathBuf, Error> {
     let mut log = String::new();
-    let r = convert_kicad_lib(nick, force, &mut log, false);
-    eprint!("{log}");
-    r
+    convert_kicad_lib(nick, force, &mut log)
 }
 
 /// Same as `kicad_lib`, but the progress messages and the converter's output
@@ -255,11 +253,11 @@ pub fn kicad_lib(nick: &str, force: bool) -> Result<PathBuf, Error> {
 /// writes its own files (`<nick>.weft`, its `.stamp` and a temporary file).
 pub fn kicad_lib_captured(nick: &str, force: bool) -> (Result<PathBuf, Error>, String) {
     let mut log = String::new();
-    let r = convert_kicad_lib(nick, force, &mut log, true);
+    let r = convert_kicad_lib(nick, force, &mut log);
     (r, log)
 }
 
-fn convert_kicad_lib(nick: &str, force: bool, log: &mut String, capture: bool) -> Result<PathBuf, Error> {
+fn convert_kicad_lib(nick: &str, force: bool, log: &mut String) -> Result<PathBuf, Error> {
     validate_lib_name(nick)?;
     let root = home();
     if !force {
@@ -280,13 +278,14 @@ fn convert_kicad_lib(nick: &str, force: bool, log: &mut String, capture: bool) -
         // during `weft lsp` or `weft ir` can never write to protocol stdout.
         let mut child_log = String::new();
         let ok = python_captured("kicad2weft.py", &args, &mut child_log)?;
-        if capture {
-            log.push_str(&child_log);
-        } else {
-            eprint!("{child_log}");
-        }
+        log.push_str(&child_log);
         if !ok {
-            return Err(Error::bare(format!("converting library `{nick}` failed")));
+            let detail = child_log.trim();
+            return Err(Error::bare(if detail.is_empty() {
+                format!("converting library `{nick}` failed")
+            } else {
+                format!("converting library `{nick}` failed: {detail}")
+            }));
         }
         mark_converted(&file);
     }
@@ -320,13 +319,16 @@ pub fn local_lib(nick: &str, sym: &Path) -> Result<PathBuf, Error> {
     let file = dir.join(format!("{nick}.weft"));
     if !file.exists() || !converted_by_this_version(&file) {
         mkdir(&dir)?;
-        eprintln!("   converting local library `{nick}` ({})", abs.display());
         let args = ["-s".into(), format!("{nick}={}", abs.display()), "--lib".into(), nick.into(), "-o".into(), file.display().to_string()];
         let mut child_log = String::new();
         let ok = python_captured("kicad2weft.py", &args, &mut child_log)?;
-        eprint!("{child_log}");
         if !ok {
-            return Err(Error::bare(format!("converting local library `{nick}` failed")));
+            let detail = child_log.trim();
+            return Err(Error::bare(if detail.is_empty() {
+                format!("converting local library `{nick}` failed")
+            } else {
+                format!("converting local library `{nick}` failed: {detail}")
+            }));
         }
         mark_converted(&file);
     }

@@ -36,7 +36,7 @@ ROW_WIDTH = 400.0
 
 def uid(*parts):
     """Deterministic UUID: same source, same schematic."""
-    h = hashlib.sha1('/'.join(parts).encode()).digest()
+    h = hashlib.sha1('\0'.join(parts).encode()).digest()
     return str(uuidlib.UUID(bytes=h[:16], version=5))
 
 
@@ -46,10 +46,6 @@ def snap(v):
 
 def font():
     return [A('effects'), [A('font'), [A('size'), 1.27, 1.27]]]
-
-
-def hidden():
-    return [A('effects'), [A('font'), [A('size'), 1.27, 1.27]], [A('hide'), A('yes')]]
 
 
 def bbox(pins):
@@ -170,19 +166,27 @@ def main():
             # designators are provisional: there, the component's identity.
             key = f"{c['path'] if args.sheet else c['ref']}#{unit}"
             fitted = c.get('fitted', True)
+            prefix = c.get('prefix') or c['ref'].rstrip('0123456789')
+            fields_ci = {k.lower(): v for k, v in c['fields'].items()}
+            datasheet = fields_ci.get('datasheet') or symlib.prop(sym, 'Datasheet') or ''
             props = [
                 # a sheet: unannotated ('R?'), KiCad numbers it
-                ('Reference', c['ref'].rstrip('0123456789') + '?' if args.sheet else c['ref'], False),
+                ('Reference', f'{prefix}?' if args.sheet else c['ref'], False),
                 ('Value', c['value'] or symlib.prop(sym, 'Value'), False),
                 ('Footprint', c['footprint'], True),
-                ('Datasheet', c['fields'].get('datasheet', ''), True),
+                ('Datasheet', datasheet, True),
             ]
-            props += [(k, v, True) for k, v in c['fields'].items() if k != 'datasheet']
+            std_keys = {'reference', 'value', 'footprint', 'datasheet'}
+            props += [(k, v, True) for k, v in c['fields'].items() if k.lower() not in std_keys]
             node = [A('symbol'), [A('lib_id'), c['lib_id']], [A('at'), ox, oy, 0], [A('unit'), unit],
                     [A('exclude_from_sim'), A('no')], [A('in_bom'), A('yes' if fitted else 'no')], [A('on_board'), A('yes')],
                     [A('dnp'), A('no' if fitted else 'yes')], [A('uuid'), uid(key)]]
             for i, (k, v, hide) in enumerate(props):
-                node.append([A('property'), k, v, [A('at'), ox, oy + 2.54 * (i - 2), 0], hidden() if hide else font()])
+                prop = [A('property'), k, v, [A('at'), ox, oy + 2.54 * (i - 2), 0]]
+                if hide:
+                    prop.append([A('hide'), A('yes')])
+                prop.append(font())
+                node.append(prop)
             seen_pins = set()
             for p in upins:
                 if p['number'] in seen_pins:
@@ -227,7 +231,7 @@ def main():
                 at_pos[(px, py)] = (p['number'], state)
                 if net is not None:
                     kind = 'hierarchical_label' if net in ports else 'label'
-                    items.append(label(kind, net, px, py, p['angle'], f"{key}/{p['number']}"))
+                    items.append(label(kind, net, px, py, p['angle'], uid(key, 'lbl', p['number'])))
                 elif p['number'] in c['nc']:
                     items.append([A('no_connect'), [A('at'), px, py], [A('uuid'), uid(key, 'nc', p['number'])]])
 

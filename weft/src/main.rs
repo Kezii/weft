@@ -109,9 +109,36 @@ struct Build<'a> {
     work: &'a Path,
 }
 
+/// Compiles `file` for the CLI, writing `weft.lock` when configured and
+/// printing warnings / lock updates to stderr.
+fn compile_and_report(file: &Path, top: Option<&str>, opts: &Options) -> Result<weft::elab::Design, Error> {
+    let mut ro = opts.clone();
+    if let Some(cfg) = &mut ro.lock {
+        cfg.write = false;
+    }
+    let d = compile::compile(file, top, &ro)?;
+    if let Some(cfg) = &opts.lock
+        && lock::write(&d, cfg)?
+    {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let rel = cfg.path.strip_prefix(&cwd).unwrap_or(&cfg.path).display();
+        for n in &d.lock_notes {
+            eprintln!("warning: {rel}: {n}");
+        }
+        eprintln!("   updated {rel}");
+    }
+    for w in d.warnings.iter().chain(&d.bom_missing) {
+        match &w.loc {
+            Some(l) => eprintln!("{l}: warning: {}", w.msg),
+            None => eprintln!("warning: {}", w.msg),
+        }
+    }
+    Ok(d)
+}
+
 /// .weft -> IR -> .kicad_sch -> .net
 fn build(b: &Build) -> Result<(), Error> {
-    let ir = compile::compile(&b.src, b.top.as_deref(), &b.opts)?.to_json();
+    let ir = compile_and_report(&b.src, b.top.as_deref(), &b.opts)?.to_json();
     mkdir(b.work)?;
     if let Some(d) = b.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         mkdir(d)?;
@@ -305,7 +332,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
             args.done()?;
             let built = project.as_ref().is_none_or(|p| p.builds_top() || top.is_some() || cmd == "ir");
             if built {
-                let d = compile::compile(&src, top.as_deref(), &opts)?;
+                let d = compile_and_report(&src, top.as_deref(), &opts)?;
                 if cmd == "ir" {
                     print!("{}", d.to_json());
                     return Ok(true);
@@ -323,7 +350,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                     if std::mem::take(&mut report) {
                         opts.entries = Some(sheets.clone());
                     }
-                    compile::compile(&src, Some(module), &opts)?;
+                    compile_and_report(&src, Some(module), &opts)?;
                 }
             }
             println!("   ok {}", src.display());
@@ -345,7 +372,7 @@ fn run(mut args: Args) -> Result<bool, Error> {
                 ));
             }
             let opts = project_opts(&p, false)?;
-            let d = compile::compile(&p.path(&p.m.package.source), None, &opts)?;
+            let d = compile_and_report(&p.path(&p.m.package.source), None, &opts)?;
             if !d.bom_missing.is_empty() {
                 let n = d.bom_missing.len();
                 return Err(Error::bare(format!("BOM not exported: {n} group(s) without a required field (see the warnings above)")));

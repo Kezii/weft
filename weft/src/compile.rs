@@ -209,18 +209,13 @@ impl Loader<'_> {
     }
 }
 
-/// Compiles `file`: the design, with weft.lock updated (if writable) and the
-/// warnings printed.
+/// Compiles `file`: elaborates the design and updates `weft.lock` if writable.
+/// Warnings (`d.warnings`, `d.bom_missing`) and `d.lock_notes` are left on the
+/// returned `Design` for the caller (CLI or library consumer) to report.
 pub fn compile(file: &Path, top: Option<&str>, opts: &Options) -> Result<elab::Design, Error> {
     let d = elaborate(file, top, opts, &mut Vec::new())?;
     if let Some(cfg) = &opts.lock {
         crate::lock::write(&d, cfg)?;
-    }
-    for w in d.warnings.iter().chain(&d.bom_missing) {
-        match &w.loc {
-            Some(l) => eprintln!("{l}: warning: {}", w.msg),
-            None => eprintln!("warning: {}", w.msg),
-        }
     }
     Ok(d)
 }

@@ -39,9 +39,11 @@ pub fn read(cfg: &Config) -> Result<Vec<(String, String)>, Error> {
     Ok(out)
 }
 
-pub fn write(d: &Design, cfg: &Config) -> Result<(), Error> {
+/// Writes `weft.lock` when `cfg.write` is true and the contents changed.
+/// Returns `Ok(true)` if the file was updated on disk.
+pub fn write(d: &Design, cfg: &Config) -> Result<bool, Error> {
     if !cfg.write {
-        return Ok(());
+        return Ok(false);
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let file = cfg.path.strip_prefix(&cwd).unwrap_or(&cfg.path).display().to_string();
@@ -50,12 +52,8 @@ pub fn write(d: &Design, cfg: &Config) -> Result<(), Error> {
         out.push_str(&format!("{r} {k}\n"));
     }
     if std::fs::read_to_string(&cfg.path).unwrap_or_default() == out {
-        return Ok(());
-    }
-    for n in &d.lock_notes {
-        eprintln!("warning: {file}: {n}");
+        return Ok(false);
     }
     crate::home::atomic_write(&cfg.path, out.as_bytes(), false).map_err(|e| Error::bare(format!("{file}: {}", e.msg)))?;
-    eprintln!("   updated {file}");
-    Ok(())
+    Ok(true)
 }

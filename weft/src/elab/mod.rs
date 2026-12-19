@@ -886,8 +886,10 @@ impl<'a> Elab<'a> {
                     pins.push((num.clone(), name.clone()));
                 }
             }
+            let prefix = c.part.field("prefix").filter(|p| !p.is_empty()).unwrap_or_else(|| split_ref(&refs[i]).0).to_string();
             comps.push(OutComp {
                 ref_: refs[i].clone(),
+                prefix,
                 path: keys[i].clone(),
                 part: c.part.name.clone(),
                 part_id: c.part.lineage.last().cloned().unwrap_or_default(),

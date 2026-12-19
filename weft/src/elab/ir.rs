@@ -27,6 +27,8 @@ pub struct Design {
 
 pub struct OutComp {
     pub ref_: String,
+    /// Reference designator prefix (`"R"`, `"C"`, `"U"`, ...).
+    pub prefix: String,
     pub path: String,
     /// The weft part name (`R0402`, `R`).
     pub part: String,
@@ -107,6 +109,7 @@ struct IrDesign<'a> {
 struct IrComp<'a> {
     #[serde(rename = "ref")]
     ref_: &'a str,
+    prefix: &'a str,
     path: &'a str,
     part: &'a str,
     lib_id: &'a str,
@@ -137,6 +140,7 @@ impl Design {
                 .iter()
                 .map(|c| IrComp {
                     ref_: &c.ref_,
+                    prefix: &c.prefix,
                     path: &c.path,
                     part: &c.part,
                     lib_id: &c.lib_id,
@@ -175,6 +179,7 @@ mod tests {
             ports: vec!["GND".into()],
             comps: vec![OutComp {
                 ref_: "R1".into(),
+                prefix: "R".into(),
                 path: "R(A,GND)".into(),
                 part: "R".into(),
                 part_id: (0, "R".into()),
@@ -199,6 +204,7 @@ mod tests {
         assert_eq!(v["version"], 0);
         assert_eq!(v["top"], "Root");
         assert_eq!(v["components"][0]["ref"], "R1");
+        assert_eq!(v["components"][0]["prefix"], "R");
         assert_eq!(v["components"][0]["value"], "10k");
         assert_eq!(v["components"][0]["footprint"], "R_0402");
         assert_eq!(v["components"][0]["fitted"], false);
